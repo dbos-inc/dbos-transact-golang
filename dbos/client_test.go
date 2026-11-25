@@ -2334,7 +2334,7 @@ func TestClientEnqueueDelay(t *testing.T) {
 }
 
 // TestClientSchedules exercises the happy path of each schedule method exposed
-// on the Client. Functional coverage (reconciler behavior, cron/queue routing,
+// on the Client. Functional coverage (scheduler behavior, cron/queue routing,
 // backfill semantics) lives in schedule_test.go; this test just verifies the
 // client wiring reaches the database.
 func TestClientSchedules(t *testing.T) {

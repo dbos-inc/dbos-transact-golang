@@ -459,7 +459,7 @@ func TestApplySchedulesConcurrent(t *testing.T) {
 }
 
 // TestApplySchedulesLiveUpdate verifies that re-applying a changed definition is
-// picked up by the reconciler (signature change → restart) and new context is used.
+// picked up by the scheduler (signature change → re-arm) and new context is used.
 func TestApplySchedulesLiveUpdate(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true, schedulerPollingInterval: 100 * time.Millisecond})
 	defer dbosCtx.Shutdown(dbosCtx, 10*time.Second)

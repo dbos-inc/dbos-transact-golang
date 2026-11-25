@@ -7623,9 +7623,9 @@ func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
 	}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction))
 }
 
-// CreateSchedule creates a new schedule for a workflow. The reconciler loop
-// picks the new schedule up on its next tick and installs it in the cron
-// scheduler.
+// CreateSchedule creates a new schedule for a workflow. Every process's
+// scheduler arms it at its next poll, and the process holding the background
+// jobs lock fires it.
 //
 // The target workflow is identified by spec.WorkflowName, so schedules can be
 // created from a Client for workflows owned by any process or language. From a

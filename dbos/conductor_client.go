@@ -17,7 +17,6 @@ import (
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 
 	"github.com/google/uuid"
-	"github.com/robfig/cron/v3"
 )
 
 const conductorClientFeature = "A Client with a ConductorAPIKey"
