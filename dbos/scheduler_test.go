@@ -226,6 +226,54 @@ func TestAStartingProcessArmsFromTheLastFiredTick(t *testing.T) {
 	assert.True(t, armed("lookback-later").After(now), "%v", armed("lookback-later"))
 }
 
+// Firing stops between batches once stopping, leaving the rest of the pass due and
+// unstamped for the process that takes over. The batch in flight commits.
+func TestAStoppingSchedulerLeavesTheRestOfItsPassDue(t *testing.T) {
+	// Unlaunched, so only the scheduler this test drives fires and stamps.
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	peer := setupDBOS(t, setupDBOSOptions{dropDB: false})
+	RegisterWorkflow(dbosCtx, testWorkflowForSchedule)
+	registerVersion(t, dbosCtx)
+	c := dbosCtx.(*dbosContext)
+	names := []string{"stop-pass-0", "stop-pass-1", "stop-pass-2"}
+	for _, name := range names {
+		require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{ScheduleName: name, Workflow: testWorkflowForSchedule, Schedule: "* * * * * *"}))
+	}
+	var batches []string
+	spyOnEnqueues(dbosCtx, func(input sysdb.EnqueueScheduledWorkflowsDBInput) error {
+		batches = append(batches, tickWorkflowIDs(input)...)
+		// As Shutdown does.
+		c.ctxCancelFunc(errShutdown)
+		return nil
+	})
+	sched := newScheduler(c)
+	sched.batchSize = 1
+	require.NoError(t, sched.poll())
+	require.Eventually(t, func() bool {
+		for _, entry := range sched.entries {
+			if entry.next.After(time.Now()) {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 50*time.Millisecond)
+
+	sched.fireDue(c)
+	assert.Len(t, batches, 1, "%v", batches)
+	assert.Len(t, sched.heap, 3)
+	var stamped []string
+	for _, name := range names {
+		if scheduleOf(t, peer, name).LastFiredAt != nil {
+			stamped = append(stamped, name)
+		}
+	}
+	assert.Len(t, stamped, 1)
+	wfs, err := ListWorkflows(peer, WithFilterScheduleName(names...))
+	require.NoError(t, err)
+	require.Len(t, wfs, 1, "the batch in flight should commit")
+	assert.Equal(t, batches[0], wfs[0].ID)
+}
+
 // A batch skips the runs that exist and stamps each schedule with the last tick inserted.
 func TestScheduledEnqueueStampsOnlyTheRunsItInserted(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})

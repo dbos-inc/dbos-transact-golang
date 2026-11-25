@@ -1,3 +1,4 @@
+TestAStoppingSchedulerLeavesTheRestOfItsPassDue
 TestApplicationNameClaimsUnclaimed
 TestApplicationNameForkInherits
 TestApplicationVersionIncludesAppName

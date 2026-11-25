@@ -326,3 +326,61 @@ func (s *scheduler) arm(schedule WorkflowSchedule, after time.Time) *scheduleEnt
 	s.entries[schedule.ScheduleID] = entry
 	return entry
 }
+
+// fireDue fires every due tick, batch by batch, until stop is done.
+func (s *scheduler) fireDue(stop context.Context) {
+	now := time.Now()
+	var due []*scheduleEntry
+	for len(s.heap) > 0 && !s.heap[0].next.After(now) {
+		due = append(due, heap.Pop(&s.heap).(*scheduleEntry))
+	}
+	fired := 0
+	for fired < len(due) && stop.Err() == nil {
+		s.fire(due[fired:min(fired+s.batchSize, len(due))])
+		fired = min(fired+s.batchSize, len(due))
+	}
+	for _, entry := range due[:fired] {
+		s.advance(entry)
+	}
+	// Left unstamped, so the process that takes over fires them.
+	for _, entry := range due[fired:] {
+		s.push(entry)
+	}
+}
+
+func (s *scheduler) advance(entry *scheduleEntry) {
+	// A late tick's successor may already be due; it fires on the next pass.
+	if err := entry.advance(); err != nil {
+		s.drop(entry, err)
+		return
+	}
+	s.push(entry)
+}
+
+// drop disarms an entry; the next poll tries to arm it again.
+func (s *scheduler) drop(entry *scheduleEntry, err error) {
+	delete(s.entries, entry.schedule.ScheduleID)
+	s.c.logger.Error("Cannot run schedule", "schedule", entry.schedule.ScheduleName, "error", err)
+}
+
+func (s *scheduler) fire(batch []*scheduleEntry) {
+	ticks := make([]sysdb.ScheduledTick, len(batch))
+	for i, entry := range batch {
+		ticks[i] = sysdb.ScheduledTick{Schedule: entry.schedule, At: entry.next}
+	}
+	// Inputs are encoded with this context's serializer.
+	_, err := s.c.systemDB.EnqueueScheduledWorkflows(s.c, sysdb.EnqueueScheduledWorkflowsDBInput{Ticks: ticks, StampLastFired: true})
+	if err == nil || s.c.Err() != nil {
+		return // Stopping: what failed is left unstamped.
+	}
+	if len(batch) == 1 {
+		s.c.logger.Warn("Exception in schedule", "schedule", batch[0].schedule.ScheduleName, "error", err)
+		return
+	}
+	// Logged here, as the per-schedule retries may succeed and never show it.
+	s.c.logger.Warn(fmt.Sprintf("Exception enqueueing %d scheduled workflows, retrying each schedule alone", len(batch)), "error", err)
+	// One failing schedule must not hold back the rest of its batch.
+	for _, entry := range batch {
+		s.fire([]*scheduleEntry{entry})
+	}
+}
