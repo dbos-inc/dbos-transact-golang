@@ -122,6 +122,11 @@ func (s *SysDB) insertWorkflowBatch(ctx context.Context, tx Tx, rows []batchRow,
 		*args = append(*args, firsts[row.key]+row.index)
 		return fmt.Sprintf("CAST($%d AS BIGINT)", len(*args))
 	}
+	// A router sends a multi-row VALUES to every shard, so a sharded insert writes one row per statement.
+	chunkSize := enqueueBatchChunkSize
+	if s.sharded {
+		chunkSize = 1
+	}
 	// The text varies with the row count, so it is neither prepared nor cached.
 	var mode []any
 	if s.dialect.Name() != DialectSQLite && !s.sharded {
@@ -129,7 +134,7 @@ func (s *SysDB) insertWorkflowBatch(ctx context.Context, tx Tx, rows []batchRow,
 	}
 	prefix := s.dialect.SchemaPrefix(s.schema)
 	inserted := make(map[string]bool, len(rows))
-	for chunk := range slices.Chunk(rows, enqueueBatchChunkSize) {
+	for chunk := range slices.Chunk(rows, chunkSize) {
 		var args []any
 		bind := func(value any) string {
 			args = append(args, value)
@@ -181,7 +186,7 @@ func (s *SysDB) insertWorkflowBatch(ctx context.Context, tx Tx, rows []batchRow,
 			return nil, fmt.Errorf("failed to insert workflows: %w", err)
 		}
 	}
-	for chunk := range slices.Chunk(rows, enqueueBatchChunkSize) {
+	for chunk := range slices.Chunk(rows, chunkSize) {
 		var args []any
 		values := make([]string, 0, len(chunk))
 		for _, row := range chunk {

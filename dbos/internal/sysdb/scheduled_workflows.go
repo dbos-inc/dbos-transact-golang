@@ -118,6 +118,9 @@ func (s *SysDB) retriedTx(ctx, dbCtx context.Context, do func(tx Tx) error) erro
 }
 
 func (s *SysDB) insertAndStampScheduledRuns(ctx, dbCtx context.Context, runs []models.WorkflowStatus, firedAt map[string]time.Time) error {
+	if s.sharded {
+		return s.insertAndStampShardedRuns(ctx, dbCtx, runs, firedAt)
+	}
 	for _, run := range runs {
 		if run.ShardKey != "" {
 			return errShardKeyUnsharded
@@ -130,6 +133,44 @@ func (s *SysDB) insertAndStampScheduledRuns(ctx, dbCtx context.Context, runs []m
 		}
 		return s.stampLastFiredAt(dbCtx, tx, runs, firedAt, inserted)
 	})
+}
+
+// No transaction spans two keys: each key's runs commit alone, then last_fired_at under the global key.
+func (s *SysDB) insertAndStampShardedRuns(ctx, dbCtx context.Context, runs []models.WorkflowStatus, firedAt map[string]time.Time) (err error) {
+	var keys []string
+	byKey := make(map[string][]models.WorkflowStatus)
+	for _, run := range runs {
+		if run.ShardKey == "" {
+			return models.NewInvalidOptionError(fmt.Sprintf(
+				"Workflow %s has no shard key. On a sharded system database, every schedule needs a shard key", run.ID))
+		}
+		if _, ok := byKey[run.ShardKey]; !ok {
+			keys = append(keys, run.ShardKey)
+		}
+		byKey[run.ShardKey] = append(byKey[run.ShardKey], run)
+	}
+	inserted := make(map[string]bool)
+	defer func() {
+		if len(inserted) == 0 || len(firedAt) == 0 {
+			return
+		}
+		// Even if a later key failed: a retry finds these runs present and stamps nothing.
+		stampErr := s.retriedTx(ctx, dbCtx, func(tx Tx) error {
+			return s.stampLastFiredAt(dbCtx, tx, runs, firedAt, inserted)
+		})
+		err = errors.Join(err, stampErr)
+	}()
+	for _, key := range keys {
+		var keyInserted map[string]bool
+		if err := s.retriedTx(ctx, dbCtx, func(tx Tx) (err error) {
+			keyInserted, err = s.insertScheduledRuns(dbCtx, tx, byKey[key])
+			return err
+		}); err != nil {
+			return err
+		}
+		maps.Copy(inserted, keyInserted)
+	}
+	return nil
 }
 
 // insertScheduledRuns inserts the runs through the batch insert, skipping existing IDs, and returns the IDs inserted.
