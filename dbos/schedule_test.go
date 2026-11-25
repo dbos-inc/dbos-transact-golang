@@ -539,7 +539,7 @@ func TestApplySchedulesPreservesRuntimeState(t *testing.T) {
 
 	require.NoError(t, PauseSchedule(dbosCtx, name))
 	lastFired := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
-	require.NoError(t, c.systemDB.UpdateScheduleLastFiredAt(c, name, lastFired))
+	require.NoError(t, c.systemDB.UpdateSchedule(c, sysdb.UpdateScheduleDBInput{ScheduleName: name, Status: ScheduleStatusPaused, LastFiredAt: &lastFired}))
 
 	require.NoError(t, ApplySchedules(dbosCtx, []ScheduleSpec{
 		{

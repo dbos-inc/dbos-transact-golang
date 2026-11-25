@@ -140,9 +140,9 @@ type SystemDatabase interface {
 	ListSchedules(ctx context.Context, input ListSchedulesDBInput) ([]models.WorkflowSchedule, error)
 	GetSchedule(ctx context.Context, input GetScheduleDBInput) (*models.WorkflowSchedule, error)
 	UpdateSchedule(ctx context.Context, input UpdateScheduleDBInput) error
-	UpdateScheduleLastFiredAt(ctx context.Context, scheduleName string, lastFiredAt time.Time) error
 	DeleteSchedule(ctx context.Context, input DeleteScheduleDBInput) error
 	BackfillSchedule(ctx context.Context, input BackfillScheduleDBInput) ([]string, error)
+	EnqueueScheduledWorkflows(ctx context.Context, input EnqueueScheduledWorkflowsDBInput) ([]string, error)
 	TriggerSchedule(ctx context.Context, scheduleName string) (workflowID, shardKey string, err error)
 
 	// Applications
@@ -7778,19 +7778,6 @@ func (s *SysDB) UpdateSchedule(ctx context.Context, input UpdateScheduleDBInput)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to update schedule: %w", err)
-	}
-	return nil
-}
-
-func (s *SysDB) UpdateScheduleLastFiredAt(ctx context.Context, scheduleName string, lastFiredAt time.Time) error {
-	args := []any{lastFiredAt.Format(time.RFC3339Nano), scheduleName}
-	query := s.RenderSQL(`
-		UPDATE %sworkflow_schedules
-		SET last_fired_at = $1
-		WHERE schedule_name = $2`+andKey(s.globalKey(), &args), s.dialect.SchemaPrefix(s.schema))
-	_, err := s.pool.Exec(ctx, query, args...)
-	if err != nil {
-		return fmt.Errorf("failed to update schedule last_fired_at: %w", err)
 	}
 	return nil
 }

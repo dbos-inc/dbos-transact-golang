@@ -100,6 +100,19 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
+	inserted, err := s.insertWorkflowBatch(ctx, tx, rows, firsts)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	return slices.Sorted(maps.Keys(inserted)), nil
+}
+
+// insertWorkflowBatch inserts the rows and their inputs in tx, skipping existing IDs, and returns the IDs inserted.
+// A keyed row's created_at counts up from its key's entry in firsts; any other row's is the statement time.
+func (s *SysDB) insertWorkflowBatch(ctx context.Context, tx Tx, rows []batchRow, firsts map[batchCursorKey]int64) (map[string]bool, error) {
 	// One global insert order, so batches overlapping across processes wait on each other instead of deadlocking.
 	slices.SortStableFunc(rows, func(a, b batchRow) int { return strings.Compare(a.status.ID, b.status.ID) })
 	createdAt := func(row batchRow, args *[]any) string {
@@ -111,7 +124,7 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 	}
 	// The text varies with the row count, so it is neither prepared nor cached.
 	var mode []any
-	if s.dialect.Name() != DialectSQLite {
+	if s.dialect.Name() != DialectSQLite && !s.sharded {
 		mode = []any{pgx.QueryExecModeExec}
 	}
 	prefix := s.dialect.SchemaPrefix(s.schema)
@@ -141,8 +154,9 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 			if wf.ApplicationName != "" {
 				applicationName = &wf.ApplicationName
 			}
+			key := keyValue(wf.ShardKey, &args)
 			stamp := createdAt(row, &args)
-			values = append(values, "("+strings.Join([]string{
+			values = append(values, "("+key+strings.Join([]string{
 				bind(wf.ID), bind(string(wf.Status)), bind(wf.Name), bind(nonEmpty(wf.ClassName)), bind(wf.ConfigName),
 				bind(nonEmpty(wf.QueueName)), bind(wf.AuthenticatedUser), bind(wf.AssumedRole), bind(string(roles)),
 				bind(wf.ExecutorID), bind(nonEmpty(wf.ApplicationVersion)), bind(wf.ApplicationID),
@@ -153,7 +167,7 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 			}, ", ")+")")
 		}
 		query := s.dialect.RewriteQuery(fmt.Sprintf(`INSERT INTO %sworkflow_status (
-			workflow_uuid, status, name, class_name, config_name,
+			`+keyColumn(chunk[0].status.ShardKey)+`workflow_uuid, status, name, class_name, config_name,
 			queue_name, authenticated_user, assumed_role, authenticated_roles,
 			executor_id, application_version, application_id,
 			created_at, updated_at, recovery_attempts,
@@ -161,7 +175,7 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 			parent_workflow_id, serialization, delay_until_epoch_ms, attributes,
 			schedule_name, application_name
 		) VALUES %s
-		ON CONFLICT (workflow_uuid) DO NOTHING
+		ON CONFLICT (`+s.keyedColumns("workflow_uuid")+`) DO NOTHING
 		RETURNING workflow_uuid`, prefix, strings.Join(values, ", ")))
 		if err := scanIDs(ctx, tx, query, append(slices.Clone(mode), args...), inserted); err != nil {
 			return nil, fmt.Errorf("failed to insert workflows: %w", err)
@@ -171,20 +185,18 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 		var args []any
 		values := make([]string, 0, len(chunk))
 		for _, row := range chunk {
+			key := keyValue(row.status.ShardKey, &args)
 			args = append(args, row.status.ID, row.status.Input)
 			id, input := len(args)-1, len(args)
-			values = append(values, fmt.Sprintf("($%d, $%d, %s)", id, input, createdAt(row, &args)))
+			values = append(values, fmt.Sprintf("(%s$%d, $%d, %s)", key, id, input, createdAt(row, &args)))
 		}
-		query := s.dialect.RewriteQuery(fmt.Sprintf(`INSERT INTO %sworkflow_input (workflow_uuid, inputs, retention_timestamp)
-			VALUES %s ON CONFLICT (workflow_uuid) DO NOTHING`, prefix, strings.Join(values, ", ")))
+		query := s.dialect.RewriteQuery(fmt.Sprintf(`INSERT INTO %sworkflow_input (`+keyColumn(chunk[0].status.ShardKey)+`workflow_uuid, inputs, retention_timestamp)
+			VALUES %s ON CONFLICT (`+s.keyedColumns("workflow_uuid")+`) DO NOTHING`, prefix, strings.Join(values, ", ")))
 		if _, err := tx.Exec(ctx, query, append(slices.Clone(mode), args...)...); err != nil {
 			return nil, fmt.Errorf("failed to insert workflow inputs: %w", err)
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("failed to commit transaction: %w", err)
-	}
-	return slices.Sorted(maps.Keys(inserted)), nil
+	return inserted, nil
 }
 
 func (s *SysDB) unseenBatchKeys(keys []batchCursorKey) []batchCursorKey {

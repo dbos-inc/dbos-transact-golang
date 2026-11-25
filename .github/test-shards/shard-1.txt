@@ -51,6 +51,7 @@ TestRunWorkflowBeforeLaunchFails
 TestRunnerResumesAfterInvalidIndex
 TestSQLiteConnectionStringForms
 TestScheduleOwnerRoutesTrigger
+TestScheduledEnqueueStampsOnlyTheRunsItInserted
 TestSelect
 TestSharedMigrationsThrough135
 TestShouldMigrate

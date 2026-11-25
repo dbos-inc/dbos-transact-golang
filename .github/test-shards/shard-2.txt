@@ -47,6 +47,7 @@ TestRewindWorkflows
 TestSQLiteFoundation
 TestScheduleSpecApplicationName
 TestScheduleWithOptions
+TestScheduledRunsAreStampedFromTheDatabaseClock
 TestSendBulk
 TestSendIdempotencyKey
 TestSendRecv
