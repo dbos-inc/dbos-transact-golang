@@ -57,7 +57,7 @@ TestScheduledEnqueueStampsOnlyTheRunsItInserted
 TestSelect
 TestSharedMigrationsThrough135
 TestShouldMigrate
-TestShutdownJoinsScheduleReconciler
+TestShutdownJoinsScheduler
 TestSystemDBIdleTransactionTimeout
 TestSystemDBStartupTimeoutConfig
 TestTriggerSchedule

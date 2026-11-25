@@ -1102,14 +1102,13 @@ func (c *dbosContext) Launch() error {
 // durably cancelled: their status rows are left PENDING so they are
 // recovered on the next launch rather than marked CANCELLED.
 // 3. Stops auto-upgrade, if a workflow enrolled
-// 4. Waits for the schedule reconciler and the background jobs to stop; the background
+// 4. Waits for the workflow scheduler and the background jobs to stop; the background
 // jobs release their lock, so another process takes them over
 // 5. Waits for the queue runner to complete processing
-// 6. Stops the workflow scheduler and waits for scheduled jobs to finish
-// 7. Waits for in-flight workflows to finish unwinding
-// 8. Shuts down conductor
-// 9. Shuts down the system database connection pool and notification listener
-// 10. Marks the context as not launched
+// 6. Waits for in-flight workflows to finish unwinding
+// 7. Shuts down conductor
+// 8. Shuts down the system database connection pool and notification listener
+// 9. Marks the context as not launched
 //
 // Each step respects the provided timeout. If any component doesn't shut down within the timeout,
 // a warning is logged and the shutdown continues to the next component.
@@ -1148,17 +1147,17 @@ func (c *dbosContext) Shutdown(_ Client, timeout time.Duration) error {
 	// Stop workflow producers before draining in-flight workflows. Producers
 	// (.e.g, queue runner) call RunWorkflow, which calls workflowsWg.Add(1);
 	// waiting on the WaitGroup before they finish races with those Adds.
-	reconcilerDone := make(chan struct{})
+	schedulerDone := make(chan struct{})
 	go func() {
-		c.scheduleReconcilerWg.Wait()
-		close(reconcilerDone)
+		c.schedulerWg.Wait()
+		close(schedulerDone)
 	}()
 	select {
-	case <-reconcilerDone:
-		c.logger.Debug("Schedule reconciler completed")
+	case <-schedulerDone:
+		c.logger.Debug("Workflow scheduler completed")
 	case <-time.After(timeout):
-		c.logger.Warn("Timeout waiting for schedule reconciler to complete", "timeout", timeout)
-		pending = append(pending, "schedule reconciler")
+		c.logger.Warn("Timeout waiting for workflow scheduler to complete", "timeout", timeout)
+		pending = append(pending, "workflow scheduler")
 	}
 
 	// The background-jobs loop releases its lock on exit, so a peer takes over.
@@ -1185,21 +1184,6 @@ func (c *dbosContext) Shutdown(_ Client, timeout time.Duration) error {
 		case <-time.After(timeout):
 			c.logger.Warn("Timeout waiting for queue runner to complete", "timeout", timeout)
 			pending = append(pending, "queue runner")
-		}
-	}
-
-	// Stop the workflow scheduler and wait until all scheduled workflows are done
-	if c.workflowScheduler != nil && c.workflowSchedulerStarted.Load() {
-		c.logger.Debug("Stopping workflow scheduler")
-		ctx := c.workflowScheduler.Stop()
-		c.workflowSchedulerStarted.Store(false)
-
-		select {
-		case <-ctx.Done():
-			c.logger.Debug("All scheduled jobs completed")
-		case <-time.After(timeout):
-			c.logger.Warn("Timeout waiting for jobs to complete. Moving on", "timeout", timeout)
-			pending = append(pending, "workflow scheduler")
 		}
 	}
 

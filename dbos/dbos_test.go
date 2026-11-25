@@ -739,8 +739,6 @@ func TestLaunchFailureCleansUpStartedComponents(t *testing.T) {
 
 	assert.False(t, dbosCtx.launched.Load())
 	assert.False(t, dbosCtx.queueRunnerStarted.Load())
-	assert.False(t, dbosCtx.workflowSchedulerStarted.Load())
-	assert.NotNil(t, dbosCtx.workflowScheduler)
 	assert.ErrorIs(t, dbosCtx.Err(), context.Canceled)
 	assert.False(t, systemDB.Launched())
 	require.Error(t, systemDB.Pool().Ping(context.Background()))
@@ -921,9 +919,9 @@ func (s *blockingScheduleListDB) ListSchedules(context.Context, sysdb.ListSchedu
 	return nil, nil
 }
 
-func TestShutdownJoinsScheduleReconciler(t *testing.T) {
+func TestShutdownJoinsScheduler(t *testing.T) {
 	ctx, err := NewContext(context.Background(), Config{
-		AppName:                  "test-reconciler-shutdown",
+		AppName:                  "test-scheduler-shutdown",
 		DatabaseURL:              "sqlite:" + filepath.Join(t.TempDir(), "dbos.db"),
 		SchedulerPollingInterval: time.Hour,
 	})
@@ -935,12 +933,12 @@ func TestShutdownJoinsScheduleReconciler(t *testing.T) {
 		release:        make(chan struct{}),
 	}
 	dbosCtx.systemDB = blockingDB
-	dbosCtx.workflowScheduler.Start()
-	dbosCtx.workflowSchedulerStarted.Store(true)
-	dbosCtx.scheduleReconcilerWg.Add(1)
+	schedulerExited := make(chan struct{})
+	dbosCtx.schedulerWg.Add(1)
 	go func() {
-		defer dbosCtx.scheduleReconcilerWg.Done()
-		dbosCtx.runScheduleReconciler()
+		defer dbosCtx.schedulerWg.Done()
+		defer close(schedulerExited)
+		dbosCtx.runScheduler()
 	}()
 	<-blockingDB.entered
 
@@ -951,18 +949,22 @@ func TestShutdownJoinsScheduleReconciler(t *testing.T) {
 	}()
 	select {
 	case <-shutdownDone:
-		t.Fatal("Shutdown returned before the schedule reconciler exited")
+		t.Fatal("Shutdown returned before the scheduler exited")
 	case <-time.After(50 * time.Millisecond):
 	}
-	assert.True(t, dbosCtx.workflowSchedulerStarted.Load())
+	select {
+	case <-schedulerExited:
+		t.Fatal("the scheduler exited while its poll was blocked")
+	default:
+	}
 
 	close(blockingDB.release)
 	select {
 	case <-shutdownDone:
 	case <-time.After(time.Second):
-		t.Fatal("Shutdown did not complete after the schedule reconciler exited")
+		t.Fatal("Shutdown did not complete after the scheduler exited")
 	}
-	assert.False(t, dbosCtx.workflowSchedulerStarted.Load())
+	<-schedulerExited
 }
 
 // flakyScheduleListDB fails the first failures calls to ListSchedules with a

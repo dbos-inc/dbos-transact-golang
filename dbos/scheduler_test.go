@@ -423,6 +423,93 @@ func TestAStoppingSchedulerLeavesTheRestOfItsPassDue(t *testing.T) {
 	assert.Equal(t, batches[0], wfs[0].ID)
 }
 
+// lockedSchedule locks a schedule's row until the returned func is called.
+func lockedSchedule(t *testing.T, db *sysdb.SysDB, name string) func() {
+	t.Helper()
+	tx, err := db.Pool().BeginTx(context.Background(), TxOptions{})
+	require.NoError(t, err)
+	_, err = tx.Exec(context.Background(), db.RenderSQL("SELECT 1 FROM %sworkflow_schedules WHERE schedule_name = $1 FOR UPDATE",
+		db.Dialect().SchemaPrefix(db.Schema())), name)
+	require.NoError(t, err)
+	return func() { _ = tx.Rollback(context.Background()) }
+}
+
+// Shutdown waits for the batch in flight, no longer than its timeout; the batch commits.
+func TestShutdownWaitsForTheScheduledBatchInFlight(t *testing.T) {
+	skipIfSqlite(t, "no row locks")
+	skipIfCockroach(t, "reading the locked schedule waits for its lock")
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	peer := setupDBOS(t, setupDBOSOptions{dropDB: false})
+	RegisterWorkflow(dbosCtx, testWorkflowForSchedule)
+	require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{ScheduleName: "in-flight", Workflow: testWorkflowForSchedule, Schedule: "* * * * * *"}))
+	firing := make(chan struct{})
+	var once sync.Once
+	spyOnEnqueues(dbosCtx, func(sysdb.EnqueueScheduledWorkflowsDBInput) error {
+		once.Do(func() { close(firing) })
+		return nil
+	})
+	unlock := lockedSchedule(t, peer.(*dbosContext).systemDB.(*sysdb.SysDB), "in-flight")
+	defer unlock()
+	require.NoError(t, Launch(dbosCtx))
+	<-firing
+	time.Sleep(500 * time.Millisecond) // Into the stamp, which the lock blocks.
+
+	started := time.Now()
+	err := Shutdown(dbosCtx, time.Second)
+	require.ErrorContains(t, err, "workflow scheduler")
+	assert.Less(t, time.Since(started), 10*time.Second)
+	assert.Nil(t, scheduleOf(t, peer, "in-flight").LastFiredAt)
+	unlock()
+	require.Eventually(t, func() bool {
+		return scheduleOf(t, peer, "in-flight").LastFiredAt != nil
+	}, 5*time.Second, 50*time.Millisecond, "the batch in flight should commit")
+	wfs, err := ListWorkflows(peer, WithFilterScheduleName("in-flight"))
+	require.NoError(t, err)
+	assert.Len(t, wfs, 1)
+}
+
+// outagePool fails every transaction as a database restart does.
+type outagePool struct {
+	sysdb.Pool
+	begun chan struct{}
+}
+
+func (p *outagePool) BeginTx(context.Context, sysdb.TxOptions) (sysdb.Tx, error) {
+	select {
+	case p.begun <- struct{}{}:
+	default:
+	}
+	return nil, &pgconn.PgError{Code: pgerrcode.AdminShutdown}
+}
+
+// A shutdown ends the retries of a batch the database keeps failing.
+func TestShutdownEndsAScheduledBatchsRetries(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	registerVersion(t, dbosCtx)
+	c := dbosCtx.(*dbosContext)
+	db := c.systemDB.(*sysdb.SysDB)
+	pool := db.Pool()
+	outage := &outagePool{Pool: pool, begun: make(chan struct{}, 1)}
+	db.SetPool(outage)
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.EnqueueScheduledWorkflows(c, sysdb.EnqueueScheduledWorkflowsDBInput{Ticks: []sysdb.ScheduledTick{{
+			Schedule: WorkflowSchedule{ScheduleName: "outage", WorkflowName: "wf"}, At: time.Now(),
+		}}, StampLastFired: true})
+		done <- err
+	}()
+	<-outage.begun
+	c.ctxCancelFunc(errShutdown)
+	select {
+	case err := <-done:
+		assert.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Error("the batch is still retrying after the shutdown")
+		return
+	}
+	db.SetPool(pool)
+}
+
 // A batch skips the runs that exist and stamps each schedule with the last tick inserted.
 func TestScheduledEnqueueStampsOnlyTheRunsItInserted(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})

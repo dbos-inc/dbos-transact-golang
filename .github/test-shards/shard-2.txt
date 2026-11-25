@@ -54,6 +54,7 @@ TestSendBulk
 TestSendIdempotencyKey
 TestSendRecv
 TestSendToForks
+TestShutdownWaitsForTheScheduledBatchInFlight
 TestSpecialSteps
 TestSuspendModeWiring
 TestSuspendedErrorNamesTheAwaitedWorkflow
