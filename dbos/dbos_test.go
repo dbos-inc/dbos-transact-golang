@@ -985,14 +985,14 @@ func (s *flakyScheduleListDB) ListSchedules(ctx context.Context, input sysdb.Lis
 	return s.SystemDatabase.ListSchedules(ctx, input)
 }
 
-// A database outage overlapping a reconciler pass must not delay installing a
+// A database outage overlapping a poll must not delay arming a
 // schedule until the next poll: with the 30s default interval, a chaos-style
-// restart could otherwise leave a schedule installed on no executor for a long
+// restart could otherwise leave a schedule armed on no executor for a long
 // time. The polling interval here is an hour, so the entry can only appear if
 // the single pass retried through the failures itself.
-func TestScheduleReconcilerRetriesTransientListErrors(t *testing.T) {
+func TestSchedulePollRetriesTransientListErrors(t *testing.T) {
 	ctx, err := NewContext(context.Background(), Config{
-		AppName:                  "test-reconciler-retry",
+		AppName:                  "test-poll-retry",
 		DatabaseURL:              "sqlite:" + filepath.Join(t.TempDir(), "dbos.db"),
 		SchedulerPollingInterval: time.Hour,
 	})
@@ -1012,10 +1012,9 @@ func TestScheduleReconcilerRetriesTransientListErrors(t *testing.T) {
 	flakyDB := &flakyScheduleListDB{SystemDatabase: dbosCtx.systemDB, failures: 2}
 	dbosCtx.systemDB = flakyDB
 
-	dbosCtx.reconcileSchedules()
+	require.NoError(t, dbosCtx.scheduler.poll())
 
-	_, installed := dbosCtx.installedScheduleEntryID("retry-schedule")
-	assert.True(t, installed, "schedule was not installed after transient list failures")
+	assert.Len(t, dbosCtx.scheduler.entries, 1, "schedule was not armed after transient list failures")
 	assert.Equal(t, 3, flakyDB.calls, "expected two failed list attempts followed by a success")
 }
 

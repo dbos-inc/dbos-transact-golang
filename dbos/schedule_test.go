@@ -32,9 +32,8 @@ func TestScheduleCRUD(t *testing.T) {
 	customQueue, err := RegisterQueue(dbosCtx, "schedule-crud-custom-queue")
 	require.NoError(t, err)
 
+	armed := trackArmed(dbosCtx)
 	require.NoError(t, dbosCtx.Launch())
-
-	c := dbosCtx.(*dbosContext)
 
 	const workflowFQN = "github.com/dbos-inc/dbos-transact-golang/dbos.testWorkflowForSchedule"
 
@@ -61,14 +60,11 @@ func TestScheduleCRUD(t *testing.T) {
 		require.Equal(t, ScheduleStatusActive, schedule.Status)
 		require.Equal(t, customQueue.GetName(), schedule.QueueName)
 
-		// Reconciler should install a cron entry for the new schedule.
+		// A poll should arm the new schedule.
 		require.Eventually(t, func() bool {
-			id, ok := c.installedScheduleEntryID(name)
-			if !ok {
-				return false
-			}
-			return c.getWorkflowScheduler().Entry(id).Schedule != nil
-		}, 3*time.Second, 50*time.Millisecond, "reconciler should install the cron entry")
+			_, ok := armed(name)
+			return ok
+		}, 3*time.Second, 50*time.Millisecond, "a poll should arm the schedule")
 
 		// Scheduled ticks should enqueue workflows on the custom queue and the
 		// fired workflow should receive the configured ScheduledTime + Context.
@@ -104,11 +100,11 @@ func TestScheduleCRUD(t *testing.T) {
 		require.ErrorIs(t, err, ErrScheduleNotFound)
 		require.Zero(t, schedule)
 
-		// Reconciler should drop the cron entry once the schedule is gone.
+		// A poll should disarm the schedule once it is gone.
 		require.Eventually(t, func() bool {
-			_, ok := c.installedScheduleEntryID(name)
+			_, ok := armed(name)
 			return !ok
-		}, 3*time.Second, 50*time.Millisecond, "reconciler should remove the cron entry")
+		}, 3*time.Second, 50*time.Millisecond, "a poll should disarm the schedule")
 	})
 
 	t.Run("ListSchedules", func(t *testing.T) {
@@ -298,9 +294,8 @@ func TestApplySchedules(t *testing.T) {
 	queueB, err := RegisterQueue(dbosCtx, "apply-queue-b")
 	require.NoError(t, err)
 
+	armed := trackArmed(dbosCtx)
 	require.NoError(t, dbosCtx.Launch())
-
-	c := dbosCtx.(*dbosContext)
 
 	const (
 		toPause = "applied-schedule-pause"
@@ -309,11 +304,8 @@ func TestApplySchedules(t *testing.T) {
 	)
 
 	hasEntry := func(name string) bool {
-		id, ok := c.installedScheduleEntryID(name)
-		if !ok {
-			return false
-		}
-		return c.getWorkflowScheduler().Entry(id).Schedule != nil
+		_, ok := armed(name)
+		return ok
 	}
 
 	// Round 1: apply three active schedules. toKeep fires every second on
@@ -331,7 +323,7 @@ func TestApplySchedules(t *testing.T) {
 
 	for _, name := range []string{toPause, toKeep, toDrop} {
 		require.Eventually(t, func() bool { return hasEntry(name) },
-			3*time.Second, 50*time.Millisecond, "reconciler should install the cron entry for %s", name)
+			3*time.Second, 50*time.Millisecond, "a poll should arm %s", name)
 	}
 
 	// toKeep should enqueue at least one workflow on queueA before the re-apply.
@@ -356,22 +348,22 @@ func TestApplySchedules(t *testing.T) {
 		{ScheduleName: toKeep, Workflow: testWorkflowForSchedule, Schedule: "*/1 * * * * *", QueueName: queueB.GetName()},
 	}))
 
-	// Paused: schedule still exists but its cron entry is removed.
+	// Paused: schedule still exists but is disarmed.
 	paused, err := GetSchedule(dbosCtx, toPause)
 	require.NoError(t, err)
 	require.NotZero(t, paused)
 	require.Equal(t, ScheduleStatusPaused, paused.Status)
 	require.Eventually(t, func() bool { return !hasEntry(toPause) },
-		3*time.Second, 50*time.Millisecond, "reconciler should drop the cron entry for paused %s", toPause)
+		3*time.Second, 50*time.Millisecond, "a poll should disarm paused %s", toPause)
 
-	// Deleted: schedule is gone and its cron entry is removed.
+	// Deleted: schedule is gone and disarmed.
 	dropped, err := GetSchedule(dbosCtx, toDrop)
 	require.ErrorIs(t, err, ErrScheduleNotFound)
 	require.Zero(t, dropped)
 	require.Eventually(t, func() bool { return !hasEntry(toDrop) },
-		3*time.Second, 50*time.Millisecond, "reconciler should drop the cron entry for deleted %s", toDrop)
+		3*time.Second, 50*time.Millisecond, "a poll should disarm deleted %s", toDrop)
 
-	// Kept: still active, same schedule_id, cron entry installed, queue updated to queueB.
+	// Kept: still active, same schedule_id, armed, queue updated to queueB.
 	kept, err := GetSchedule(dbosCtx, toKeep)
 	require.NoError(t, err)
 	require.NotZero(t, kept)
@@ -509,7 +501,7 @@ func TestApplySchedulesLiveUpdate(t *testing.T) {
 	require.NotZero(t, after)
 	require.Equal(t, before.ScheduleID, after.ScheduleID, "live update must preserve schedule_id")
 
-	// Reconciler should restart the entry and fire with the new context.
+	// The scheduler should re-arm the schedule and fire with the new context.
 	// Version 2 fires can only come from the re-applied definition.
 	require.Eventually(t, func() bool {
 		return liveUpdateVersionCount(2) >= 2
@@ -1202,6 +1194,7 @@ func TestScheduleCronTimezone(t *testing.T) {
 	defer dbosCtx.Shutdown(dbosCtx, 5*time.Second)
 
 	RegisterWorkflow(dbosCtx, testWorkflowForSchedule)
+	armedSchedule := trackArmed(dbosCtx)
 	require.NoError(t, dbosCtx.Launch())
 
 	const scheduleName = "tz-schedule"
@@ -1213,16 +1206,12 @@ func TestScheduleCronTimezone(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	c := dbosCtx.(*dbosContext)
-	var entry cron.Entry
+	var armed cron.Schedule
 	require.Eventually(t, func() bool {
-		id, ok := c.installedScheduleEntryID(scheduleName)
-		if !ok {
-			return false
-		}
-		entry = c.getWorkflowScheduler().Entry(id)
-		return entry.Schedule != nil
-	}, 3*time.Second, 50*time.Millisecond, "reconciler should install the cron entry")
+		var ok bool
+		armed, ok = armedSchedule(scheduleName)
+		return ok
+	}, 3*time.Second, 50*time.Millisecond, "a poll should arm the schedule")
 
 	loc, err := time.LoadLocation("America/New_York")
 	require.NoError(t, err)
@@ -1230,7 +1219,7 @@ func TestScheduleCronTimezone(t *testing.T) {
 	// 06:00 NY → next fire should be 09:00 NY the same day, regardless of
 	// where the test host's local time sits.
 	ref := time.Date(2025, 1, 15, 6, 0, 0, 0, loc)
-	next := entry.Schedule.Next(ref).In(loc)
+	next := armed.Next(ref).In(loc)
 	require.Equal(t, 9, next.Hour(), "next fire should be 09:00 NY, got %v", next)
 	require.Equal(t, 2025, next.Year())
 	require.Equal(t, time.January, next.Month())

@@ -396,19 +396,11 @@ type dbosContext struct {
 	// Executions running on this context (key = executionKey, value = activeWorkflowEntry)
 	activeExecutions *sync.Map
 
-	// Workflow scheduler
-	workflowScheduler        *cron.Cron
-	workflowSchedulerStarted atomic.Bool
-	scheduleReconcilerWg     sync.WaitGroup
-	backgroundJobsWg         sync.WaitGroup
-	backgroundLease          backgroundLease
-
-	scheduleMu sync.Mutex
-	// Schedule entry ID mapping (scheduleName -> cron.EntryID)
-	scheduleEntryIDs map[string]cron.EntryID
-	// Definition signature of each installed cron entry (scheduleName -> sig).
-	// Used by the reconciler to detect definition changes and reinstall the entry.
-	scheduleInstalledSignatures map[string]scheduleSignature
+	// Workflow scheduler, which fires while this process holds the background lease
+	scheduler        *scheduler
+	schedulerWg      sync.WaitGroup
+	backgroundJobsWg sync.WaitGroup
+	backgroundLease  backgroundLease
 
 	// logger
 	logger *slog.Logger
@@ -630,10 +622,6 @@ func WithDeadlineCause(ctx Context, deadline time.Time, cause error) (Context, c
 	return ctx.WithDeadlineCause(ctx, deadline, cause)
 }
 
-func (c *dbosContext) getWorkflowScheduler() *cron.Cron {
-	return c.workflowScheduler
-}
-
 func (c *dbosContext) GetApplicationVersion() string {
 	return c.applicationVersion
 }
@@ -705,22 +693,20 @@ func (c *dbosContext) ListRegisteredWorkflows(_ Context) []WorkflowRegistryEntry
 func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 	dbosBaseCtx, cancelFunc := context.WithCancelCause(ctx)
 	initExecutor := &dbosContext{
-		workflowsWg:                 &sync.WaitGroup{},
-		ctx:                         dbosBaseCtx,
-		rootCtx:                     dbosBaseCtx,
-		ctxCancelFunc:               cancelFunc,
-		root:                        true,
-		launched:                    &atomic.Bool{},
-		launchStarted:               &atomic.Bool{},
-		kafkaRegistration:           &kafkaRegistration{},
-		workflowRegistry:            &sync.Map{},
-		workflowCustomNametoFQN:     &sync.Map{},
-		activeExecutions:            &sync.Map{},
-		dataSources:                 &dataSourceRegistry{},
-		workflowScheduler:           cron.New(cron.WithSeconds()),
-		scheduleEntryIDs:            make(map[string]cron.EntryID),
-		scheduleInstalledSignatures: make(map[string]scheduleSignature),
+		workflowsWg:             &sync.WaitGroup{},
+		ctx:                     dbosBaseCtx,
+		rootCtx:                 dbosBaseCtx,
+		ctxCancelFunc:           cancelFunc,
+		root:                    true,
+		launched:                &atomic.Bool{},
+		launchStarted:           &atomic.Bool{},
+		kafkaRegistration:       &kafkaRegistration{},
+		workflowRegistry:        &sync.Map{},
+		workflowCustomNametoFQN: &sync.Map{},
+		activeExecutions:        &sync.Map{},
+		dataSources:             &dataSourceRegistry{},
 	}
+	initExecutor.scheduler = newScheduler(initExecutor)
 
 	// Load and process the configuration
 	config, err := processConfig(&inputConfig)

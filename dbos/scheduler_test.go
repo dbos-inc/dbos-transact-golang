@@ -102,6 +102,130 @@ func scheduleOf(t *testing.T, ctx Context, name string) WorkflowSchedule {
 	return schedule
 }
 
+func TestManySchedulesFireFromOneGoroutine(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	RegisterWorkflow(dbosCtx, testWorkflowForSchedule)
+	require.NoError(t, Launch(dbosCtx))
+
+	// On a queue no process listens to, so the runs stay enqueued and start no goroutines.
+	const queueName = "many-schedules-unlistened"
+	goroutinesBefore := runtime.NumGoroutine()
+	specs := make([]ScheduleSpec, 100)
+	names := make([]string, 100)
+	for i := range specs {
+		names[i] = "many-" + uuid.NewString()[:8]
+		specs[i] = ScheduleSpec{ScheduleName: names[i], Workflow: testWorkflowForSchedule, Schedule: "* * * * * *", QueueName: queueName}
+	}
+	require.NoError(t, ApplySchedules(dbosCtx, specs))
+
+	require.Eventually(t, func() bool {
+		fired, err := ListWorkflows(dbosCtx, WithFilterQueueName(queueName), WithFilterLoadInput(false), WithFilterLoadOutput(false))
+		if err != nil {
+			return false
+		}
+		seen := make(map[string]bool)
+		for _, wf := range fired {
+			seen[wf.ScheduleName] = true
+		}
+		return len(seen) == len(names)
+	}, 20*time.Second, 200*time.Millisecond, "every schedule should fire")
+	schedules, err := ListSchedules(dbosCtx, WithScheduleNames(names...))
+	require.NoError(t, err)
+	require.Len(t, schedules, len(names))
+	for _, schedule := range schedules {
+		assert.NotNil(t, schedule.LastFiredAt, schedule.ScheduleName)
+	}
+	// Schedules share one scheduler goroutine rather than getting a goroutine each.
+	assert.Less(t, runtime.NumGoroutine(), goroutinesBefore+10)
+}
+
+func TestBrokenSchedulesDoNotStopHealthyOnes(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	RegisterWorkflow(dbosCtx, testWorkflowForSchedule)
+	c := dbosCtx.(*dbosContext)
+	db := c.systemDB.(*sysdb.SysDB)
+	armed := trackArmed(dbosCtx)
+	// "poison" fails every enqueue.
+	var staleEnqueued atomic.Bool
+	spyOnEnqueues(dbosCtx, func(input sysdb.EnqueueScheduledWorkflowsDBInput) error {
+		var err error
+		for _, tick := range input.Ticks {
+			switch tick.Schedule.ScheduleName {
+			case "poison":
+				err = errors.New("poisoned tick")
+			case "stale":
+				staleEnqueued.Store(true)
+			}
+		}
+		return err
+	})
+	require.NoError(t, Launch(dbosCtx))
+
+	// "stale" has a context that can't be decoded; written directly, as the API encodes it.
+	require.NoError(t, db.CreateSchedule(c, sysdb.CreateScheduleDBInput{
+		ScheduleID: uuid.NewString(), ScheduleName: "stale", Schedule: "* * * * * *", Context: "{", Status: ScheduleStatusActive,
+		WorkflowName: "github.com/dbos-inc/dbos-transact-golang/dbos.testWorkflowForSchedule",
+	}))
+	require.NoError(t, ApplySchedules(dbosCtx, []ScheduleSpec{
+		{ScheduleName: "healthy", Workflow: testWorkflowForSchedule, Schedule: "* * * * * *"},
+		{ScheduleName: "poison", Workflow: testWorkflowForSchedule, Schedule: "* * * * * *"},
+	}))
+
+	runsOf := func(name string) int {
+		wfs, err := ListWorkflows(dbosCtx, WithFilterScheduleName(name))
+		require.NoError(t, err)
+		return len(wfs)
+	}
+	require.Eventually(t, func() bool { return runsOf("healthy") >= 2 }, 10*time.Second, 100*time.Millisecond)
+	assert.Zero(t, runsOf("poison"))
+	assert.Zero(t, runsOf("stale"))
+	assert.Nil(t, scheduleOf(t, dbosCtx, "poison").LastFiredAt)
+	// Refused when armed, so it never joins a batch.
+	_, staleArmed := armed("stale")
+	assert.False(t, staleArmed)
+	assert.False(t, staleEnqueued.Load())
+
+	// Tried again at every poll, it starts firing once its context decodes.
+	query := db.RenderSQL("UPDATE %sworkflow_schedules SET context = $1 WHERE schedule_name = $2", db.Dialect().SchemaPrefix(db.Schema()))
+	_, err := db.Pool().Exec(c, query, `{"region":"us"}`, "stale")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return runsOf("stale") >= 1 }, 10*time.Second, 100*time.Millisecond)
+}
+
+// A process's first poll arms each schedule after its last fired tick, back at most the
+// startup look-back, so a tick missed while its leader died still fires; later arms start now.
+func TestAStartingProcessArmsFromTheLastFiredTick(t *testing.T) {
+	// Unlaunched, so nothing else stamps these schedules.
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	RegisterWorkflow(dbosCtx, testWorkflowForSchedule)
+	c := dbosCtx.(*dbosContext)
+	now := time.Now().Truncate(time.Second)
+	create := func(name string, lastFired time.Time) {
+		require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{ScheduleName: name, Workflow: testWorkflowForSchedule, Schedule: "* * * * * *"}))
+		stampLastFired(t, dbosCtx, name, lastFired)
+	}
+	create("lookback-recent", now.Add(-5*time.Second))
+	create("lookback-stale", now.Add(-time.Hour))
+	sched := newScheduler(c)
+	require.NoError(t, sched.poll())
+	armed := func(name string) time.Time {
+		entry, ok := sched.entries[scheduleOf(t, dbosCtx, name).ScheduleID]
+		require.True(t, ok, name)
+		return entry.next
+	}
+
+	// The tick after the last fired one, though it is already due.
+	assert.True(t, armed("lookback-recent").Equal(now.Add(-4*time.Second)), "%v", armed("lookback-recent"))
+	// Back no further than the look-back.
+	stale := armed("lookback-stale")
+	assert.True(t, stale.After(now.Add(-_SCHEDULE_STARTUP_LOOKBACK-2*time.Second)), "%v", stale)
+	assert.True(t, stale.Before(now.Add(-20*time.Second)), "%v", stale)
+	// Armed on a later poll, as on a create or resume: from now.
+	create("lookback-later", now.Add(-5*time.Second))
+	require.NoError(t, sched.poll())
+	assert.True(t, armed("lookback-later").After(now), "%v", armed("lookback-later"))
+}
+
 // A batch skips the runs that exist and stamps each schedule with the last tick inserted.
 func TestScheduledEnqueueStampsOnlyTheRunsItInserted(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})
