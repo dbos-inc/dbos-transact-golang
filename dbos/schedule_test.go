@@ -586,6 +586,8 @@ func TestCalculateScheduleSignature(t *testing.T) {
 		{ScheduleID: base.ScheduleID, ScheduleName: base.ScheduleName, WorkflowName: base.WorkflowName, Schedule: base.Schedule, Status: ScheduleStatusPaused, Context: base.Context},
 		{ScheduleID: base.ScheduleID, ScheduleName: base.ScheduleName, WorkflowName: base.WorkflowName, Schedule: base.Schedule, Status: base.Status, Context: base.Context, LastFiredAt: &lastFired},
 		{ScheduleID: base.ScheduleID, ScheduleName: base.ScheduleName, WorkflowName: base.WorkflowName, Schedule: base.Schedule, Status: base.Status, Context: base.Context, AutomaticBackfill: true},
+		// Ownership, not definition: re-owning a schedule must not re-arm it.
+		{ScheduleID: base.ScheduleID, ScheduleName: base.ScheduleName, WorkflowName: base.WorkflowName, Schedule: base.Schedule, Status: base.Status, Context: base.Context, ApplicationName: "app-b"},
 	}
 	for i, s := range unchanged {
 		got := c.calculateSignature(s)
@@ -607,6 +609,7 @@ func TestCalculateScheduleSignature(t *testing.T) {
 		{WorkflowName: base.WorkflowName, Schedule: base.Schedule, Context: json.RawMessage(`"ctx2"`)},
 		{WorkflowName: base.WorkflowName, Schedule: base.Schedule, Context: base.Context, CronTimezone: "America/Los_Angeles"},
 		{WorkflowName: base.WorkflowName, Schedule: base.Schedule, Context: base.Context, QueueName: "q"},
+		{WorkflowName: base.WorkflowName, Schedule: base.Schedule, Context: base.Context, ShardKey: "tenant-a"},
 	}
 	for i, s := range changed {
 		got := c.calculateSignature(s)

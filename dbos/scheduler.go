@@ -106,6 +106,32 @@ func DecodeScheduleContext[T any](input ScheduledWorkflowInput) (T, error) {
 /******* SCHEDULE MANAGEMENT ********/
 /************************************/
 
+// scheduleSignature holds definition fields used to detect when an armed
+// schedule must be re-armed. Identity, lifecycle, and runtime fields
+// (schedule_id, status, last_fired_at, automatic_backfill, application_name)
+// are intentionally omitted.
+type scheduleSignature struct {
+	WorkflowName      string
+	WorkflowClassName string
+	Schedule          string
+	ContextJSON       string
+	CronTimezone      string
+	QueueName         string
+	ShardKey          string
+}
+
+func (c *dbosContext) calculateSignature(s WorkflowSchedule) scheduleSignature {
+	return scheduleSignature{
+		WorkflowName:      s.WorkflowName,
+		WorkflowClassName: s.WorkflowClassName,
+		Schedule:          s.Schedule,
+		ContextJSON:       string(s.Context),
+		CronTimezone:      s.CronTimezone,
+		QueueName:         s.QueueName,
+		ShardKey:          s.ShardKey,
+	}
+}
+
 // manage AddFunc to the cron
 func (c *dbosContext) addScheduleCronEntry(
 	scheduleName, cronSchedule string,
@@ -312,32 +338,6 @@ func (c *dbosContext) runScheduleReconciler() {
 			return
 		case <-ticker.C:
 		}
-	}
-}
-
-// scheduleSignature holds definition fields used to detect when an installed
-// cron entry must be restarted after ApplySchedules / reconciler updates.
-// Identity, lifecycle, and runtime fields (schedule_id, status, last_fired_at,
-// automatic_backfill) are intentionally omitted.
-type scheduleSignature struct {
-	WorkflowName      string
-	WorkflowClassName string
-	Schedule          string
-	ContextJSON       string
-	CronTimezone      string
-	QueueName         string
-	ShardKey          string
-}
-
-func (c *dbosContext) calculateSignature(s WorkflowSchedule) scheduleSignature {
-	return scheduleSignature{
-		WorkflowName:      s.WorkflowName,
-		WorkflowClassName: s.WorkflowClassName,
-		Schedule:          s.Schedule,
-		ContextJSON:       string(s.Context),
-		CronTimezone:      s.CronTimezone,
-		QueueName:         s.QueueName,
-		ShardKey:          s.ShardKey,
 	}
 }
 
