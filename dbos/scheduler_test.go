@@ -226,3 +226,21 @@ func TestScheduledEnqueueFailsWithoutAnApplicationVersion(t *testing.T) {
 	assert.Empty(t, wfs)
 	assert.Nil(t, scheduleOf(t, dbosCtx, "versionless").LastFiredAt)
 }
+
+// A backfill wider than one batch and one statement enqueues every tick, once.
+func TestBackfillScheduleOverSeveralBatches(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	registerVersion(t, dbosCtx)
+	require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{ScheduleName: "wide", WorkflowName: "wf", Schedule: "* * * * * *"}))
+	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.Local)
+	const ticks = sysdb.ScheduleFireBatchSize + 600
+	for range 2 {
+		ids, err := BackfillSchedule(dbosCtx, "wide", start, start.Add((ticks+1)*time.Second))
+		require.NoError(t, err)
+		require.Len(t, ids, ticks)
+		assert.Equal(t, "sched-wide-"+start.Add(ticks*time.Second).Format(time.RFC3339), ids[ticks-1])
+		wfs, err := ListWorkflows(dbosCtx, WithFilterScheduleName("wide"), WithFilterLoadInput(false), WithFilterLoadOutput(false))
+		require.NoError(t, err)
+		require.Len(t, wfs, ticks)
+	}
+}

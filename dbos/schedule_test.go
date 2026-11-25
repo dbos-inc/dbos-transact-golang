@@ -696,6 +696,7 @@ func TestBackfillSchedule(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true, schedulerPollingInterval: 100 * time.Millisecond})
 	defer dbosCtx.Shutdown(dbosCtx, 10*time.Second)
 
+	registerVersion(t, dbosCtx)
 	// First register the workflow
 	RegisterWorkflow(dbosCtx, testWorkflowForSchedule)
 
@@ -722,6 +723,10 @@ func TestBackfillSchedule(t *testing.T) {
 	for _, wf := range backfilled {
 		require.Equal(t, WorkflowStatusEnqueued, wf.Status)
 	}
+	// Backfilled ticks don't move last_fired_at; only a live tick can, and none runs here.
+	schedule, err := GetSchedule(dbosCtx, "backfill-schedule")
+	require.NoError(t, err)
+	require.Nil(t, schedule.LastFiredAt)
 
 	// Idempotency: re-running the same backfill should not create duplicate rows
 	// or bump recovery_attempts on the existing ones. Returned IDs should still
