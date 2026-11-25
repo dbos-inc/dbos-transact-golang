@@ -7683,7 +7683,11 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 		}
 		defer tx.Rollback(c)
 
-		for _, spec := range schedules {
+		// Sorted, so concurrent writers lock schedule rows in one order.
+		sorted := slices.SortedStableFunc(slices.Values(schedules), func(a, b ScheduleSpec) int {
+			return strings.Compare(a.ScheduleName, b.ScheduleName)
+		})
+		for _, spec := range sorted {
 			workflowName, err := c.resolveScheduleWorkflowName(spec)
 			if err != nil {
 				return err

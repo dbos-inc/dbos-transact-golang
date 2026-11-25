@@ -652,3 +652,26 @@ func TestBackfillScheduleOverSeveralBatches(t *testing.T) {
 		require.Len(t, wfs, ticks)
 	}
 }
+
+type upsertSpyDB struct {
+	sysdb.SystemDatabase
+	names []string
+}
+
+func (s *upsertSpyDB) UpsertSchedule(ctx context.Context, input sysdb.UpsertScheduleDBInput) error {
+	s.names = append(s.names, input.ScheduleName)
+	return s.SystemDatabase.UpsertSchedule(ctx, input)
+}
+
+func TestApplySchedulesWritesInNameOrder(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	c := dbosCtx.(*dbosContext)
+	spy := &upsertSpyDB{SystemDatabase: c.systemDB}
+	c.systemDB = spy
+	var specs []ScheduleSpec
+	for _, name := range []string{"order-c", "order-a", "order-B"} {
+		specs = append(specs, ScheduleSpec{ScheduleName: name, WorkflowName: "wf", Schedule: "0 0 0 1 1 *"})
+	}
+	require.NoError(t, ApplySchedules(dbosCtx, specs))
+	assert.Equal(t, []string{"order-B", "order-a", "order-c"}, spy.names)
+}
