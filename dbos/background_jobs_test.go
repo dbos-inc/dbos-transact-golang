@@ -195,7 +195,7 @@ func TestBackgroundJobsHoldOneLockSessionAcrossIntervals(t *testing.T) {
 }
 
 // Each application version takes its own background-jobs lock, so every live version runs
-// the jobs, the latest code included.
+// the jobs and fires schedules, the latest code included.
 func TestBackgroundJobsLockIsPerApplicationVersion(t *testing.T) {
 	databaseURL := backendDatabaseURL(t)
 	if !useSqliteBackend() {

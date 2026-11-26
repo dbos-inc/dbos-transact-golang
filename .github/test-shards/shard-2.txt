@@ -1,3 +1,4 @@
+TestAHolderLosingTheLeaseMidPassFiresTheRest
 TestAPlainErrorReadBackIsStoredAsItsMessage
 TestApplicationNameListScoping
 TestApplicationNameQueueIsolation

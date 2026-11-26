@@ -44,8 +44,12 @@ const (
 	// Schedules registered around launch are armed promptly.
 	_SCHEDULE_STARTUP_FAST_POLL_DURATION = 60 * time.Second
 	_SCHEDULE_STARTUP_FAST_POLL_INTERVAL = time.Second
+	// How long a standby keeps a tick no poll has shown fired, or three polling intervals if longer.
+	_SCHEDULE_BUFFER_MIN = time.Hour
 	// How far back a starting process arms each schedule, so a tick missed while its leader died still fires.
 	_SCHEDULE_STARTUP_LOOKBACK = 30 * time.Second
+	// How often a process that isn't firing checks whether it has taken over.
+	_SCHEDULE_STANDBY_CHECK = time.Second
 )
 
 func validateCronSchedule(spec, cronTimezone string) error {
@@ -327,6 +331,14 @@ func (s *scheduler) arm(schedule WorkflowSchedule, after time.Time) *scheduleEnt
 	return entry
 }
 
+// untilDue is how long until the earliest tick is lag old, the longest duration if none.
+func (s *scheduler) untilDue(lag time.Duration) time.Duration {
+	if len(s.heap) == 0 {
+		return math.MaxInt64
+	}
+	return time.Until(s.heap[0].next.Add(lag))
+}
+
 // fireDue fires every due tick, batch by batch, until stop is done.
 func (s *scheduler) fireDue(stop context.Context) {
 	now := time.Now()
@@ -345,6 +357,13 @@ func (s *scheduler) fireDue(stop context.Context) {
 	// Left unstamped, so the process that takes over fires them.
 	for _, entry := range due[fired:] {
 		s.push(entry)
+	}
+}
+
+// skipDue passes over ticks at or before before without firing them.
+func (s *scheduler) skipDue(before time.Time) {
+	for len(s.heap) > 0 && !s.heap[0].next.After(before) {
+		s.advance(heap.Pop(&s.heap).(*scheduleEntry))
 	}
 }
 
@@ -383,4 +402,54 @@ func (s *scheduler) fire(batch []*scheduleEntry) {
 	for _, entry := range batch {
 		s.fire([]*scheduleEntry{entry})
 	}
+}
+
+// run polls schedules until stop is done, firing only while leading(). A standby keeps
+// each tick until a poll shows it fired, so a taker fires all its predecessor missed.
+func (s *scheduler) run(stop context.Context, pollingInterval time.Duration, leading func() bool) {
+	buffer := max(_SCHEDULE_BUFFER_MIN, 3*pollingInterval)
+	startupDeadline := time.Now().Add(_SCHEDULE_STARTUP_FAST_POLL_DURATION)
+	pollTimeout := func() time.Duration {
+		if time.Now().Before(startupDeadline) {
+			return min(_SCHEDULE_STARTUP_FAST_POLL_INTERVAL, pollingInterval)
+		}
+		return pollingInterval
+	}
+	nextPoll := time.Now()
+	for stop.Err() == nil {
+		if !time.Now().Before(nextPoll) {
+			if err := s.poll(); err != nil && s.c.Err() == nil {
+				s.c.logger.Warn("Exception polling schedules", "error", err)
+			}
+			nextPoll = time.Now().Add(pollTimeout())
+		}
+		// Checked once per pass: a holder losing the lease mid-pass still fires all it took.
+		firing := leading()
+		var wait time.Duration
+		if firing {
+			s.fireDue(stop)
+			wait = min(time.Until(nextPoll), s.untilDue(0))
+		} else {
+			s.skipDue(time.Now().Add(-buffer))
+			wait = min(time.Until(nextPoll), s.untilDue(buffer), _SCHEDULE_STANDBY_CHECK)
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-stop.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}
+}
+
+// runScheduler runs this process's scheduler, firing while it holds the background lease.
+func (c *dbosContext) runScheduler() {
+	interval := c.config.SchedulerPollingInterval
+	if interval <= 0 {
+		interval = _DEFAULT_SCHEDULE_POLL_INTERVAL
+	}
+	c.scheduler.run(c, interval, c.backgroundLease.held)
 }

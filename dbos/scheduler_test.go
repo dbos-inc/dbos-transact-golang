@@ -192,6 +192,155 @@ func TestBrokenSchedulesDoNotStopHealthyOnes(t *testing.T) {
 	require.Eventually(t, func() bool { return runsOf("stale") >= 1 }, 10*time.Second, 100*time.Millisecond)
 }
 
+type tickAttempt struct {
+	process string
+	tick    time.Time
+	at      time.Time
+}
+
+// A second process's scheduler fires nothing while this one holds the lease; taking over
+// after an outage, it fires every tick missed and none a poll showed fired.
+func TestOnlyTheLeaseHolderFiresAndATakerFiresWhatItMissed(t *testing.T) {
+	skipIfSqlite(t, "one process per database")
+	local := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	peer := setupDBOS(t, setupDBOSOptions{dropDB: false})
+	RegisterWorkflow(local, testWorkflowForSchedule)
+	const prefix = "sched-lease-ticks-"
+	var mu sync.Mutex
+	var attempts []tickAttempt
+	spy := func(process string) func(sysdb.EnqueueScheduledWorkflowsDBInput) error {
+		return func(input sysdb.EnqueueScheduledWorkflowsDBInput) error {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, id := range tickWorkflowIDs(input) {
+				if tick, err := time.Parse(time.RFC3339, strings.TrimPrefix(id, prefix)); strings.HasPrefix(id, prefix) && err == nil {
+					attempts = append(attempts, tickAttempt{process: process, tick: tick, at: time.Now()})
+				}
+			}
+			return nil
+		}
+	}
+	snapshot := func(process string) []tickAttempt {
+		mu.Lock()
+		defer mu.Unlock()
+		var out []tickAttempt
+		for _, a := range attempts {
+			if a.process == process {
+				out = append(out, a)
+			}
+		}
+		return out
+	}
+	spyOnEnqueues(local, spy("local"))
+	spyOnEnqueues(peer, spy("peer"))
+	require.NoError(t, Launch(local))
+	var peerLeads atomic.Bool
+	startScheduler(t, newScheduler(peer.(*dbosContext)), peerLeads.Load)
+
+	require.NoError(t, CreateSchedule(local, ScheduleSpec{ScheduleName: "lease-ticks", Workflow: testWorkflowForSchedule, Schedule: "* * * * * *"}))
+	require.Eventually(t, func() bool {
+		return local.(*dbosContext).backgroundLease.held() && len(snapshot("local")) >= 4
+	}, 15*time.Second, 200*time.Millisecond)
+	assert.Empty(t, snapshot("peer"))
+
+	// This process stops its background jobs and scheduler, giving up the lease.
+	require.NoError(t, Shutdown(local, 10*time.Second))
+	require.False(t, local.(*dbosContext).backgroundLease.held())
+	lostAt := time.Now()
+	var localLast time.Time
+	for _, a := range snapshot("local") {
+		if a.tick.After(localLast) {
+			localLast = a.tick
+		}
+	}
+	// An outage: nobody fires for a while, then the peer takes over.
+	time.Sleep(5 * time.Second)
+	peerLeads.Store(true)
+
+	require.Eventually(t, func() bool {
+		for _, a := range snapshot("peer") {
+			if a.tick.After(lostAt.Add(6 * time.Second)) {
+				return true
+			}
+		}
+		return false
+	}, 15*time.Second, 200*time.Millisecond, "the peer should catch up")
+	for _, a := range snapshot("local") {
+		assert.False(t, a.at.After(lostAt), "local fired after it stopped: %v", a)
+	}
+	// The peer's polls showed local's ticks fired, so it fired only those after them.
+	for _, a := range snapshot("peer") {
+		assert.True(t, a.tick.After(localLast), "the peer refired %v (local's last tick %v)", a.tick, localLast)
+	}
+	wfs, err := ListWorkflows(peer, WithFilterScheduleName("lease-ticks"))
+	require.NoError(t, err)
+	var fired []time.Time
+	for _, wf := range wfs {
+		tick, err := time.Parse(time.RFC3339, strings.TrimPrefix(wf.ID, prefix))
+		require.NoError(t, err)
+		fired = append(fired, tick)
+	}
+	slices.SortFunc(fired, func(a, b time.Time) int { return a.Compare(b) })
+	for i := 1; i < len(fired); i++ {
+		assert.Equal(t, time.Second, fired[i].Sub(fired[i-1]), "gap in the fired ticks: %v", fired)
+	}
+}
+
+// The lease is checked once per pass, so a holder losing it mid-pass still fires every
+// tick that pass took.
+func TestAHolderLosingTheLeaseMidPassFiresTheRest(t *testing.T) {
+	// Unlaunched, so only the scheduler this test runs fires.
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	RegisterWorkflow(dbosCtx, testWorkflowForSchedule)
+	registerVersion(t, dbosCtx)
+	var leads atomic.Bool
+	leads.Store(true)
+	var mu sync.Mutex
+	var batches []string
+	spyOnEnqueues(dbosCtx, func(input sysdb.EnqueueScheduledWorkflowsDBInput) error {
+		mu.Lock()
+		defer mu.Unlock()
+		batches = append(batches, tickWorkflowIDs(input)...)
+		leads.Store(false)
+		return nil
+	})
+	names := []string{"mid-pass-0", "mid-pass-1", "mid-pass-2"}
+	for _, name := range names {
+		require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{ScheduleName: name, Workflow: testWorkflowForSchedule, Schedule: "* * * * * *"}))
+	}
+	sched := newScheduler(dbosCtx.(*dbosContext))
+	sched.batchSize = 1
+
+	// Away from a second boundary, so the first poll arms all three for one tick.
+	require.Eventually(t, func() bool {
+		frac := time.Now().Nanosecond()
+		return frac > 100_000_000 && frac < 600_000_000
+	}, 2*time.Second, 10*time.Millisecond)
+	startScheduler(t, sched, leads.Load)
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(batches) >= 3
+	}, 10*time.Second, 50*time.Millisecond)
+	mu.Lock()
+	first := slices.Clone(batches[:3])
+	mu.Unlock()
+	// One batch per schedule, all for the same tick, though the lease went after the first.
+	ticks := make(map[string]bool)
+	for _, name := range names {
+		var mine []string
+		for _, id := range first {
+			if strings.HasPrefix(id, "sched-"+name+"-") {
+				mine = append(mine, strings.TrimPrefix(id, "sched-"+name+"-"))
+			}
+		}
+		require.Len(t, mine, 1, "%v", first)
+		ticks[mine[0]] = true
+	}
+	assert.Len(t, ticks, 1, "%v", first)
+}
+
 // A process's first poll arms each schedule after its last fired tick, back at most the
 // startup look-back, so a tick missed while its leader died still fires; later arms start now.
 func TestAStartingProcessArmsFromTheLastFiredTick(t *testing.T) {

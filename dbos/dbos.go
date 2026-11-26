@@ -1064,19 +1064,6 @@ func (c *dbosContext) Launch() error {
 		return err
 	}
 
-	// Start the cron scheduler.
-	c.getWorkflowScheduler().Start()
-	c.workflowSchedulerStarted.Store(true)
-	c.logger.Debug("Workflow scheduler started")
-
-	// Start the dynamic schedule reconciler. It polls the schedules table every
-	// _SCHEDULE_POLL_INTERVAL and reconciles cron entries against DB state.
-	c.scheduleReconcilerWg.Add(1)
-	go func() {
-		defer c.scheduleReconcilerWg.Done()
-		c.runScheduleReconciler()
-	}()
-
 	// Start the background jobs: the delayed release, the timeout sweep and the suspended
 	// pass, run by whichever of this application version's processes holds their lock.
 	c.backgroundJobsWg.Add(1)
@@ -1084,6 +1071,15 @@ func (c *dbosContext) Launch() error {
 		defer c.backgroundJobsWg.Done()
 		c.runBackgroundJobs()
 	}()
+
+	// Start the scheduler. It polls the schedules table on every process and fires while
+	// this process holds the background-jobs lock.
+	c.schedulerWg.Add(1)
+	go func() {
+		defer c.schedulerWg.Done()
+		c.runScheduler()
+	}()
+	c.logger.Debug("Workflow scheduler started")
 
 	// Start the conductor if it has been initialized
 	if c.conductor != nil {
