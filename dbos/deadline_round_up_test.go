@@ -11,30 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCeilUnixMilli(t *testing.T) {
-	base := time.UnixMilli(1_700_000_000_000)
-
-	tests := []struct {
-		name string
-		t    time.Time
-		want int64
-	}{
-		{"a whole millisecond stays", base, 1_700_000_000_000},
-		{"one nanosecond past goes to the next millisecond", base.Add(1), 1_700_000_000_001},
-		{"half a millisecond past goes to the next millisecond", base.Add(500 * time.Microsecond), 1_700_000_000_001},
-		{"the last nanosecond of a millisecond goes to the next millisecond", base.Add(time.Millisecond - 1), 1_700_000_000_001},
-		{"the next whole millisecond stays", base.Add(time.Millisecond), 1_700_000_000_001},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := ceilUnixMilli(tt.t)
-			assert.Equal(t, tt.want, got)
-			assert.False(t, time.UnixMilli(got).Before(tt.t), "the recorded time is never before the time asked")
-		})
-	}
-}
-
 // shortestSleep calls Sleep 30 times and returns the smallest value of (time slept minus time asked).
 // A negative value means that a sleep ended before the time asked.
 func shortestSleep(ctx Context, asked time.Duration) (time.Duration, error) {
