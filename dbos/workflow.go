@@ -3953,7 +3953,7 @@ func (c *dbosContext) Recv(_ Context, topic string, timeout time.Duration, opts 
 	// re-execution the recorded deadline is returned, so only the remaining time is waited.
 	recordDeadline := func() (time.Time, error) {
 		deadlineMs, err := runAsTxn(c, func(ctx context.Context, tx Tx) (int64, error) {
-			return time.Now().Add(timeout).UnixMilli(), nil
+			return ceilUnixMilli(time.Now().Add(timeout)), nil
 		}, WithStepName("DBOS.sleep"), withNextStepID(sleepStepID))
 		return time.UnixMilli(deadlineMs), err
 	}
@@ -4241,7 +4241,7 @@ func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout t
 			// Checkpoint the timeout deadline as a "DBOS.sleep" step before waiting. On
 			// re-execution the recorded deadline is returned, so only the remaining time is waited.
 			deadlineMs, txErr := runAsTxn(c, func(ctx context.Context, tx Tx) (int64, error) {
-				return time.Now().Add(timeout).UnixMilli(), nil
+				return ceilUnixMilli(time.Now().Add(timeout)), nil
 			}, WithStepName("DBOS.sleep"), withNextStepID(sleepStepID))
 			if txErr != nil {
 				return nil, txErr
@@ -4901,6 +4901,13 @@ func WithSleepSuspend() SleepOption {
 	}
 }
 
+// ceilUnixMilli returns t as whole milliseconds since the Unix epoch, rounded up.
+// A wait that runs until the recorded time then never ends before t, like time.Sleep.
+// The value stays whole milliseconds, so other DBOS SDKs read it unchanged.
+func ceilUnixMilli(t time.Time) int64 {
+	return t.Add(time.Millisecond - 1).UnixMilli()
+}
+
 func (c *dbosContext) Sleep(_ Context, duration time.Duration, opts ...SleepOption) (time.Duration, error) {
 	var options sleepOptions
 	for _, opt := range opts {
@@ -4918,7 +4925,7 @@ func (c *dbosContext) Sleep(_ Context, duration time.Duration, opts ...SleepOpti
 	}
 	// Checkpoint the wakeup time as a "DBOS.sleep" step; on re-execution the
 	// recorded deadline is returned, so only the remaining duration is slept.
-	deadline := time.Now().Add(duration)
+	deadline := time.UnixMilli(ceilUnixMilli(time.Now().Add(duration)))
 	deadlineMs, err := runAsTxn(c, func(ctx context.Context, tx Tx) (int64, error) {
 		return deadline.UnixMilli(), nil
 	}, WithStepName("DBOS.sleep"), withCompletedAt(deadline))
