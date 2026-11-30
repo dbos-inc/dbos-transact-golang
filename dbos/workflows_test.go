@@ -5184,13 +5184,15 @@ func TestWorkflowOutcomeIsOwnedByThePendingRow(t *testing.T) {
 	// concurrent resume/recovery/cancel that would do it in production.
 	rewriteRow := func(t *testing.T, workflowID string, status WorkflowStatusType, output *string, errStr string) {
 		t.Helper()
-		q := sysDB.RenderSQL(`UPDATE %sworkflow_status SET status = $1 WHERE workflow_uuid = $2`, schemaPrefix)
-		_, err := sysDB.Pool().Exec(context.Background(), q, status, workflowID)
-		require.NoError(t, err, "failed to rewrite workflow row")
-		q = sysDB.RenderSQL(`INSERT INTO %sworkflow_output (workflow_uuid, output, error) VALUES ($1, $2, $3)
+		// The outcome first: a parked run polling between the two writes must not see a
+		// terminal status whose outcome is not there yet.
+		q := sysDB.RenderSQL(`INSERT INTO %sworkflow_output (workflow_uuid, output, error) VALUES ($1, $2, $3)
 			ON CONFLICT (workflow_uuid) DO UPDATE SET output = EXCLUDED.output, error = EXCLUDED.error`, schemaPrefix)
-		_, err = sysDB.Pool().Exec(context.Background(), q, workflowID, output, errStr)
+		_, err := sysDB.Pool().Exec(context.Background(), q, workflowID, output, errStr)
 		require.NoError(t, err, "failed to rewrite workflow outcome")
+		q = sysDB.RenderSQL(`UPDATE %sworkflow_status SET status = $1 WHERE workflow_uuid = $2`, schemaPrefix)
+		_, err = sysDB.Pool().Exec(context.Background(), q, status, workflowID)
+		require.NoError(t, err, "failed to rewrite workflow row")
 	}
 
 	t.Run("RecordedSuccessSupersedesTheRunResult", func(t *testing.T) {
