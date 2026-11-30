@@ -1189,8 +1189,9 @@ func TestScheduleFiresWithoutLocalRegistration(t *testing.T) {
 	require.Equal(t, scheduleName, enqueued.ScheduleName)
 	require.Equal(t, WorkflowStatusEnqueued, enqueued.Status)
 
-	sched, err := client.GetSchedule(client, scheduleName)
-	require.NoError(t, err)
-	require.NotZero(t, sched)
-	require.NotNil(t, sched.LastFiredAt, "last_fired_at should be updated after the tick")
+	// The tick enqueues the workflow, then records last_fired_at: the enqueued row can be seen first.
+	require.Eventually(t, func() bool {
+		sched, err := client.GetSchedule(client, scheduleName)
+		return err == nil && sched.LastFiredAt != nil
+	}, 5*time.Second, 50*time.Millisecond, "last_fired_at should be updated after the tick")
 }
