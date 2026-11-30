@@ -9038,8 +9038,14 @@ func TestSpecialSteps(t *testing.T) {
 
 		// Flip status and trigger recovery
 		setWorkflowStatusPending(t, dbosCtx, handle.GetWorkflowID())
-		recoveredHandles, err := recoverPendingWorkflows(dbosCtx.(*dbosContext), []string{"local"})
-		require.NoError(t, err, "failed to recover pending workflows")
+		// The workflow's fork is still running and can deadlock with recovery, which then
+		// re-enqueues nothing: try again.
+		var recoveredHandles []WorkflowHandle[any]
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			var err error
+			recoveredHandles, err = recoverPendingWorkflows(dbosCtx.(*dbosContext), []string{"local"})
+			assert.NoError(c, err, "failed to recover pending workflows")
+		}, 10*time.Second, 100*time.Millisecond)
 
 		var recoveredHandle WorkflowHandle[any]
 		for _, h := range recoveredHandles {
