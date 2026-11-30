@@ -2,7 +2,6 @@ package dbos
 
 import (
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -2507,8 +2506,10 @@ func TestClientCustomSqliteDB(t *testing.T) {
 		t.Skip("sqlite-only: exercises ClientConfig.SQLiteSystemDB")
 	}
 
+	// Both handles carry DBOS's recommended pragmas (busy_timeout, WAL): on plain handles, the
+	// client's writes fail with SQLITE_BUSY whenever they meet one of the server's polls.
 	dbPath := filepath.Join(t.TempDir(), "dbos.db")
-	serverDB, err := sql.Open("sqlite", dbPath)
+	serverDB, err := sysdb.OpenSQLitePool(context.Background(), "sqlite:"+dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { serverDB.Close() })
 	serverCtx, err := NewContext(context.Background(), Config{
@@ -2529,7 +2530,7 @@ func TestClientCustomSqliteDB(t *testing.T) {
 	require.NoError(t, Launch(serverCtx))
 	t.Cleanup(func() { Shutdown(serverCtx, 10*time.Second) })
 
-	clientDB, err := sql.Open("sqlite", dbPath)
+	clientDB, err := sysdb.OpenSQLitePool(context.Background(), "sqlite:"+dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { clientDB.Close() })
 
