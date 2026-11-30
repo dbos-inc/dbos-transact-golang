@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 listed=$(cat shard-*.txt | sort)
-actual=$(grep -hoE '^func Test[A-Za-z0-9_]*\(' ../../dbos/*_test.go | sed -E 's/^func //; s/\($//' | sort)
+actual=$(grep -hoE '^func Test[A-Za-z0-9_]*\(' ../../dbos/*_test.go | sed -E 's/^func //; s/\($//' | grep -vx TestMain | sort)
 
 duplicated=$(uniq -d <<<"$listed")
 missing=$(comm -13 <(uniq <<<"$listed") <(echo "$actual"))
