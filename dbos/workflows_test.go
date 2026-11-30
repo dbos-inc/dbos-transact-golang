@@ -8167,7 +8167,10 @@ func TestWorkflowTimeout(t *testing.T) {
 	waitForCancelParent := func(ctx Context, childWorkflowID string) (string, error) {
 		// This workflow will run a child workflow that waits indefinitely until it is cancelled
 		childHandle, err := RunWorkflow(ctx, waitForCancelWorkflow, "child-wait-for-cancel", WithWorkflowID(childWorkflowID))
-		require.NoError(t, err, "failed to start child workflow")
+		if err != nil {
+			// Returned, not required: a failed require ends this goroutine and the handle never resolves.
+			return "", fmt.Errorf("failed to start child workflow: %w", err)
+		}
 
 		// Wait for the child workflow to complete. The terminal error may come
 		// back either wrapped as a DBOS ErrorCodeWorkflowCancelled error or as the raw
@@ -8183,8 +8186,10 @@ func TestWorkflowTimeout(t *testing.T) {
 	RegisterWorkflow(dbosCtx, waitForCancelParent)
 
 	runChildWorkflowTimesout := func(t *testing.T) {
-		// Start a parent workflow that runs a child workflow that waits indefinitely
-		cancelCtx, cancelFunc := WithTimeout(dbosCtx, 1*time.Millisecond)
+		// Start a parent workflow that runs a child workflow that waits indefinitely. The timeout
+		// leaves the parent time to start its child: once it passes, the timeout sweep can cancel
+		// the parent first, and the child is then never started.
+		cancelCtx, cancelFunc := WithTimeout(dbosCtx, 250*time.Millisecond)
 		defer cancelFunc() // Ensure we clean up the context
 
 		childWorkflowID := "child-wait-for-cancel-" + uuid.NewString()
