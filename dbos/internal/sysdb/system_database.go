@@ -6444,7 +6444,7 @@ func (s *SysDB) ReenqueueForRecovery(ctx context.Context, executorIDs []string, 
 		encodedExecutorIDs,
 	}
 	versionClause := ""
-	if appVersion != "" { // appVersion should never be an empty string, but be defensive.
+	if appVersion != "" { // empty: every application version
 		args = append(args, appVersion)
 		versionClause = fmt.Sprintf(" AND application_version = $%d", len(args))
 	}
