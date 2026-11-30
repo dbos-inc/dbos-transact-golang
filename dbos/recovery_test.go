@@ -179,6 +179,55 @@ func TestRecoverWorkflowsAnyVersion(t *testing.T) {
 	assert.Equal(t, "v1", result)
 }
 
+func TestRecoverPendingWorkflowsAnyVersion(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t, testLeakIgnores...) })
+	const executorID = "test-app-version-recovery"
+	databaseURL := backendDatabaseURL(t)
+	resetTestDatabase(t, databaseURL)
+
+	target := func(ctx Context, x string) (string, error) { return x, nil }
+	launch := func(version string) *dbosContext {
+		ctx, err := NewContext(context.Background(), Config{
+			DatabaseURL:        databaseURL,
+			AppName:            "test-app",
+			ApplicationVersion: version,
+			ExecutorID:         executorID,
+		})
+		require.NoError(t, err)
+		RegisterWorkflow(ctx, target, WithWorkflowName("recover-pending-any-version-target"))
+		require.NoError(t, Launch(ctx))
+		t.Cleanup(func() { Shutdown(ctx, 30*time.Second) })
+		return ctx.(*dbosContext)
+	}
+
+	v1 := launch("v1")
+	wfID := uuid.NewString()
+	handle, err := RunWorkflow(v1, target, "v1", WithWorkflowID(wfID))
+	require.NoError(t, err)
+	_, err = handle.GetResult()
+	require.NoError(t, err)
+	setWorkflowStatusPending(t, v1, wfID)
+	Shutdown(v1, 30*time.Second)
+
+	// Recovery at launch covers only its own version, so the v1 workflow is still pending
+	v2 := launch("v2")
+	pending, err := RetrieveWorkflow[string](v2, wfID)
+	require.NoError(t, err)
+	status, err := pending.GetStatus()
+	require.NoError(t, err)
+	require.Equal(t, WorkflowStatusPending, status.Status)
+	require.Equal(t, executorID, status.ExecutorID)
+
+	// Conductor's recovery re-enqueues it on its own version, which this process does not run
+	handles, err := v2.RecoverPendingWorkflows([]string{executorID})
+	require.NoError(t, err)
+	require.Equal(t, []string{wfID}, handleIDs(handles))
+	status, err = handles[0].GetStatus()
+	require.NoError(t, err)
+	assert.Equal(t, WorkflowStatusEnqueued, status.Status)
+	assert.Equal(t, "v1", status.ApplicationVersion)
+}
+
 // failRecoveryReenqueue makes the database reject the recovery statement's update of workflowID, until the returned function is called.
 func failRecoveryReenqueue(t *testing.T, ctx Context, workflowID string) func() {
 	t.Helper()
