@@ -18,8 +18,45 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  test:
+  # Everything but the dbos package's own tests.
+  other:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.x"
+          check-latest: true   # the newest 1.26 patch, not the one cached on the runner
+
+      - name: Check the shard lists
+        run: ./.github/test-shards/check.sh
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Install gotestsum
+        run: go install gotest.tools/gotestsum@latest
+
+      - name: Run the tests of the packages under dbos
+        run: go vet ./... && gotestsum --format github-action -- -race -v -count=1 -timeout 30m $(go list ./... | grep -v '/dbos$')
+        working-directory: ./dbos
+        env:
+          DBOS_TEST_BACKEND: sqlite
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # The dbos package's tests, split over the lists in .github/test-shards.
+  test:
+    name: test (shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -39,7 +76,9 @@ jobs:
         run: go install gotest.tools/gotestsum@latest
 
       - name: Run tests
-        run: go vet ./... && gotestsum --format github-action -- -race -v -count=1 -timeout 30m ./...
+        run: |
+          gotestsum --format github-action -- -race -v -count=1 -timeout 30m \
+            -run "^($(paste -sd '|' ../.github/test-shards/shard-${{ matrix.shard }}.txt))\$" .
         working-directory: ./dbos
         env:
           DBOS_TEST_BACKEND: sqlite
