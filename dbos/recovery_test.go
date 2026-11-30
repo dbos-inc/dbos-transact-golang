@@ -294,3 +294,26 @@ func TestRecoverWorkflowsReturnsStatementError(t *testing.T) {
 	assert.Equal(t, WorkflowStatusPending, status.Status)
 	assert.Equal(t, "dead-executor", status.ExecutorID)
 }
+
+func TestRecoveryReturnsEachWorkflowsExecutor(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	simple := func(ctx Context, input string) (string, error) { return input, nil }
+	RegisterWorkflow(dbosCtx, simple, WithWorkflowName("recovery-executor-workflow"))
+
+	// Nothing is launched, so rows stay where the test puts them.
+	owners := map[string]string{}
+	for _, executorID := range []string{"dead-a", "dead-b", "dead-b"} {
+		handle, err := Enqueue[string](dbosCtx, "recovery-executor-queue", "recovery-executor-workflow", "x")
+		require.NoError(t, err)
+		markWorkflowPending(t, dbosCtx, handle.GetWorkflowID(), executorID)
+		owners[handle.GetWorkflowID()] = executorID
+	}
+
+	recovered, err := recoverExecutorWorkflows(dbosCtx.(*dbosContext), []string{"dead-a", "dead-b"}, "")
+	require.NoError(t, err)
+	got := map[string]string{}
+	for _, workflow := range recovered {
+		got[workflow.ID] = workflow.ExecutorID
+	}
+	assert.Equal(t, owners, got)
+}

@@ -381,7 +381,7 @@ func TestDebouncer(t *testing.T) {
 
 		reenqueued, err := dbosCtxInstance.systemDB.ReenqueueForRecovery(context.Background(), []string{dbosCtxInstance.executorID}, dbosCtxInstance.applicationVersion, models.InternalQueueName)
 		require.NoError(t, err, "failed to re-enqueue workflow for recovery")
-		require.Contains(t, reenqueued, sysdb.RecoveredWorkflow{ID: handle1.GetWorkflowID()}, "should have re-enqueued workflow")
+		require.Contains(t, reenqueued, sysdb.RecoveredWorkflow{ID: handle1.GetWorkflowID(), ExecutorID: dbosCtxInstance.executorID}, "should have re-enqueued workflow")
 
 		recoveredHandle := newWorkflowPollingHandle[any](dbosCtx, handle1.GetWorkflowID(), "")
 		_, err = recoveredHandle.GetResult()

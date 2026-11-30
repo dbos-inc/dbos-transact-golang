@@ -42,11 +42,22 @@ func (c *dbosContext) RecoverWorkflows(_ Context, executorIDs []string) ([]Workf
 	return recoverAnyVersion(c, executorIDs)
 }
 
-// recoverAnyVersion re-enqueues the executors' PENDING workflows of every application version and returns handles to them.
+// recoverAnyVersion re-enqueues the executors' PENDING workflows of every application version and logs how many it moved per executor.
 func recoverAnyVersion(c *dbosContext, executorIDs []string) ([]WorkflowHandle[any], error) {
 	recovered, err := recoverExecutorWorkflows(c, executorIDs, "")
 	if err != nil {
 		return nil, err
+	}
+	counts := make(map[string]int, len(executorIDs))
+	for _, workflow := range recovered {
+		counts[workflow.ExecutorID]++
+	}
+	logged := make(map[string]bool, len(executorIDs))
+	for _, executorID := range executorIDs {
+		if !logged[executorID] {
+			logged[executorID] = true
+			c.logger.Info("Recovering workflows", "count", counts[executorID], "executor_id", executorID)
+		}
 	}
 	return recoveredHandles(c, recovered), nil
 }
