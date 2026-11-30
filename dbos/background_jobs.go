@@ -11,9 +11,10 @@ import (
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 )
 
+// How often one of an application's processes runs its background jobs. Tests shorten it.
+var _BACKGROUND_JOBS_INTERVAL = time.Second
+
 const (
-	// How often one of an application's processes runs its background jobs.
-	_BACKGROUND_JOBS_INTERVAL = time.Second
 	// How long a holder keeps one lock transaction before retaking the lock: a peer can win it then.
 	_BACKGROUND_JOBS_HOLD = 60 * time.Second
 	// Most workflows one sweep transaction cancels.

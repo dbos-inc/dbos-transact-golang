@@ -35,14 +35,10 @@ func (n planNode) nodes() []planNode {
 	return out
 }
 
-// TestLatestApplicationVersionUsesIndexes mirrors the TypeScript test: the
-// newest third of the history belongs to a peer, so a timestamp scan filtered
-// by owner would walk 10000 rows; the two-probe query must touch one row per
-// probe through the 124/125 indexes.
-func TestLatestApplicationVersionUsesIndexes(t *testing.T) {
-	if os.Getenv("DBOS_TEST_BACKEND") == "sqlite" {
-		t.Skip("Postgres plan test")
-	}
+// planTestPool connects to a database of this package's own, created if missing. The dbos
+// package's tests run at the same time as these and empty or drop every DBOS schema in theirs.
+func planTestPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	databaseURL := os.Getenv("DBOS_SYSTEM_DATABASE_URL")
 	if databaseURL == "" {
 		password := os.Getenv("PGPASSWORD")
@@ -51,13 +47,34 @@ func TestLatestApplicationVersionUsesIndexes(t *testing.T) {
 		}
 		databaseURL = fmt.Sprintf("postgres://postgres:%s@localhost:5432/dbos?sslmode=disable", url.QueryEscape(password))
 	}
-	const schema = "dbos_versions_index_test"
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, databaseURL)
+	config, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	config.ConnConfig.Database += "_sysdb_test"
+	ctx := context.Background()
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := createDatabaseIfNotExists(ctx, pool, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
+// TestLatestApplicationVersionUsesIndexes mirrors the TypeScript test: the
+// newest third of the history belongs to a peer, so a timestamp scan filtered
+// by owner would walk 10000 rows; the two-probe query must touch one row per
+// probe through the 124/125 indexes.
+func TestLatestApplicationVersionUsesIndexes(t *testing.T) {
+	if os.Getenv("DBOS_TEST_BACKEND") == "sqlite" {
+		t.Skip("Postgres plan test")
+	}
+	const schema = "dbos_versions_index_test"
+	ctx := context.Background()
+	pool := planTestPool(t)
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -189,21 +206,9 @@ func TestSendWakeUpdateProbesThePrimaryKey(t *testing.T) {
 	if os.Getenv("DBOS_TEST_BACKEND") == "sqlite" {
 		t.Skip("Postgres plan test")
 	}
-	databaseURL := os.Getenv("DBOS_SYSTEM_DATABASE_URL")
-	if databaseURL == "" {
-		password := os.Getenv("PGPASSWORD")
-		if password == "" {
-			password = "dbos"
-		}
-		databaseURL = fmt.Sprintf("postgres://postgres:%s@localhost:5432/dbos?sslmode=disable", url.QueryEscape(password))
-	}
 	const schema = "dbos_wake_plan_test"
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, databaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := planTestPool(t)
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)

@@ -8,8 +8,8 @@ import (
 // InternalQueueName is the reserved queue used internally by DBOS.
 const InternalQueueName = "_dbos_internal_queue"
 
-// DefaultBasePollingInterval is the default queue polling interval.
-const DefaultBasePollingInterval = 1 * time.Second
+// DefaultBasePollingInterval is the default queue polling interval. Tests shorten it.
+var DefaultBasePollingInterval = 1 * time.Second
 
 // RateLimiter's docs live on its public alias in dbos/aliases.go.
 type RateLimiter struct {

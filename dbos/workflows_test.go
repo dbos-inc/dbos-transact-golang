@@ -2629,7 +2629,15 @@ func TestSteps(t *testing.T) {
 					result, err := handle.GetResult()
 					require.NoError(t, err, "a transaction conflict must restart the step, not fail it")
 					require.Equal(t, "ok", result)
-					require.EqualValues(t, 2, txnConflictAttempts.Load(), "the step must run again after the conflict")
+					attempts := txnConflictAttempts.Load()
+					require.GreaterOrEqual(t, attempts, int32(2), "the step must run again after the conflict")
+					maxAttempts := int32(2)
+					if mode.mode == txnConflictDeadlock && level.iso != IsoLevelReadCommitted {
+						// The retry can start before the partner commits: its update then
+						// conflicts with that commit and the step runs a third time.
+						maxAttempts = 3
+					}
+					require.LessOrEqual(t, attempts, maxAttempts, "the step ran more often than its conflicts explain")
 
 					steps, err := GetWorkflowSteps(dbosCtx, wfID)
 					require.NoError(t, err)
@@ -5176,13 +5184,15 @@ func TestWorkflowOutcomeIsOwnedByThePendingRow(t *testing.T) {
 	// concurrent resume/recovery/cancel that would do it in production.
 	rewriteRow := func(t *testing.T, workflowID string, status WorkflowStatusType, output *string, errStr string) {
 		t.Helper()
-		q := sysDB.RenderSQL(`UPDATE %sworkflow_status SET status = $1 WHERE workflow_uuid = $2`, schemaPrefix)
-		_, err := sysDB.Pool().Exec(context.Background(), q, status, workflowID)
-		require.NoError(t, err, "failed to rewrite workflow row")
-		q = sysDB.RenderSQL(`INSERT INTO %sworkflow_output (workflow_uuid, output, error) VALUES ($1, $2, $3)
+		// The outcome first: a parked run polling between the two writes must not see a
+		// terminal status whose outcome is not there yet.
+		q := sysDB.RenderSQL(`INSERT INTO %sworkflow_output (workflow_uuid, output, error) VALUES ($1, $2, $3)
 			ON CONFLICT (workflow_uuid) DO UPDATE SET output = EXCLUDED.output, error = EXCLUDED.error`, schemaPrefix)
-		_, err = sysDB.Pool().Exec(context.Background(), q, workflowID, output, errStr)
+		_, err := sysDB.Pool().Exec(context.Background(), q, workflowID, output, errStr)
 		require.NoError(t, err, "failed to rewrite workflow outcome")
+		q = sysDB.RenderSQL(`UPDATE %sworkflow_status SET status = $1 WHERE workflow_uuid = $2`, schemaPrefix)
+		_, err = sysDB.Pool().Exec(context.Background(), q, status, workflowID)
+		require.NoError(t, err, "failed to rewrite workflow row")
 	}
 
 	t.Run("RecordedSuccessSupersedesTheRunResult", func(t *testing.T) {
@@ -6225,8 +6235,11 @@ func TestRecvStepConflict(t *testing.T) {
 
 	handleA, err := RunWorkflow(dbosCtx, recvConflictWorkflow, topic, WithWorkflowID(workflowID))
 	require.NoError(t, err, "failed to start recv workflow")
+	// Registered and past its deadline checkpoint: a resume that rotates the token before that
+	// checkpoint fails it on the conflict, and the original stops waiting.
 	require.Eventually(t, func() bool {
-		return sysDB.RecvNotifier.WaiterCount(payload) == 1
+		steps, err := GetWorkflowSteps(dbosCtx, workflowID)
+		return err == nil && len(steps) > 0 && sysDB.RecvNotifier.WaiterCount(payload) == 1
 	}, 5*time.Second, 10*time.Millisecond, "the original execution never registered as receiver")
 
 	// Cancel then resume: the resumed execution registers alongside the now-stale original.
@@ -8154,7 +8167,10 @@ func TestWorkflowTimeout(t *testing.T) {
 	waitForCancelParent := func(ctx Context, childWorkflowID string) (string, error) {
 		// This workflow will run a child workflow that waits indefinitely until it is cancelled
 		childHandle, err := RunWorkflow(ctx, waitForCancelWorkflow, "child-wait-for-cancel", WithWorkflowID(childWorkflowID))
-		require.NoError(t, err, "failed to start child workflow")
+		if err != nil {
+			// Returned, not required: a failed require ends this goroutine and the handle never resolves.
+			return "", fmt.Errorf("failed to start child workflow: %w", err)
+		}
 
 		// Wait for the child workflow to complete. The terminal error may come
 		// back either wrapped as a DBOS ErrorCodeWorkflowCancelled error or as the raw
@@ -8170,8 +8186,10 @@ func TestWorkflowTimeout(t *testing.T) {
 	RegisterWorkflow(dbosCtx, waitForCancelParent)
 
 	runChildWorkflowTimesout := func(t *testing.T) {
-		// Start a parent workflow that runs a child workflow that waits indefinitely
-		cancelCtx, cancelFunc := WithTimeout(dbosCtx, 1*time.Millisecond)
+		// Start a parent workflow that runs a child workflow that waits indefinitely. The timeout
+		// leaves the parent time to start its child: once it passes, the timeout sweep can cancel
+		// the parent first, and the child is then never started.
+		cancelCtx, cancelFunc := WithTimeout(dbosCtx, 250*time.Millisecond)
 		defer cancelFunc() // Ensure we clean up the context
 
 		childWorkflowID := "child-wait-for-cancel-" + uuid.NewString()
@@ -8314,12 +8332,14 @@ func TestWorkflowTimeout(t *testing.T) {
 			return status.Status == WorkflowStatusCancelled
 		}, 5*time.Second, 100*time.Millisecond, "workflow did not reach cancelled status in time")
 
-		// Flip the state
-		setWorkflowStatusPending(t, dbosCtx, handle.GetWorkflowID())
-
-		// Recover the pending workflow
-		recoveredHandles, err := recoverPendingWorkflows(dbosCtx.(*dbosContext), []string{"local"})
-		require.NoError(t, err, "failed to recover pending workflows")
+		// Flip the state and recover the pending workflow. Its deadline has passed, so the
+		// timeout sweep can cancel it again before recovery lists it: retry until recovery wins.
+		var recoveredHandles []WorkflowHandle[any]
+		for attempt := 0; len(recoveredHandles) == 0 && attempt < 10; attempt++ {
+			setWorkflowStatusPending(t, dbosCtx, handle.GetWorkflowID())
+			recoveredHandles, err = recoverPendingWorkflows(dbosCtx.(*dbosContext), []string{"local"})
+			require.NoError(t, err, "failed to recover pending workflows")
+		}
 		require.Len(t, recoveredHandles, 1, "expected 1 recovered handle, got %d", len(recoveredHandles))
 		recoveredHandle := recoveredHandles[0]
 		assert.Equal(t, handle.GetWorkflowID(), recoveredHandle.GetWorkflowID(), "expected recovered handle to have same ID")
@@ -9018,8 +9038,14 @@ func TestSpecialSteps(t *testing.T) {
 
 		// Flip status and trigger recovery
 		setWorkflowStatusPending(t, dbosCtx, handle.GetWorkflowID())
-		recoveredHandles, err := recoverPendingWorkflows(dbosCtx.(*dbosContext), []string{"local"})
-		require.NoError(t, err, "failed to recover pending workflows")
+		// The workflow's fork is still running and can deadlock with recovery, which then
+		// re-enqueues nothing: try again.
+		var recoveredHandles []WorkflowHandle[any]
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			var err error
+			recoveredHandles, err = recoverPendingWorkflows(dbosCtx.(*dbosContext), []string{"local"})
+			assert.NoError(c, err, "failed to recover pending workflows")
+		}, 10*time.Second, 100*time.Millisecond)
 
 		var recoveredHandle WorkflowHandle[any]
 		for _, h := range recoveredHandles {

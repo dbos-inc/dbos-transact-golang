@@ -2,7 +2,6 @@ package dbos
 
 import (
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -1234,13 +1233,6 @@ func TestListWorkflows(t *testing.T) {
 			var workflowID string
 			var handle WorkflowHandle[string]
 
-			if i == 5 {
-				firstHalfTime = time.Now()
-				// created_at is stored at millisecond resolution and WithFilterCreatedBefore is
-				// inclusive: keep test-other-5's stamp out of the boundary's tick.
-				time.Sleep(5 * time.Millisecond)
-			}
-
 			if i < 5 {
 				// First 5 workflows: use prefix "test-batch-" and succeed
 				workflowID = fmt.Sprintf("test-batch-%d", i)
@@ -1267,6 +1259,13 @@ func TestListWorkflows(t *testing.T) {
 			// Wait 100ms between workflow starts
 			time.Sleep(100 * time.Millisecond)
 		}
+
+		// The boundary between the two halves, on the database's clock like the created_at
+		// stamps it is compared with: just before test-other-5's, which WithFilterCreatedBefore
+		// includes.
+		boundaryStatus, err := handles[5].GetStatus()
+		require.NoError(t, err, "failed to get the status of workflow 5")
+		firstHalfTime = boundaryStatus.CreatedAt.Add(-time.Millisecond)
 
 		// Wait for all workflows to complete
 		for i, handle := range handles {
@@ -2507,8 +2506,10 @@ func TestClientCustomSqliteDB(t *testing.T) {
 		t.Skip("sqlite-only: exercises ClientConfig.SQLiteSystemDB")
 	}
 
+	// Both handles carry DBOS's recommended pragmas (busy_timeout, WAL): on plain handles, the
+	// client's writes fail with SQLITE_BUSY whenever they meet one of the server's polls.
 	dbPath := filepath.Join(t.TempDir(), "dbos.db")
-	serverDB, err := sql.Open("sqlite", dbPath)
+	serverDB, err := sysdb.OpenSQLitePool(context.Background(), "sqlite:"+dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { serverDB.Close() })
 	serverCtx, err := NewContext(context.Background(), Config{
@@ -2529,7 +2530,7 @@ func TestClientCustomSqliteDB(t *testing.T) {
 	require.NoError(t, Launch(serverCtx))
 	t.Cleanup(func() { Shutdown(serverCtx, 10*time.Second) })
 
-	clientDB, err := sql.Open("sqlite", dbPath)
+	clientDB, err := sysdb.OpenSQLitePool(context.Background(), "sqlite:"+dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { clientDB.Close() })
 

@@ -18,7 +18,8 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  test:
+  # Everything but the dbos package's own tests.
+  other:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -31,6 +32,9 @@ jobs:
         with:
           go-version: "1.26.x"
           check-latest: true   # the newest 1.26 patch, not the one cached on the runner
+
+      - name: Check the shard lists
+        run: ./.github/test-shards/check.sh
 
       - name: Start CockroachDB container
         run: |
@@ -86,8 +90,70 @@ jobs:
           PGUSER: root
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Run the tests of the packages under dbos
+        run: go vet ./... && gotestsum --format github-action -- -race -v -count=1 -timeout 45m $(go list ./... | grep -v '/dbos$')
+        working-directory: ./dbos
+        env:
+          DBOS_SYSTEM_DATABASE_URL: postgresql://root@localhost:26257/dbos?sslmode=disable
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cleanup CockroachDB container
+        if: always()
+        run: docker stop cockroach || true
+
+  # The dbos package's tests, split over the lists in .github/test-shards.
+  test:
+    name: test (shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.x"
+          check-latest: true   # the newest 1.26 patch, not the one cached on the runner
+
+      - name: Start CockroachDB container
+        run: |
+          docker run --rm -d \
+            --name cockroach \
+            -p 26257:26257 \
+            cockroachdb/cockroach:latest \
+            start-single-node --insecure
+
+      - name: Wait for CockroachDB to be ready
+        run: |
+          timeout=60
+          elapsed=0
+          while ! docker exec cockroach cockroach sql --insecure --execute="SHOW CLUSTER SETTING version"; do
+            if [ $elapsed -ge $timeout ]; then
+              echo "CockroachDB failed to start within $timeout seconds"
+              exit 1
+            fi
+            echo "Waiting for CockroachDB to be ready..."
+            sleep 2
+            elapsed=$((elapsed + 2))
+          done
+          echo "CockroachDB is ready!"
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Install gotestsum
+        run: go install gotest.tools/gotestsum@latest
+
       - name: Run tests
-        run: go vet ./... && gotestsum --format github-action -- -race -v -count=1 -timeout 45m ./...
+        run: |
+          gotestsum --format github-action -- -race -v -count=1 -timeout 45m \
+            -run "^($(paste -sd '|' ../.github/test-shards/shard-${{ matrix.shard }}.txt))\$" .
         working-directory: ./dbos
         env:
           DBOS_SYSTEM_DATABASE_URL: postgresql://root@localhost:26257/dbos?sslmode=disable
