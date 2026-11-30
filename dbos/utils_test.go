@@ -20,6 +20,16 @@ import (
 	"go.uber.org/goleak"
 )
 
+// Poll every 100ms instead of every second, so a test does not wait a second per dequeue,
+// handle result or background job.
+func init() {
+	const interval = 100 * time.Millisecond
+	models.DefaultBasePollingInterval = interval
+	sysdb.DBRetryInterval = interval
+	sysdb.NotificationPollInterval = interval
+	_BACKGROUND_JOBS_INTERVAL = interval
+}
+
 func getDatabaseURL() string {
 	databaseURL := os.Getenv("DBOS_SYSTEM_DATABASE_URL")
 	if databaseURL == "" {

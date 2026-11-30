@@ -556,7 +556,14 @@ const (
 	_DB_CONNECTION_RETRY_BASE_DELAY = 1 * time.Second
 	_DB_CONNECTION_RETRY_FACTOR     = 2
 	_DB_CONNECTION_MAX_DELAY        = 120 * time.Second
-	DBRetryInterval                 = 1 * time.Second
+)
+
+// Polling intervals. Tests shorten them.
+var (
+	// How often a polling handle re-reads its workflow's status.
+	DBRetryInterval = 1 * time.Second
+	// How often the poller re-checks recv/getEvent waiters when LISTEN/NOTIFY is unavailable.
+	NotificationPollInterval = 1 * time.Second
 )
 
 // returns the CONCURRENTLY keyword for online index DDL.
@@ -5017,7 +5024,7 @@ func (s *SysDB) notificationPollerLoop(ctx context.Context) {
 
 	s.logger.Debug("DBOS: Starting notification poller loop")
 
-	ticker := time.NewTicker(1 * time.Second)
+	ticker := time.NewTicker(NotificationPollInterval)
 	defer ticker.Stop()
 
 	for {

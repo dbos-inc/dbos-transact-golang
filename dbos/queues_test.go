@@ -1241,7 +1241,11 @@ func TestQueueRateLimiter(t *testing.T) {
 	err := Launch(dbosCtx)
 	require.NoError(t, err, "failed to launch DBOS instance")
 
-	rateLimiterQueue, err := registerWFQ(dbosCtx, "test-rate-limiter-queue", WithRateLimiter(&RateLimiter{Limit: 5, Period: time.Duration(1800 * time.Millisecond)}))
+	// Poll once a second: the next wave then starts well after the period, not right at its
+	// end, where the wave grouping below would count it in the previous wave.
+	rateLimiterQueue, err := registerWFQ(dbosCtx, "test-rate-limiter-queue",
+		WithRateLimiter(&RateLimiter{Limit: 5, Period: time.Duration(1800 * time.Millisecond)}),
+		WithQueueBasePollingInterval(time.Second))
 	require.NoError(t, err)
 
 	limit := 5

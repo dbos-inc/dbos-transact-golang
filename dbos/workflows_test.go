@@ -6225,8 +6225,11 @@ func TestRecvStepConflict(t *testing.T) {
 
 	handleA, err := RunWorkflow(dbosCtx, recvConflictWorkflow, topic, WithWorkflowID(workflowID))
 	require.NoError(t, err, "failed to start recv workflow")
+	// Registered and past its deadline checkpoint: a resume that rotates the token before that
+	// checkpoint fails it on the conflict, and the original stops waiting.
 	require.Eventually(t, func() bool {
-		return sysDB.RecvNotifier.WaiterCount(payload) == 1
+		steps, err := GetWorkflowSteps(dbosCtx, workflowID)
+		return err == nil && len(steps) > 0 && sysDB.RecvNotifier.WaiterCount(payload) == 1
 	}, 5*time.Second, 10*time.Millisecond, "the original execution never registered as receiver")
 
 	// Cancel then resume: the resumed execution registers alongside the now-stale original.
@@ -8314,12 +8317,14 @@ func TestWorkflowTimeout(t *testing.T) {
 			return status.Status == WorkflowStatusCancelled
 		}, 5*time.Second, 100*time.Millisecond, "workflow did not reach cancelled status in time")
 
-		// Flip the state
-		setWorkflowStatusPending(t, dbosCtx, handle.GetWorkflowID())
-
-		// Recover the pending workflow
-		recoveredHandles, err := recoverPendingWorkflows(dbosCtx.(*dbosContext), []string{"local"})
-		require.NoError(t, err, "failed to recover pending workflows")
+		// Flip the state and recover the pending workflow. Its deadline has passed, so the
+		// timeout sweep can cancel it again before recovery lists it: retry until recovery wins.
+		var recoveredHandles []WorkflowHandle[any]
+		for attempt := 0; len(recoveredHandles) == 0 && attempt < 10; attempt++ {
+			setWorkflowStatusPending(t, dbosCtx, handle.GetWorkflowID())
+			recoveredHandles, err = recoverPendingWorkflows(dbosCtx.(*dbosContext), []string{"local"})
+			require.NoError(t, err, "failed to recover pending workflows")
+		}
 		require.Len(t, recoveredHandles, 1, "expected 1 recovered handle, got %d", len(recoveredHandles))
 		recoveredHandle := recoveredHandles[0]
 		assert.Equal(t, handle.GetWorkflowID(), recoveredHandle.GetWorkflowID(), "expected recovered handle to have same ID")
