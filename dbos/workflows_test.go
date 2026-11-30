@@ -2629,7 +2629,15 @@ func TestSteps(t *testing.T) {
 					result, err := handle.GetResult()
 					require.NoError(t, err, "a transaction conflict must restart the step, not fail it")
 					require.Equal(t, "ok", result)
-					require.EqualValues(t, 2, txnConflictAttempts.Load(), "the step must run again after the conflict")
+					attempts := txnConflictAttempts.Load()
+					require.GreaterOrEqual(t, attempts, int32(2), "the step must run again after the conflict")
+					maxAttempts := int32(2)
+					if mode.mode == txnConflictDeadlock && level.iso != IsoLevelReadCommitted {
+						// The retry can start before the partner commits: its update then
+						// conflicts with that commit and the step runs a third time.
+						maxAttempts = 3
+					}
+					require.LessOrEqual(t, attempts, maxAttempts, "the step ran more often than its conflicts explain")
 
 					steps, err := GetWorkflowSteps(dbosCtx, wfID)
 					require.NoError(t, err)
