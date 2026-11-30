@@ -30,6 +30,20 @@ func init() {
 	_BACKGROUND_JOBS_INTERVAL = interval
 }
 
+// Tests connect to the test database directly, whichever runs first: on a new server,
+// create it before any of them.
+func TestMain(m *testing.M) {
+	if !useSqliteBackend() {
+		dbosCtx, err := NewContext(context.Background(), Config{DatabaseURL: getDatabaseURL(), AppName: "test-app"})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "failed to create the test database:", err)
+			os.Exit(1)
+		}
+		Shutdown(dbosCtx, time.Minute)
+	}
+	os.Exit(m.Run())
+}
+
 func getDatabaseURL() string {
 	databaseURL := os.Getenv("DBOS_SYSTEM_DATABASE_URL")
 	if databaseURL == "" {
@@ -110,7 +124,7 @@ func resetTestDatabase(t *testing.T, databaseURL string) {
 
 	if !cleanDatabaseRows(ctx, conn) {
 		conn.Close(ctx)
-		dropTestDatabase(t, databaseURL)
+		recreateTestDatabase(t, databaseURL)
 	}
 }
 
@@ -185,8 +199,8 @@ func cleanDatabaseRows(ctx context.Context, conn *pgx.Conn) bool {
 	return true
 }
 
-// dropTestDatabase drops the test database entirely.
-func dropTestDatabase(t *testing.T, databaseURL string) {
+// recreateTestDatabase drops the test database and creates an empty one.
+func recreateTestDatabase(t *testing.T, databaseURL string) {
 	t.Helper()
 
 	parsedURL, err := pgx.ParseConfig(databaseURL)
@@ -204,6 +218,8 @@ func dropTestDatabase(t *testing.T, databaseURL string) {
 	defer conn.Close(context.Background())
 
 	err = sysdb.DropDatabaseIfExists(context.Background(), conn, dbName)
+	require.NoError(t, err)
+	_, err = conn.Exec(context.Background(), "CREATE DATABASE "+pgx.Identifier{dbName}.Sanitize())
 	require.NoError(t, err)
 }
 
