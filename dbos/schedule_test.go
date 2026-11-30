@@ -205,8 +205,8 @@ func TestScheduleCRUD(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, none)
 
-		// Schedule name prefixes are literal: "_" and "%" are not wildcards
-		for _, name := range []string{`sched_1-a`, `schedA1-a`, `sched%2-a`, `schedZZ2-a`} {
+		// Schedule name prefixes are case-sensitive and treat "_" and "%" literally.
+		for _, name := range []string{`sched_1-a`, `schedA1-a`, `sched%2-a`, `schedZZ2-a`, `Batch-1`, `batch-2`} {
 			require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{
 				ScheduleName: name,
 				Schedule:     "0 0 * * * *",
@@ -214,12 +214,21 @@ func TestScheduleCRUD(t *testing.T) {
 			}))
 			t.Cleanup(func() { _ = DeleteSchedule(dbosCtx, name) })
 		}
-		for prefix, want := range map[string]string{`sched_1`: `sched_1-a`, `sched%2`: `sched%2-a`} {
+		for prefix, want := range map[string]string{`sched_1`: `sched_1-a`, `sched%2`: `sched%2-a`, `Batch-`: `Batch-1`, `batch-`: `batch-2`} {
 			literal, err := ListSchedules(dbosCtx, WithScheduleNamePrefixes(prefix))
 			require.NoError(t, err)
 			require.Len(t, literal, 1, "prefix %q", prefix)
 			require.Equal(t, want, literal[0].ScheduleName)
 		}
+
+		// Several prefixes return the union of their literal matches.
+		multi, err := ListSchedules(dbosCtx, WithScheduleNamePrefixes(`Batch-`, `sched_1`, `sched%2`))
+		require.NoError(t, err)
+		multiNames := make([]string, len(multi))
+		for i, s := range multi {
+			multiNames[i] = s.ScheduleName
+		}
+		require.ElementsMatch(t, []string{`Batch-1`, `sched_1-a`, `sched%2-a`}, multiNames)
 	})
 
 	t.Run("DuplicateName", func(t *testing.T) {

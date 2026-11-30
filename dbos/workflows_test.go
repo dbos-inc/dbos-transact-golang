@@ -11403,6 +11403,39 @@ func TestGetStepAggregates(t *testing.T) {
 		}
 	})
 
+	t.Run("FilterByWorkflowIDPrefix", func(t *testing.T) {
+		// Prefixes are case-sensitive: "StepAgg-" must not match "stepagg-2".
+		for _, id := range []string{"StepAgg-1", "stepagg-2"} {
+			handle, err := RunWorkflow(dbosCtx, stepAggregatesWorkflow, id, WithWorkflowID(id))
+			require.NoError(t, err)
+			_, err = handle.GetResult()
+			require.NoError(t, err)
+		}
+
+		rows, err := GetStepAggregates(dbosCtx, GetStepAggregatesInput{
+			GroupByFunctionName: true,
+			SelectCount:         true,
+			WorkflowIDPrefix:    []string{"StepAgg-"},
+		})
+		require.NoError(t, err)
+		counts := map[string]int64{}
+		for _, r := range rows {
+			require.NotNil(t, r.Group["function_name"])
+			require.NotNil(t, r.Count)
+			counts[*r.Group["function_name"]] = *r.Count
+		}
+		assert.Equal(t, map[string]int64{"aggStepOK": 2, "aggStepBad": 1}, counts)
+
+		// Filter by nonexistent prefix yields no rows
+		rows, err = GetStepAggregates(dbosCtx, GetStepAggregatesInput{
+			GroupByFunctionName: true,
+			SelectCount:         true,
+			WorkflowIDPrefix:    []string{"nonexistent-prefix-"},
+		})
+		require.NoError(t, err)
+		assert.Empty(t, rows)
+	})
+
 	t.Run("NoGroupByReturnsError", func(t *testing.T) {
 		_, err := GetStepAggregates(dbosCtx, GetStepAggregatesInput{SelectCount: true})
 		require.Error(t, err)
