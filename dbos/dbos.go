@@ -307,6 +307,9 @@ type Context interface {
 	GetAuthenticatedUser() (string, error)                                                                  // Get the authenticated user of the current workflow, empty if none (only available within workflows)
 	GetShardKey() (string, error)                                                                           // Get the shard key of the current workflow, empty if unsharded (only available within workflows)
 
+	// Workflow management
+	RecoverWorkflows(_ Context, executorIDs []string) ([]WorkflowHandle[any], error) // Re-enqueue the given executors' PENDING workflows, on every application version, and return their handles (not available within workflows)
+
 	// Registration
 	ListRegisteredWorkflows(_ Context) []WorkflowRegistryEntry // List workflows registered in this process
 	ListenQueues(_ Context, names ...string)                   // Replace the set of queues this process listens to (each call replaces the whole set)

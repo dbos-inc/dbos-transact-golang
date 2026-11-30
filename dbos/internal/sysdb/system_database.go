@@ -6418,8 +6418,9 @@ func (s *SysDB) DeadLetterWorkflows(ctx context.Context, workflowIDs []string, m
 
 // RecoveredWorkflow is a workflow ReenqueueForRecovery handed back to a queue.
 type RecoveredWorkflow struct {
-	ID       string
-	ShardKey string // empty on an unsharded system database
+	ID         string
+	ShardKey   string // empty on an unsharded system database
+	ExecutorID string // the executor the workflow was PENDING on
 }
 
 // ReenqueueForRecovery returns the PENDING workflows of the given executors
@@ -6444,7 +6445,7 @@ func (s *SysDB) ReenqueueForRecovery(ctx context.Context, executorIDs []string, 
 		encodedExecutorIDs,
 	}
 	versionClause := ""
-	if appVersion != "" { // appVersion should never be an empty string, but be defensive.
+	if appVersion != "" { // empty: every application version
 		args = append(args, appVersion)
 		versionClause = fmt.Sprintf(" AND application_version = $%d", len(args))
 	}
@@ -6459,7 +6460,7 @@ func (s *SysDB) ReenqueueForRecovery(ctx context.Context, executorIDs []string, 
 			      queue_name = COALESCE(NULLIF(queue_name, ''), $2)
 			  WHERE status = $3
 			    AND %s%s%s
-			  RETURNING workflow_uuid`, s.dialect.SchemaPrefix(s.schema), s.dialect.NowMsSQL(), executorClause, versionClause, appNameClause)
+			  RETURNING workflow_uuid, executor_id`, s.dialect.SchemaPrefix(s.schema), s.dialect.NowMsSQL(), executorClause, versionClause, appNameClause)
 
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
@@ -6469,11 +6470,11 @@ func (s *SysDB) ReenqueueForRecovery(ctx context.Context, executorIDs []string, 
 
 	var recovered []RecoveredWorkflow
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, executorID string
+		if err := rows.Scan(&id, &executorID); err != nil {
 			return nil, fmt.Errorf("failed to scan re-enqueued workflow id: %w", err)
 		}
-		recovered = append(recovered, RecoveredWorkflow{ID: id})
+		recovered = append(recovered, RecoveredWorkflow{ID: id, ExecutorID: executorID})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("failed to read re-enqueued workflow ids: %w", err)
@@ -6495,9 +6496,9 @@ func (s *SysDB) reenqueueShardedForRecovery(ctx context.Context, executorIDs []s
 		args = append(args, s.appName)
 		appNameClause = " AND " + nameFilterSQL("application_name", len(args))
 	}
-	findQuery := s.RenderSQL(`SELECT workflow_uuid, shard_key FROM %sworkflow_status
+	findQuery := s.RenderSQL(`SELECT workflow_uuid, shard_key, executor_id FROM %sworkflow_status
 		WHERE status = $1 AND executor_id = ANY($2)`+versionClause+appNameClause, s.dialect.SchemaPrefix(s.schema))
-	keys, byKey, err := s.idsByKey(ctx, findQuery, args)
+	keys, byKey, executorOf, err := s.findShardedForRecovery(ctx, findQuery, args)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find workflows to recover: %w", err)
 	}
@@ -6533,13 +6534,37 @@ func (s *SysDB) reenqueueShardedForRecovery(ctx context.Context, executorIDs []s
 			continue
 		}
 		for _, id := range ids {
-			recovered = append(recovered, RecoveredWorkflow{ID: id, ShardKey: key})
+			recovered = append(recovered, RecoveredWorkflow{ID: id, ShardKey: key, ExecutorID: executorOf[[2]string{key, id}]})
 		}
 	}
 	if len(failures) > 0 && len(recovered) == 0 {
 		return nil, fmt.Errorf("failed to re-enqueue workflows for recovery: %w", errors.Join(failures...))
 	}
 	return recovered, nil
+}
+
+// findShardedForRecovery runs the recovery read, grouping workflow IDs by shard key as idsByKey does, and maps each (shard key, ID) to its executor.
+func (s *SysDB) findShardedForRecovery(ctx context.Context, query string, args []any) ([]string, map[string][]string, map[[2]string]string, error) {
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	byKey := make(map[string][]string)
+	executorOf := make(map[[2]string]string)
+	for rows.Next() {
+		var id, key, executorID string
+		if err := rows.Scan(&id, &key, &executorID); err != nil {
+			return nil, nil, nil, err
+		}
+		if _, ok := byKey[key]; !ok {
+			keys = append(keys, key)
+		}
+		byKey[key] = append(byKey[key], id)
+		executorOf[[2]string{key, id}] = executorID
+	}
+	return keys, byKey, executorOf, rows.Err()
 }
 
 // GetQueuePartitions returns all unique partition keys for enqueued workflows in a queue.

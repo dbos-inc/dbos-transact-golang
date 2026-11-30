@@ -206,6 +206,19 @@ type setupDBOSOptions struct {
 	appName                  string // application name (defaults to "test-app")
 }
 
+var testLeakIgnores = []goleak.Option{
+	// Ignore pgx health checks
+	// https://github.com/jackc/pgx/blob/15bca4a4e14e0049777c1245dba4c16300fe4fd0/pgxpool/pool.go#L417
+	goleak.IgnoreAnyFunction("github.com/jackc/pgx/v5/pgxpool.(*Pool).backgroundHealthCheck"),
+	goleak.IgnoreAnyFunction("github.com/jackc/pgx/v5/pgxpool.(*Pool).triggerHealthCheck"),
+	goleak.IgnoreAnyFunction("github.com/jackc/pgx/v5/pgxpool.(*Pool).triggerHealthCheck.func1"),
+	// database/sql's connectionOpener/connectionCleaner exit after
+	// Close but slightly after goleak's check fires. Ignored under
+	// the sqlite backend.
+	goleak.IgnoreAnyFunction("database/sql.(*DB).connectionOpener"),
+	goleak.IgnoreAnyFunction("database/sql.(*DB).connectionCleaner"),
+}
+
 /* Test database setup */
 func setupDBOS(t *testing.T, opts setupDBOSOptions) Context {
 	t.Helper()
@@ -244,18 +257,7 @@ func setupDBOS(t *testing.T, opts setupDBOSOptions) Context {
 		}
 		dbosCtx = nil
 		if opts.checkLeaks {
-			goleak.VerifyNone(t,
-				// Ignore pgx health checks
-				// https://github.com/jackc/pgx/blob/15bca4a4e14e0049777c1245dba4c16300fe4fd0/pgxpool/pool.go#L417
-				goleak.IgnoreAnyFunction("github.com/jackc/pgx/v5/pgxpool.(*Pool).backgroundHealthCheck"),
-				goleak.IgnoreAnyFunction("github.com/jackc/pgx/v5/pgxpool.(*Pool).triggerHealthCheck"),
-				goleak.IgnoreAnyFunction("github.com/jackc/pgx/v5/pgxpool.(*Pool).triggerHealthCheck.func1"),
-				// database/sql's connectionOpener/connectionCleaner exit after
-				// Close but slightly after goleak's check fires. Ignored under
-				// the sqlite backend.
-				goleak.IgnoreAnyFunction("database/sql.(*DB).connectionOpener"),
-				goleak.IgnoreAnyFunction("database/sql.(*DB).connectionCleaner"),
-			)
+			goleak.VerifyNone(t, testLeakIgnores...)
 		}
 	})
 

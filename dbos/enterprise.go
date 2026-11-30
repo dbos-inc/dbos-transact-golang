@@ -187,7 +187,7 @@ func (c *dbosContext) AutoUpgradableWorkflows() []string {
 }
 func (c *dbosContext) HoldsBackgroundJobsLock() bool { return c.backgroundLease.held() }
 func (c *dbosContext) RecoverPendingWorkflows(executorIDs []string) ([]WorkflowHandle[any], error) {
-	return recoverPendingWorkflows(c, executorIDs)
+	return recoverAnyVersion(c, executorIDs)
 }
 func (c *dbosContext) RewindWorkflows(input sysdb.RewindWorkflowsDBInput) error {
 	uncancellableCtx := WithoutCancel(c)
