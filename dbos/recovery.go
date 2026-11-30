@@ -1,6 +1,8 @@
 package dbos
 
 import (
+	"errors"
+
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 )
@@ -27,4 +29,40 @@ func recoveredHandles(ctx *dbosContext, recovered []sysdb.RecoveredWorkflow) []W
 		workflowHandles = append(workflowHandles, newWorkflowPollingHandle[any](ctx, workflow.ID, workflow.ShardKey))
 	}
 	return workflowHandles
+}
+
+func (c *dbosContext) RecoverWorkflows(_ Context, executorIDs []string) ([]WorkflowHandle[any], error) {
+	if !c.launched.Load() {
+		return nil, models.NewInitializationError("DBOS must be launched before recovering workflows; call Launch first")
+	}
+	// Recovery can re-enqueue the calling workflow, fencing it out of its own execution.
+	if state, ok := c.Value(workflowStateKey).(*workflowState); ok && state != nil {
+		return nil, errors.New("DBOS.RecoverWorkflows cannot be called from within a workflow or step")
+	}
+	return recoverAnyVersion(c, executorIDs)
+}
+
+// recoverAnyVersion re-enqueues the executors' PENDING workflows of every application version and returns handles to them.
+func recoverAnyVersion(c *dbosContext, executorIDs []string) ([]WorkflowHandle[any], error) {
+	recovered, err := recoverExecutorWorkflows(c, executorIDs, "")
+	if err != nil {
+		return nil, err
+	}
+	return recoveredHandles(c, recovered), nil
+}
+
+// RecoverWorkflows re-enqueues the given executors' PENDING workflows, on every application version, and returns handles to them.
+func RecoverWorkflows[R any](ctx Context, executorIDs []string) ([]WorkflowHandle[R], error) {
+	if ctx == nil {
+		return nil, errors.New("ctx cannot be nil")
+	}
+	anyHandles, err := ctx.RecoverWorkflows(ctx, executorIDs)
+	if err != nil {
+		return nil, err
+	}
+	handles := make([]WorkflowHandle[R], 0, len(anyHandles))
+	for _, h := range anyHandles {
+		handles = append(handles, typedHandle[R](ctx, h))
+	}
+	return handles, nil
 }
