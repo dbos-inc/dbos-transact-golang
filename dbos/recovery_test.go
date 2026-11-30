@@ -178,3 +178,70 @@ func TestRecoverWorkflowsAnyVersion(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "v1", result)
 }
+
+// failRecoveryReenqueue makes the database reject the recovery statement's update of workflowID, until the returned function is called.
+func failRecoveryReenqueue(t *testing.T, ctx Context, workflowID string) func() {
+	t.Helper()
+	sysDB := ctx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	prefix := sysDB.Dialect().SchemaPrefix(sysDB.Schema())
+	var create, drop []string
+	if useSqliteBackend() {
+		create = []string{fmt.Sprintf(`CREATE TRIGGER recover_fail BEFORE UPDATE ON %sworkflow_status FOR EACH ROW
+			WHEN OLD.workflow_uuid = '%s' AND NEW.status = 'ENQUEUED'
+			BEGIN SELECT RAISE(ABORT, 'recovery re-enqueue refused'); END`, prefix, workflowID)}
+		drop = []string{`DROP TRIGGER IF EXISTS recover_fail`}
+	} else {
+		create = []string{
+			fmt.Sprintf(`CREATE FUNCTION %srecover_fail() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+			BEGIN
+				IF OLD.workflow_uuid = '%s' AND NEW.status = 'ENQUEUED' THEN
+					RAISE EXCEPTION 'recovery re-enqueue refused';
+				END IF;
+				RETURN NEW;
+			END $$`, prefix, workflowID),
+			fmt.Sprintf(`CREATE TRIGGER recover_fail BEFORE UPDATE ON %sworkflow_status FOR EACH ROW EXECUTE FUNCTION %srecover_fail()`, prefix, prefix),
+		}
+		drop = []string{
+			fmt.Sprintf(`DROP TRIGGER IF EXISTS recover_fail ON %sworkflow_status`, prefix),
+			fmt.Sprintf(`DROP FUNCTION IF EXISTS %srecover_fail()`, prefix),
+		}
+	}
+	restore := func() {
+		for _, q := range drop {
+			_, err := sysDB.Pool().Exec(context.Background(), q)
+			require.NoError(t, err)
+		}
+	}
+	t.Cleanup(restore)
+	for _, q := range create {
+		_, err := sysDB.Pool().Exec(context.Background(), q)
+		require.NoError(t, err)
+	}
+	return restore
+}
+
+func TestRecoverWorkflowsReturnsStatementError(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	target := func(ctx Context, x int) (int, error) { return x, nil }
+	RegisterWorkflow(dbosCtx, target, WithWorkflowName("recover-workflows-error-target"))
+	require.NoError(t, Launch(dbosCtx))
+
+	wfID := uuid.NewString()
+	handle, err := RunWorkflow(dbosCtx, target, 1, WithWorkflowID(wfID))
+	require.NoError(t, err)
+	_, err = handle.GetResult()
+	require.NoError(t, err)
+	markWorkflowPending(t, dbosCtx, wfID, "dead-executor")
+
+	// A re-enqueue the database rejects fails the call, and nothing moves
+	restore := failRecoveryReenqueue(t, dbosCtx, wfID)
+	handles, err := RecoverWorkflows[int](dbosCtx, []string{"dead-executor"})
+	restore()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "recovery re-enqueue refused")
+	assert.Nil(t, handles)
+	status, err := handle.GetStatus()
+	require.NoError(t, err)
+	assert.Equal(t, WorkflowStatusPending, status.Status)
+	assert.Equal(t, "dead-executor", status.ExecutorID)
+}
