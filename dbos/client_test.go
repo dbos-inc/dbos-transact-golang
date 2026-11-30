@@ -1559,6 +1559,7 @@ func TestListWorkflows(t *testing.T) {
 			`customer%2`: `customer%2-job`,
 			`back\slash`: `back\slash-job`,
 			`Batch-`:     `Batch-1`,
+			`batch-`:     `batch-2`,
 		} {
 			literal, err := client.ListWorkflows(client, WithFilterWorkflowIDPrefix(prefix))
 			require.NoError(t, err, "failed to list workflows by prefix %q", prefix)
