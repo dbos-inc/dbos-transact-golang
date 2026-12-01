@@ -232,6 +232,12 @@ var sqliteMigration129SQL string
 //go:embed migrations/sqlite/131_create_external_objects.sql
 var sqliteMigration131SQL string
 
+//go:embed migrations/sqlite/134_add_workflow_status_archive_pending.sql
+var sqliteMigration134SQL string
+
+//go:embed migrations/sqlite/135_create_workflow_status_archive_pending_index.sql
+var sqliteMigration135SQL string
+
 // BuildSqliteMigrations returns the SQLite migration list. Versions mirror pg
 // numbering (matching Python's sqlite_migrations); pg migrations 10, 14, 20,
 // 38, 39, 43, 44, 105, 113, and 130 have no SQLite counterpart and are omitted.
@@ -308,6 +314,8 @@ func BuildSqliteMigrations() []MigrationFile {
 		{Version: 128, SQL: sqliteMigration128SQL},
 		{Version: 129, SQL: sqliteMigration129SQL},
 		{Version: 131, SQL: sqliteMigration131SQL},
+		{Version: 134, SQL: sqliteMigration134SQL},
+		{Version: 135, SQL: sqliteMigration135SQL},
 	}
 }
 
