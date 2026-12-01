@@ -176,6 +176,9 @@ type SysDB struct {
 	sharding ShardingBackend
 
 	customPool bool
+
+	batchCursorsMu sync.Mutex
+	batchCursors   map[batchCursorKey]int64 // EnqueueWorkflows' next created_at per (queue, partition key)
 }
 
 func (s *SysDB) owner() *string {

@@ -1,8 +1,10 @@
 package sysdb
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -21,8 +23,17 @@ type EnqueueWorkflowsDBInput struct {
 	Workflows []models.WorkflowStatus // ENQUEUED, with no deduplication ID
 }
 
+// A created_at cursor's scope: a partition key on one queue.
+type batchCursorKey struct {
+	queueName    string
+	partitionKey string
+}
+
 type batchRow struct {
 	status *models.WorkflowStatus
+	keyed  bool
+	key    batchCursorKey
+	index  int64 // Position among its key's rows, in batch order
 }
 
 // EnqueueWorkflows inserts ENQUEUED workflows in one transaction, skipping existing IDs,
@@ -35,6 +46,8 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 		return nil, nil
 	}
 	rows := make([]batchRow, len(input.Workflows))
+	counts := make(map[batchCursorKey]int64)
+	var keys []batchCursorKey
 	for i := range input.Workflows {
 		status := &input.Workflows[i]
 		if status.Status != models.WorkflowStatusEnqueued {
@@ -47,7 +60,40 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 			return nil, errShardKeyUnsharded
 		}
 		rows[i] = batchRow{status: status}
+		if status.QueuePartitionKey == "" {
+			continue
+		}
+		key := batchCursorKey{queueName: status.QueueName, partitionKey: status.QueuePartitionKey}
+		if _, ok := counts[key]; !ok {
+			keys = append(keys, key)
+		}
+		rows[i].keyed, rows[i].key, rows[i].index = true, key, counts[key]
+		counts[key]++
 	}
+	// A batch with no keyed row reads nothing.
+	var nowMs int64
+	var seeds map[batchCursorKey]int64
+	if len(keys) > 0 {
+		var err error
+		if nowMs, seeds, err = s.readClockAndSeeds(ctx, s.unseenBatchKeys(keys)); err != nil {
+			return nil, err
+		}
+	}
+	// Reserve each key's range and move its cursor past it before the insert: concurrent batches
+	// on a key get disjoint ranges, and a failed or unacknowledged batch leaves a gap.
+	firsts := make(map[batchCursorKey]int64, len(keys))
+	s.batchCursorsMu.Lock()
+	if s.batchCursors == nil {
+		s.batchCursors = make(map[batchCursorKey]int64)
+	}
+	for key, seed := range seeds {
+		s.batchCursors[key] = max(s.batchCursors[key], seed+1)
+	}
+	for _, key := range keys {
+		firsts[key] = max(nowMs, s.batchCursors[key])
+		s.batchCursors[key] = firsts[key] + counts[key]
+	}
+	s.batchCursorsMu.Unlock()
 
 	tx, err := s.pool.BeginTx(ctx, TxOptions{})
 	if err != nil {
@@ -60,6 +106,8 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 		if !row.keyed {
 			return statementMsSQL(s.dialect)
 		}
+		*args = append(*args, firsts[row.key]+row.index)
+		return fmt.Sprintf("CAST($%d AS BIGINT)", len(*args))
 	}
 	// The text varies with the row count, so it is neither prepared nor cached.
 	var mode []any
@@ -137,6 +185,88 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 	return slices.Sorted(maps.Keys(inserted)), nil
 }
 
+func (s *SysDB) unseenBatchKeys(keys []batchCursorKey) []batchCursorKey {
+	s.batchCursorsMu.Lock()
+	defer s.batchCursorsMu.Unlock()
+	var unseen []batchCursorKey
+	for _, key := range keys {
+		if _, ok := s.batchCursors[key]; !ok {
+			unseen = append(unseen, key)
+		}
+	}
+	return unseen
+}
+
+// readClockAndSeeds reads the database's time in milliseconds and, in the same statement, the
+// highest created_at among each unseen key's ENQUEUED and PENDING rows.
+func (s *SysDB) readClockAndSeeds(ctx context.Context, unseen []batchCursorKey) (int64, map[batchCursorKey]int64, error) {
+	query := "SELECT 0, NULL, NULL, " + s.dialect.NowMsSQL()
+	var args []any
+	if len(unseen) > 0 {
+		args = []any{string(models.WorkflowStatusEnqueued), string(models.WorkflowStatusPending)}
+		inList := func(values []string) string {
+			placeholders := make([]string, len(values))
+			for i, value := range values {
+				args = append(args, value)
+				placeholders[i] = fmt.Sprintf("$%d", len(args))
+			}
+			return strings.Join(placeholders, ", ")
+		}
+		queues := inList(uniqueSorted(unseen, func(k batchCursorKey) string { return k.queueName }))
+		partitionKeys := inList(uniqueSorted(unseen, func(k batchCursorKey) string { return k.partitionKey }))
+		// One arm per status, so the partition dequeue index can seek on the partition key.
+		arm := func(status string) string {
+			return fmt.Sprintf(`SELECT 1, queue_name, queue_partition_key, MAX(created_at) FROM %sworkflow_status
+				WHERE queue_name IN (%s) AND queue_partition_key IN (%s) AND status = %s
+				GROUP BY queue_name, queue_partition_key`, s.dialect.SchemaPrefix(s.schema), queues, partitionKeys, status)
+		}
+		query += " UNION ALL " + arm("$1") + " UNION ALL " + arm("$2")
+	}
+	// The text varies with the number of keys, so it is neither prepared nor cached.
+	if s.dialect.Name() != DialectSQLite {
+		args = append([]any{pgx.QueryExecModeExec}, args...)
+	}
+	rows, err := s.pool.Query(ctx, s.dialect.RewriteQuery(query), args...)
+	if err != nil {
+		return 0, nil, fmt.Errorf("failed to read the database clock and the partition keys' latest created_at: %w", err)
+	}
+	defer rows.Close()
+	requested := make(map[batchCursorKey]bool, len(unseen))
+	for _, key := range unseen {
+		requested[key] = true
+	}
+	var now int64
+	var clockRead bool
+	seeds := make(map[batchCursorKey]int64)
+	for rows.Next() {
+		var kind int
+		var queueName, partitionKey *string
+		var value *int64
+		if err := rows.Scan(&kind, &queueName, &partitionKey, &value); err != nil {
+			return 0, nil, fmt.Errorf("failed to scan the database clock or a partition key's latest created_at: %w", err)
+		}
+		if value == nil {
+			continue
+		}
+		if kind == 0 {
+			now, clockRead = *value, true
+			continue
+		}
+		key := batchCursorKey{queueName: *queueName, partitionKey: *partitionKey}
+		// The IN lists cross, so groups can come back for pairs this batch did not ask about.
+		if requested[key] {
+			seeds[key] = max(seeds[key], *value)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, nil, fmt.Errorf("failed to read the database clock and the partition keys' latest created_at: %w", err)
+	}
+	if !clockRead {
+		return 0, nil, errors.New("failed to read the database clock")
+	}
+	return now, seeds, nil
+}
+
 // scanIDs runs query, adding the IDs it returns to ids.
 func scanIDs(ctx context.Context, tx Tx, query string, args []any, ids map[string]bool) error {
 	rows, err := tx.Query(ctx, query, args...)
@@ -181,4 +311,13 @@ func timeoutMs(wf *models.WorkflowStatus) *int64 {
 		return nil
 	}
 	return new(wf.Timeout.Round(time.Millisecond).Milliseconds())
+}
+
+func uniqueSorted(keys []batchCursorKey, field func(batchCursorKey) string) []string {
+	values := make([]string, len(keys))
+	for i, key := range keys {
+		values[i] = field(key)
+	}
+	slices.SortFunc(values, cmp.Compare)
+	return slices.Compact(values)
 }
