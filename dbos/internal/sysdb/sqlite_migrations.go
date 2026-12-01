@@ -240,7 +240,7 @@ var sqliteMigration135SQL string
 
 // BuildSqliteMigrations returns the SQLite migration list. Versions mirror pg
 // numbering (matching Python's sqlite_migrations); pg migrations 10, 14, 20,
-// 38, 39, 43, 44, 105, 113, and 130 have no SQLite counterpart and are omitted.
+// 38, 39, 43, 44, 105, 113, 130, 132, and 133 have no SQLite counterpart and are omitted.
 func BuildSqliteMigrations() []MigrationFile {
 	return []MigrationFile{
 		{Version: 1, SQL: sqliteMigration1SQL},
