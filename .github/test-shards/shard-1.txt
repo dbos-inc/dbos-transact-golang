@@ -46,6 +46,7 @@ TestRunnerResumesAfterInvalidIndex
 TestSQLiteConnectionStringForms
 TestScheduleOwnerRoutesTrigger
 TestSelect
+TestSharedMigrationsThrough135
 TestShouldMigrate
 TestShutdownJoinsScheduleReconciler
 TestSystemDBIdleTransactionTimeout
