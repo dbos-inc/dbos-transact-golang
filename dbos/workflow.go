@@ -16,9 +16,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/epochms"
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
+	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/timeutil"
 
 	"github.com/google/uuid"
 )
@@ -1500,7 +1500,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	}
 	// The stored deadline is whole milliseconds rounded up. A parent's deadline is stored the same way, so round before comparing.
 	if !deadline.IsZero() {
-		deadline = time.UnixMilli(epochms.Ceil(deadline))
+		deadline = time.UnixMilli(timeutil.RoundUpUnixMilli(deadline))
 	}
 	// When enqueuing or delaying, we do not set a deadline. It'll be computed with the timeout during dequeue.
 	// However, we set the deadline if the workflow is a children that inherits its parent's.
@@ -1788,7 +1788,7 @@ func (c *dbosContext) executeWorkflow(fn WorkflowFunc, input any, exec workflowE
 	// If the workflow has a timeout but no deadline, compute the deadline from the timeout.
 	// Else use the durable deadline.
 	if exec.timeout > 0 && exec.deadline.IsZero() {
-		wfState.deadline = time.UnixMilli(epochms.Ceil(time.Now().Add(exec.timeout)))
+		wfState.deadline = time.UnixMilli(timeutil.RoundUpUnixMilli(time.Now().Add(exec.timeout)))
 	} else if !exec.deadline.IsZero() {
 		wfState.deadline = exec.deadline
 	}
@@ -3958,7 +3958,7 @@ func (c *dbosContext) Recv(_ Context, topic string, timeout time.Duration, opts 
 	// re-execution the recorded deadline is returned, so only the remaining time is waited.
 	recordDeadline := func() (time.Time, error) {
 		deadlineMs, err := runAsTxn(c, func(ctx context.Context, tx Tx) (int64, error) {
-			return epochms.Ceil(time.Now().Add(timeout)), nil
+			return timeutil.RoundUpUnixMilli(time.Now().Add(timeout)), nil
 		}, WithStepName("DBOS.sleep"), withNextStepID(sleepStepID))
 		return time.UnixMilli(deadlineMs), err
 	}
@@ -4246,7 +4246,7 @@ func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout t
 			// Checkpoint the timeout deadline as a "DBOS.sleep" step before waiting. On
 			// re-execution the recorded deadline is returned, so only the remaining time is waited.
 			deadlineMs, txErr := runAsTxn(c, func(ctx context.Context, tx Tx) (int64, error) {
-				return epochms.Ceil(time.Now().Add(timeout)), nil
+				return timeutil.RoundUpUnixMilli(time.Now().Add(timeout)), nil
 			}, WithStepName("DBOS.sleep"), withNextStepID(sleepStepID))
 			if txErr != nil {
 				return nil, txErr
@@ -4923,7 +4923,7 @@ func (c *dbosContext) Sleep(_ Context, duration time.Duration, opts ...SleepOpti
 	}
 	// Checkpoint the wakeup time as a "DBOS.sleep" step; on re-execution the
 	// recorded deadline is returned, so only the remaining duration is slept.
-	deadline := time.UnixMilli(epochms.Ceil(time.Now().Add(duration)))
+	deadline := time.UnixMilli(timeutil.RoundUpUnixMilli(time.Now().Add(duration)))
 	deadlineMs, err := runAsTxn(c, func(ctx context.Context, tx Tx) (int64, error) {
 		return deadline.UnixMilli(), nil
 	}, WithStepName("DBOS.sleep"), withCompletedAt(deadline))
