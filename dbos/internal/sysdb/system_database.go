@@ -529,6 +529,9 @@ var migration130SQL string
 //go:embed migrations/130_set_send_message_search_path.sql
 var migration130SearchPathSQL string
 
+//go:embed migrations/131_create_external_objects.sql
+var migration131SQL string
+
 type MigrationFile struct {
 	Version int64
 	SQL     string
@@ -734,6 +737,7 @@ func BuildMigrations(schema string, isCockroach bool) []MigrationFile {
 		{Version: 128, SQL: fmt.Sprintf(migration128SQL, c, sanitizedSchema), Online: !isCockroach},
 		{Version: 129, SQL: fmt.Sprintf(migration129SQL, c, sanitizedSchema), Online: !isCockroach},
 		{Version: 130, SQL: migration130SQLProcessed},
+		{Version: 131, SQL: fmt.Sprintf(migration131SQL, sanitizedSchema, sanitizedSchema)},
 	}
 }
 
