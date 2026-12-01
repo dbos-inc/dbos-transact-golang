@@ -143,9 +143,19 @@ type SuspendSleepInput struct {
 	MinDuration time.Duration // A sleep with this long or less left is not parked
 }
 
+type SuspendResultInput struct {
+	WorkflowID  string
+	OwnerXID    string        // The execution's ownership token: only the execution owning the workflow parks it
+	AwaitedIDs  []string      // The workflows awaited: the completion of any one re-enqueues the workflow
+	WakeAt      time.Time     // The GetResult deadline, when the workflow is re-enqueued if none completed; zero for none
+	MinDuration time.Duration // A deadline this close or past is not parked
+}
+
 type SuspendBackend interface {
 	ParkRecv(ctx context.Context, input SuspendRecvInput) (parked, timedOut bool, err error)
 	ParkSleep(ctx context.Context, input SuspendSleepInput) (parked bool, remaining time.Duration, err error)
+	// ParkResult parks unless the workflow need not wait; remaining is the time left to WakeAt by the database clock.
+	ParkResult(ctx context.Context, input SuspendResultInput) (parked bool, remaining time.Duration, err error)
 	TransitionSuspendedWorkflows(ctx context.Context) error
 }
 

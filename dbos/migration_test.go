@@ -685,6 +685,8 @@ func TestSharedMigrationsThrough135(t *testing.T) {
 			var columnType string
 			require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT type FROM pragma_table_info('workflow_status') WHERE name = 'archive_pending'`).Scan(&columnType))
 			assert.Equal(t, "BOOLEAN", columnType)
+			require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT type FROM pragma_table_info('workflow_status') WHERE name = 'result_waiter_ids'`).Scan(&columnType))
+			assert.Equal(t, "TEXT", columnType, "migration 136 stores the waiter list as a JSON array in TEXT")
 			for index, want := range map[string][]string{
 				"idx_external_objects_store_created_at": {"store_id", "created_at"},
 				"idx_workflow_status_archive_pending":   {"application_name", "completed_at", "workflow_uuid"},
@@ -710,6 +712,11 @@ func TestSharedMigrationsThrough135(t *testing.T) {
 		require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT data_type FROM information_schema.columns
 			WHERE table_schema = $1 AND table_name = 'workflow_status' AND column_name = 'archive_pending'`, sysDB.Schema()).Scan(&dataType))
 		assert.Equal(t, "boolean", dataType)
+		var waitersType, waitersElement string
+		require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT data_type, udt_name FROM information_schema.columns
+			WHERE table_schema = $1 AND table_name = 'workflow_status' AND column_name = 'result_waiter_ids'`, sysDB.Schema()).Scan(&waitersType, &waitersElement))
+		assert.Equal(t, "ARRAY", waitersType, "migration 136 adds result_waiter_ids as text[]")
+		assert.Equal(t, "_text", waitersElement)
 		// CockroachDB spells out each column's direction and lowercases the literal.
 		normalize := strings.NewReplacer(" ASC", "", "true", "TRUE")
 		for index, want := range map[string][]string{
@@ -737,6 +744,8 @@ func TestSharedMigrationsThrough135(t *testing.T) {
 			`DROP TABLE IF EXISTS %sexternal_objects`,
 			`DROP INDEX IF EXISTS %sidx_workflow_status_archive_pending`,
 			`ALTER TABLE %sworkflow_status DROP COLUMN archive_pending`,
+			// Migration 136 runs again too, and SQLite's ADD COLUMN has no IF NOT EXISTS.
+			`ALTER TABLE %sworkflow_status DROP COLUMN result_waiter_ids`,
 		}
 		if !sqlite {
 			undo = append(undo,

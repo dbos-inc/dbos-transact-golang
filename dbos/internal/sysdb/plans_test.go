@@ -257,3 +257,88 @@ func TestSendWakeUpdateProbesThePrimaryKey(t *testing.T) {
 		t.Fatalf("the wake update reads %v, want only workflow_status_pkey", indexes)
 	}
 }
+
+// TestResultWaiterWakeProbesThePrimaryKey mirrors the Python test: every completion runs the waiter wake, so
+// planned custom or generic, with statistics that predate 5000 parked rows, it must probe the primary key.
+func TestResultWaiterWakeProbesThePrimaryKey(t *testing.T) {
+	if os.Getenv("DBOS_TEST_BACKEND") == "sqlite" {
+		t.Skip("Postgres plan test")
+	}
+	const schema = "dbos_result_wake_plan_test"
+	ctx := context.Background()
+	pool := planTestPool(t)
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if IsCockroachDB(conn.Conn()) {
+		t.Skip("skipping on CockroachDB: completions do not wake result waiters there")
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %q CASCADE`, schema)); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %q CASCADE`, schema)) //nolint:errcheck
+	if err := RunMigrations(ctx, pool, schema, false, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`INSERT INTO %q.workflow_status (workflow_uuid, status, name, created_at, updated_at, suspend_key)
+		VALUES ('waiter', $1, 'wake_plan_probe', 1, 1, $2)`, schema), models.WorkflowStatusSuspended, ResultSuspendKey("target")); err != nil {
+		t.Fatal(err)
+	}
+	// Analyzed before the rows arrive, the planner takes the table for near-empty.
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`ANALYZE %q.workflow_status`, schema)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`INSERT INTO %q.workflow_status (workflow_uuid, status, name, created_at, updated_at, suspend_key, result_waiter_ids)
+		SELECT 'wake-plan-' || i, $1, 'wake_plan_probe', 1, 1, CASE WHEN i %% 2 = 1 THEN $2 ELSE $3 END, ARRAY['other']
+		FROM generate_series(1, 5000) AS i`, schema), models.WorkflowStatusSuspended, ResultSuspendKey("other"), WaitFirstSuspendKey); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &SysDB{pool: NewPgxPool(pool), dialect: PostgresDialect{}, schema: schema}
+	query, args, err := s.wakeResultWaitersQuery("target", []string{"waiter"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var custom []struct{ Plan planNode }
+	if err := conn.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+query, args...).Scan(&custom); err != nil {
+		t.Fatal(err)
+	}
+	// The generic plan a prepared statement can switch to.
+	if _, err := conn.Exec(ctx, "SET plan_cache_mode = force_generic_plan"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(ctx, "RESET plan_cache_mode") //nolint:errcheck
+	if _, err := conn.Exec(ctx, "PREPARE result_wake_plan(text[], text, text, text) AS "+query); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(ctx, "DEALLOCATE result_wake_plan") //nolint:errcheck
+	var generic []struct{ Plan planNode }
+	literal := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
+	execute := fmt.Sprintf("EXPLAIN (FORMAT JSON) EXECUTE result_wake_plan(ARRAY[%s]::text[], %s, %s, %s)",
+		literal("waiter"), literal(string(models.WorkflowStatusSuspended)), literal(ResultSuspendKey("target")), literal(WaitFirstSuspendKey))
+	if err := conn.QueryRow(ctx, execute).Scan(&generic); err != nil {
+		t.Fatal(err)
+	}
+	for name, plan := range map[string]planNode{"custom": custom[0].Plan, "generic": generic[0].Plan} {
+		var scans []string
+		for _, node := range plan.nodes() {
+			if node.NodeType == "ModifyTable" {
+				continue
+			}
+			if strings.Contains(node.NodeType, "Scan") {
+				scans = append(scans, node.NodeType+":"+node.IndexName)
+			}
+		}
+		if len(scans) == 0 {
+			t.Fatalf("the %s plan of the wake scans nothing", name)
+		}
+		for _, scan := range scans {
+			// A Bitmap Heap Scan names no index: its Bitmap Index Scan child does.
+			if strings.HasPrefix(scan, "Seq Scan") || !(strings.HasSuffix(scan, ":workflow_status_pkey") || strings.HasSuffix(scan, ":")) {
+				t.Fatalf("the %s plan of the wake reads %v, want only workflow_status_pkey", name, scans)
+			}
+		}
+	}
+}

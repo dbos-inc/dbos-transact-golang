@@ -71,6 +71,22 @@ const GlobalShardKey = sysdb.GlobalShardKey
 // the workflows suspend mode re-enqueues when they ran on no queue.
 const InternalQueueName = models.InternalQueueName
 
+// ResultSuspendKey is the suspend_key of a workflow SUSPENDED awaiting workflowID's result.
+func ResultSuspendKey(workflowID string) string { return sysdb.ResultSuspendKey(workflowID) }
+
+// WaitFirstSuspendKey is the suspend_key of a workflow SUSPENDED awaiting the first of several workflows.
+const WaitFirstSuspendKey = sysdb.WaitFirstSuspendKey
+
+// ResultWaiterIDs scans result_waiter_ids: pass Dest() to Scan, then read IDs().
+type ResultWaiterIDs = sysdb.ResultWaiterIDs
+
+func NewResultWaiterIDs(d sysdb.Dialect) *ResultWaiterIDs { return sysdb.NewResultWaiterIDs(d) }
+
+// EncodeResultWaiterIDs binds result_waiter_ids for the dialect; nil binds NULL.
+func EncodeResultWaiterIDs(d sysdb.Dialect, ids []string) (any, error) {
+	return sysdb.EncodeResultWaiterIDs(d, ids)
+}
+
 // KeyedID prefixes id with key as every DBOS SDK does: "<len(key)>:<key>:<id>", the
 // length counted in code points. An empty key leaves id unchanged.
 func KeyedID(key, id string) string { return sysdb.KeyedID(key, id) }

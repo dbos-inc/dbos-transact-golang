@@ -62,6 +62,7 @@ type SystemDatabase interface {
 	UpdateWorkflowOutcome(ctx context.Context, input UpdateWorkflowOutcomeDBInput) (bool, error)
 	SetWorkflowAttributes(ctx context.Context, input SetWorkflowAttributesDBInput) error
 	AwaitWorkflowResult(ctx context.Context, workflowID string, pollInterval time.Duration, failIfMissing bool) (*AwaitWorkflowResultOutput, error)
+	CheckWorkflowResult(ctx context.Context, workflowID string) (out *AwaitWorkflowResultOutput, complete bool, err error) // AwaitWorkflowResult's read, once
 	CancelWorkflows(ctx context.Context, input CancelWorkflowsDBInput) ([]string, error)
 	DeleteWorkflows(ctx context.Context, input DeleteWorkflowsDBInput) error
 	ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInput) ([]string, error)
@@ -83,6 +84,7 @@ type SystemDatabase interface {
 	GetWorkflowOwner(ctx context.Context, workflowID string) (*string, error)
 	CheckOwner(ctx context.Context, workflowID, ownerXID string) error
 	LockOwner(ctx context.Context, q Querier, workflowID, ownerXID, key string) error
+	CheckOwnerInTx(ctx context.Context, q Querier, workflowID, ownerXID, key string) error // checkOwner, FOR NO KEY UPDATE, in q's transaction
 
 	// Aggregates
 	GetWorkflowAggregates(ctx context.Context, input GetWorkflowAggregatesDBInput) ([]WorkflowAggregateRow, error)
@@ -550,6 +552,9 @@ var migration134SQL string
 //go:embed migrations/135_create_workflow_status_archive_pending_index.sql
 var migration135SQL string
 
+//go:embed migrations/136_add_workflow_status_result_waiter_ids.sql
+var migration136SQL string
+
 type MigrationFile struct {
 	Version int64
 	SQL     string
@@ -766,6 +771,7 @@ func BuildMigrations(schema string, isCockroach bool) []MigrationFile {
 		{Version: 133, SQL: fmt.Sprintf(migration133SQL, sanitizedSchema)},
 		{Version: 134, SQL: fmt.Sprintf(migration134SQL, sanitizedSchema)},
 		{Version: 135, SQL: fmt.Sprintf(migration135SQL, c, sanitizedSchema), Online: !isCockroach},
+		{Version: 136, SQL: fmt.Sprintf(migration136SQL, sanitizedSchema)},
 	}
 }
 
@@ -2342,16 +2348,29 @@ func (s *SysDB) UpdateWorkflowOutcome(ctx context.Context, input UpdateWorkflowO
 		defer tx.Rollback(ctx)
 	}
 
-	res, err := tx.Exec(ctx, query, args...)
-	if err != nil {
-		return false, fmt.Errorf("failed to update workflow status: %w", err)
-	}
-	rowsAffected, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("failed to check workflow status update: %w", err)
-	}
-	if rowsAffected == 0 {
-		return false, nil
+	if s.wakesResultWaiters() {
+		completed, err := s.queryCompleted(ctx, tx, query+` RETURNING workflow_uuid, result_waiter_ids`, args)
+		if err != nil {
+			return false, fmt.Errorf("failed to update workflow status: %w", err)
+		}
+		if len(completed) == 0 {
+			return false, nil
+		}
+		if err := s.wakeResultWaiters(ctx, tx, completed); err != nil {
+			return false, err
+		}
+	} else {
+		res, err := tx.Exec(ctx, query, args...)
+		if err != nil {
+			return false, fmt.Errorf("failed to update workflow status: %w", err)
+		}
+		rowsAffected, err := res.RowsAffected()
+		if err != nil {
+			return false, fmt.Errorf("failed to check workflow status update: %w", err)
+		}
+		if rowsAffected == 0 {
+			return false, nil
+		}
 	}
 	// If we reach this point, it means that this execution did "win" the race to update the workflow outcome.
 	// We must overwrite because a previous execution that was cancelled or dead-lettered may have written an output and error, and we want to ensure that the winning execution's output and error are recorded.
@@ -2369,6 +2388,145 @@ func (s *SysDB) UpdateWorkflowOutcome(ctx context.Context, input UpdateWorkflowO
 		}
 	}
 	return true, nil
+}
+
+// ResultSuspendKey is the suspend_key of a workflow SUSPENDED awaiting workflowID's result.
+func ResultSuspendKey(workflowID string) string { return "__dbos_result__:" + workflowID }
+
+// WaitFirstSuspendKey is the suspend_key of a workflow SUSPENDED awaiting the first of several workflows.
+const WaitFirstSuspendKey = "__dbos_wait_first__"
+
+// completedWorkflow is a row a completing statement returned, with the workflows awaiting its result.
+type completedWorkflow struct {
+	id      string
+	waiters []string
+}
+
+// wakesResultWaiters: GetResult refuses to suspend on a sharded system database and on CockroachDB.
+func (s *SysDB) wakesResultWaiters() bool {
+	return !s.sharded && !s.isCockroachDB
+}
+
+// EncodeResultWaiterIDs binds result_waiter_ids for the dialect: an array on Postgres, a JSON array on SQLite.
+func EncodeResultWaiterIDs(d Dialect, ids []string) (any, error) {
+	if ids == nil {
+		return nil, nil
+	}
+	return encodeArrayParam(d, ids)
+}
+
+// ResultWaiterIDs scans result_waiter_ids, which only a direct write can malform: its IDs drop NULL and non-string elements.
+type ResultWaiterIDs struct {
+	asJSON   bool
+	array    []*string
+	text     *string
+	dropped  int  // elements IDs could not read
+	notAList bool // a value IDs could not read as a list
+}
+
+func NewResultWaiterIDs(d Dialect) *ResultWaiterIDs {
+	return &ResultWaiterIDs{asJSON: !d.SupportsArrayParameters()}
+}
+
+// Dest is the scan destination: an array on Postgres, a JSON array on SQLite.
+func (r *ResultWaiterIDs) Dest() any {
+	if r.asJSON {
+		return &r.text
+	}
+	return &r.array
+}
+
+func (r *ResultWaiterIDs) IDs() []string {
+	var ids []string
+	r.dropped, r.notAList = 0, false
+	if !r.asJSON {
+		for _, id := range r.array {
+			if id != nil {
+				ids = append(ids, *id)
+			} else {
+				r.dropped++
+			}
+		}
+		return ids
+	}
+	var elements []any
+	if r.text == nil {
+		return nil
+	}
+	if json.Unmarshal([]byte(*r.text), &elements) != nil {
+		r.notAList = true
+		return nil
+	}
+	for _, element := range elements {
+		if id, ok := element.(string); ok {
+			ids = append(ids, id)
+		} else {
+			r.dropped++
+		}
+	}
+	return ids
+}
+
+// Unread is what the last IDs call dropped: its count of elements, and whether the value was not a list.
+func (r *ResultWaiterIDs) Unread() (dropped int, notAList bool) { return r.dropped, r.notAList }
+
+// queryCompleted runs a completing statement that returns workflow_uuid and result_waiter_ids.
+func (s *SysDB) queryCompleted(ctx context.Context, q Querier, query string, args []any) ([]completedWorkflow, error) {
+	rows, err := q.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	var completed []completedWorkflow
+	for rows.Next() {
+		var id string
+		waiters := NewResultWaiterIDs(s.dialect)
+		if err := rows.Scan(&id, waiters.Dest()); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids := waiters.IDs()
+		if dropped, notAList := waiters.Unread(); dropped > 0 || notAList {
+			s.logger.Warn("Skipped unreadable entries of a completed workflow's result_waiter_ids", "workflow_id", id, "dropped", dropped, "not_a_list", notAList)
+		}
+		completed = append(completed, completedWorkflow{id: id, waiters: ids})
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return completed, nil
+}
+
+func (s *SysDB) wakeResultWaitersQuery(workflowID string, waiters []string) (string, []any, error) {
+	ids, err := encodeArrayParam(s.dialect, waiters)
+	if err != nil {
+		return "", nil, err
+	}
+	args := []any{ids, models.WorkflowStatusSuspended, ResultSuspendKey(workflowID), WaitFirstSuspendKey}
+	// The status is tested in SET, not WHERE, so the planner cannot pick idx_workflow_status_suspended over the primary key.
+	query := s.RenderSQL(`UPDATE %sworkflow_status
+		SET delay_until_epoch_ms = CASE WHEN status = $2 AND (suspend_key = $3 OR suspend_key = $4) THEN 0 ELSE delay_until_epoch_ms END
+		WHERE `+dialectAnyClause(s.dialect, "workflow_uuid", 1), s.dialect.SchemaPrefix(s.schema))
+	return query, args, nil
+}
+
+// wakeResultWaiters makes the waiters of the completed workflows due, in the transaction that completed them.
+func (s *SysDB) wakeResultWaiters(ctx context.Context, q Querier, completed []completedWorkflow) error {
+	for _, c := range completed {
+		if len(c.waiters) == 0 {
+			continue
+		}
+		query, args, err := s.wakeResultWaitersQuery(c.id, c.waiters)
+		if err != nil {
+			return err
+		}
+		if _, err := q.Exec(ctx, query, args...); err != nil {
+			return fmt.Errorf("failed to wake the workflows awaiting workflow %s: %w", c.id, err)
+		}
+	}
+	return nil
 }
 
 type SetWorkflowAttributesDBInput struct {
@@ -2467,6 +2625,22 @@ func (s *SysDB) CancelWorkflows(ctx context.Context, input CancelWorkflowsDBInpu
 }
 
 func (s *SysDB) cancelWorkflowIDs(ctx context.Context, tx Tx, workflowIDs []string, ownerXID, key string) ([]string, error) {
+	if tx == nil && s.wakesResultWaiters() {
+		// The wake runs in the cancel's transaction, under the cancelled rows' locks.
+		localTx, err := s.pool.BeginTx(ctx, TxOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("failed to begin transaction: %w", err)
+		}
+		defer localTx.Rollback(ctx)
+		found, err := s.cancelWorkflowIDs(ctx, localTx, workflowIDs, ownerXID, key)
+		if err != nil {
+			return nil, err
+		}
+		if err := localTx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("failed to commit cancel workflows tx: %w", err)
+		}
+		return found, nil
+	}
 	input := struct {
 		Tx          Tx
 		WorkflowIDs []string
@@ -2493,9 +2667,8 @@ func (s *SysDB) cancelWorkflowIDs(ctx context.Context, tx Tx, workflowIDs []stri
 	keyClause := andKey(key, &args)
 	anyClause += keyClause
 
-	// Dialects without data-modifying CTEs (sqlite) split the pg
-	// single-statement CTE into two statements (UPDATE then SELECT).
-	// Needs repeatable read. Reuse the caller's tx when supplied.
+	// Dialects without data-modifying CTEs (sqlite) split the pg single-statement CTE into an
+	// UPDATE then a SELECT, in the transaction the wake runs in (SQLite always wakes result waiters).
 	if !s.dialect.SupportsDataModifyingCTE() {
 		updateQuery := s.RenderSQL(`UPDATE %sworkflow_status
 			SET status = $1, updated_at = %s, completed_at = %s, started_at_epoch_ms = NULL,
@@ -2504,22 +2677,13 @@ func (s *SysDB) cancelWorkflowIDs(ctx context.Context, tx Tx, workflowIDs []stri
 		selectAnyClause := dialectAnyClause(s.dialect, "workflow_uuid", 1)
 		selectQuery := s.RenderSQL(`SELECT workflow_uuid FROM %sworkflow_status WHERE %s`, schemaPrefix, selectAnyClause)
 
-		var runner Querier
-		var localTx Tx
-		if input.Tx != nil {
-			runner = input.Tx
-		} else {
-			tx, err := s.pool.BeginTx(ctx, TxOptions{IsoLevel: s.dialect.SnapshotIsolation()})
-			if err != nil {
-				return nil, fmt.Errorf("failed to begin transaction: %w", err)
-			}
-			defer tx.Rollback(ctx)
-			localTx = tx
-			runner = tx
-		}
-
-		if _, err := runner.Exec(ctx, updateQuery, args...); err != nil {
+		runner := input.Tx
+		completed, err := s.queryCompleted(ctx, runner, updateQuery+` RETURNING workflow_uuid, result_waiter_ids`, args)
+		if err != nil {
 			return nil, fmt.Errorf("failed to cancel workflows: %w", err)
+		}
+		if err := s.wakeResultWaiters(ctx, runner, completed); err != nil {
+			return nil, err
 		}
 		rows, err := runner.Query(ctx, selectQuery, args[1])
 		if err != nil {
@@ -2543,11 +2707,6 @@ func (s *SysDB) cancelWorkflowIDs(ctx context.Context, tx Tx, workflowIDs []stri
 		if err := rows.Err(); err != nil {
 			return nil, fmt.Errorf("failed to read cancelled workflow ids: %w", err)
 		}
-		if localTx != nil {
-			if err := localTx.Commit(ctx); err != nil {
-				return nil, fmt.Errorf("failed to commit cancel workflows tx: %w", err)
-			}
-		}
 		return found, nil
 	}
 
@@ -2561,6 +2720,32 @@ func (s *SysDB) cancelWorkflowIDs(ctx context.Context, tx Tx, workflowIDs []stri
 			RETURNING workflow_uuid
 		)
 		SELECT workflow_uuid FROM existing`, schemaPrefix, anyClause, schemaPrefix, nowMs, nowMs, anyClause, ownerClause)
+
+	if s.wakesResultWaiters() {
+		query = s.RenderSQL(`WITH existing AS (
+			SELECT workflow_uuid FROM %sworkflow_status WHERE %s
+		), updated AS (
+			UPDATE %sworkflow_status
+			SET status = $1, updated_at = %s, completed_at = %s, started_at_epoch_ms = NULL,
+			    queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
+			WHERE %s AND status NOT IN ($3, $4, $5)%s
+			RETURNING workflow_uuid, result_waiter_ids
+		)
+		SELECT existing.workflow_uuid, updated.result_waiter_ids FROM existing LEFT JOIN updated USING (workflow_uuid)`,
+			schemaPrefix, anyClause, schemaPrefix, nowMs, nowMs, anyClause, ownerClause)
+		completed, err := s.queryCompleted(ctx, input.Tx, query, args)
+		if err != nil {
+			return nil, fmt.Errorf("failed to cancel workflows: %w", err)
+		}
+		if err := s.wakeResultWaiters(ctx, input.Tx, completed); err != nil {
+			return nil, err
+		}
+		found := make([]string, 0, len(completed))
+		for _, c := range completed {
+			found = append(found, c.id)
+		}
+		return found, nil
+	}
 
 	var rows Rows
 	if input.Tx != nil {
@@ -3753,11 +3938,56 @@ func (s *SysDB) AwaitWorkflowResult(ctx context.Context, workflowID string, poll
 	}
 }
 
+// CheckWorkflowResult is one read of AwaitWorkflowResult's loop.
+func (s *SysDB) CheckWorkflowResult(ctx context.Context, workflowID string) (*AwaitWorkflowResultOutput, bool, error) {
+	key, err := s.keyOf(ctx, workflowID)
+	if err != nil {
+		return nil, false, err
+	}
+	args := []any{workflowID}
+	query := s.RenderSQL(`SELECT status,
+			COALESCE(workflow_output.output, workflow_status.output),
+			COALESCE(workflow_output.error, workflow_status.error),
+			recovery_attempts, serialization
+		FROM %sworkflow_status LEFT JOIN %sworkflow_output USING (`+s.keyedColumns("workflow_uuid")+`)
+		WHERE workflow_uuid = $1`+andKey(key, &args), s.dialect.SchemaPrefix(s.schema), s.dialect.SchemaPrefix(s.schema))
+	var status models.WorkflowStatusType
+	var outputString, errorStr, serialization *string
+	var attempts int
+	if err := s.pool.QueryRow(ctx, query, args...).Scan(&status, &outputString, &errorStr, &attempts, &serialization); err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("failed to query workflow status: %w", err)
+	}
+	result := &AwaitWorkflowResultOutput{Output: outputString}
+	if serialization != nil {
+		result.Serialization = *serialization
+	}
+	switch status {
+	case models.WorkflowStatusSuccess, models.WorkflowStatusError:
+		if errorStr != nil && len(*errorStr) > 0 {
+			result.ErrStr = errorStr
+		}
+		return result, true, nil
+	case models.WorkflowStatusCancelled:
+		return result, true, models.NewAwaitedWorkflowCancelledError(workflowID)
+	case models.WorkflowStatusMaxRecoveryAttemptsExceeded:
+		return result, true, models.NewDeadLetterQueueError(workflowID, attempts-2)
+	default:
+		return nil, false, nil
+	}
+}
+
 // checkOwner fails with a conflicting-ID error unless ownerXID still owns the workflow.
 // The row stays locked for no key update, until commit, so a hand-off (cancel, resume, recovery) cannot
 // land between this check and the caller's write.
 func (s *SysDB) checkOwner(ctx context.Context, q Querier, workflowID, ownerXID string, key ...string) error {
 	return s.checkOwnerLocked(ctx, q, workflowID, ownerXID, s.dialect.LockNoKeyUpdate(), key...)
+}
+
+func (s *SysDB) CheckOwnerInTx(ctx context.Context, q Querier, workflowID, ownerXID, key string) error {
+	return s.checkOwner(ctx, q, workflowID, ownerXID, key)
 }
 
 func (s *SysDB) LockOwner(ctx context.Context, q Querier, workflowID, ownerXID, key string) error {
@@ -5864,6 +6094,29 @@ func (s *SysDB) CancelTimedOutWorkflows(ctx context.Context, input CancelTimedOu
 		)
 		RETURNING workflow_uuid`, s.dialect.SchemaPrefix(s.schema), s.dialect.SchemaPrefix(s.schema))
 
+	if s.wakesResultWaiters() {
+		tx, err := s.pool.BeginTx(ctx, TxOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("failed to begin the timeout sweep: %w", err)
+		}
+		defer tx.Rollback(ctx)
+		completed, err := s.queryCompleted(ctx, tx, query+`, result_waiter_ids`, args)
+		if err != nil {
+			return nil, fmt.Errorf("failed to cancel timed-out workflows: %w", err)
+		}
+		if err := s.wakeResultWaiters(ctx, tx, completed); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("failed to commit the timeout sweep: %w", err)
+		}
+		cancelled := make([]TimedOutWorkflow, 0, len(completed))
+		for _, c := range completed {
+			cancelled = append(cancelled, TimedOutWorkflow{ID: c.id})
+		}
+		return cancelled, nil
+	}
+
 	rows, err := s.pool.Query(ctx, s.dialect.RewriteQuery(query), args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to cancel timed-out workflows: %w", err)
@@ -6449,6 +6702,24 @@ func (s *SysDB) DeadLetterWorkflows(ctx context.Context, workflowIDs []string, m
 		SET status = $1, deduplication_id = NULL, started_at_epoch_ms = NULL, queue_name = NULL, owner_xid = NULL,
 		    updated_at = `+nowMs+`, completed_at = `+nowMs+`
 		WHERE `+dialectAnyClause(s.dialect, "workflow_uuid", 2)+` AND status = $3 AND recovery_attempts >= $4`+andKey(key, &args), s.dialect.SchemaPrefix(s.schema))
+	if s.wakesResultWaiters() {
+		tx, err := s.pool.BeginTx(ctx, TxOptions{})
+		if err != nil {
+			return fmt.Errorf("failed to begin dead lettering: %w", err)
+		}
+		defer tx.Rollback(ctx)
+		completed, err := s.queryCompleted(ctx, tx, query+` RETURNING workflow_uuid, result_waiter_ids`, args)
+		if err != nil {
+			return fmt.Errorf("failed to dead letter workflows: %w", err)
+		}
+		if err := s.wakeResultWaiters(ctx, tx, completed); err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("failed to commit dead lettering: %w", err)
+		}
+		return nil
+	}
 	if _, err := s.pool.Exec(ctx, s.dialect.RewriteQuery(query), args...); err != nil {
 		return fmt.Errorf("failed to dead letter workflows: %w", err)
 	}
