@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -23,6 +24,9 @@ func (fakeSuspendBackend) ParkRecv(context.Context, SuspendRecvInput) (bool, boo
 	return false, false, nil
 }
 func (fakeSuspendBackend) ParkSleep(context.Context, SuspendSleepInput) (bool, time.Duration, error) {
+	return true, 0, nil
+}
+func (fakeSuspendBackend) ParkResult(context.Context, SuspendResultInput) (bool, time.Duration, error) {
 	return true, 0, nil
 }
 func (fakeSuspendBackend) TransitionSuspendedWorkflows(context.Context) error { return nil }
@@ -172,6 +176,121 @@ func TestSuspendRequiresSuspendMode(t *testing.T) {
 	steps, err := GetWorkflowSteps(dbosCtx, handle.GetWorkflowID())
 	require.NoError(t, err)
 	assert.Empty(t, steps)
+}
+
+func TestSuspendedErrorNamesTheAwaitedWorkflow(t *testing.T) {
+	one := models.NewWorkflowSuspendedError("w", nil, "a")
+	assert.Equal(t, "Workflow w suspended awaiting the result of workflow a", one.Message)
+	assert.Equal(t, []string{"a"}, one.AwaitedWorkflowIDs)
+	assert.True(t, errors.Is(one, ErrWorkflowSuspended))
+	several := models.NewWorkflowSuspendedError("w", nil, "a", "b")
+	assert.Equal(t, "Workflow w suspended awaiting the first of 2 workflows", several.Message)
+}
+
+// GetResult with suspend is refused outside a workflow, from a Client handle, inside a step, and in a
+// workflow without suspend mode, through a handle from RunWorkflow and one from RetrieveWorkflow.
+func TestGetResultSuspendIsRefusedWithoutSuspendMode(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	require.Nil(t, dbosCtx.(*dbosContext).suspend)
+
+	target := func(ctx Context, _ string) (string, error) { return "x", nil }
+	byRunHandle := func(ctx Context, _ string) (string, error) {
+		handle, err := RunWorkflow(ctx, target, "")
+		if err != nil {
+			return "", err
+		}
+		return handle.GetResult(WithHandleSuspend())
+	}
+	byRetrievedHandle := func(ctx Context, targetID string) (string, error) {
+		handle, err := RetrieveWorkflow[string](ctx, targetID)
+		if err != nil {
+			return "", err
+		}
+		return handle.GetResult(WithHandleSuspend())
+	}
+	inAStep := func(ctx Context, targetID string) (string, error) {
+		return RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+			handle, err := RetrieveWorkflow[string](stepCtx.(Context), targetID)
+			if err != nil {
+				return "", err
+			}
+			return handle.GetResult(WithHandleSuspend())
+		})
+	}
+	RegisterWorkflow(dbosCtx, target)
+	RegisterWorkflow(dbosCtx, byRunHandle)
+	RegisterWorkflow(dbosCtx, byRetrievedHandle)
+	RegisterWorkflow(dbosCtx, inAStep)
+	require.NoError(t, Launch(dbosCtx))
+
+	targetHandle, err := RunWorkflow(dbosCtx, target, "")
+	require.NoError(t, err)
+	_, err = targetHandle.GetResult()
+	require.NoError(t, err)
+	targetID := targetHandle.GetWorkflowID()
+
+	for _, wf := range []Workflow[string, string]{byRunHandle, byRetrievedHandle} {
+		handle, err := RunWorkflow(dbosCtx, wf, targetID)
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrInvalidOption), "got %v", err)
+		assert.Contains(t, err.Error(), "GetResult with suspend requires suspend mode")
+	}
+	handle, err := RunWorkflow(dbosCtx, inAStep, targetID)
+	require.NoError(t, err)
+	_, err = handle.GetResult()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot call GetResult within a step")
+
+	retrieved, err := RetrieveWorkflow[string](dbosCtx, targetID)
+	require.NoError(t, err)
+	_, err = retrieved.GetResult(WithHandleSuspend())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "GetResult with suspend must be called from within a workflow")
+	_, err = targetHandle.GetResult(WithHandleSuspend())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "GetResult with suspend must be called from within a workflow")
+
+	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: backendDatabaseURL(t)})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+	fromClient, err := RetrieveWorkflow[string](client, targetID)
+	require.NoError(t, err)
+	_, err = fromClient.GetResult(WithHandleSuspend())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "A Client handle cannot suspend")
+}
+
+// refusalSysDB is a system database that reports only whether it is sharded and its dialect.
+type refusalSysDB struct {
+	sysdb.SystemDatabase
+	sharded bool
+	dialect sysdb.Dialect
+}
+
+func (s refusalSysDB) Sharded() bool          { return s.sharded }
+func (s refusalSysDB) Dialect() sysdb.Dialect { return s.dialect }
+
+func TestGetResultSuspendIsRefusedWhenShardedOrCockroach(t *testing.T) {
+	for _, tc := range []struct {
+		systemDB refusalSysDB
+		refusal  string
+	}{
+		{refusalSysDB{sharded: true, dialect: sysdb.PostgresDialect{}}, "GetResult with suspend is not supported on a sharded system database"},
+		{refusalSysDB{dialect: sysdb.CockroachDialect{}}, "GetResult with suspend is not supported on CockroachDB"},
+	} {
+		c := &dbosContext{
+			ctx:      context.WithValue(context.Background(), workflowStateKey, &workflowState{workflowID: "w"}),
+			config:   &Config{},
+			suspend:  fakeSuspendBackend{},
+			systemDB: tc.systemDB,
+		}
+		err := c.refuseResultSuspend()
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrInvalidOption), "got %v", err)
+		assert.Contains(t, err.Error(), tc.refusal)
+	}
 }
 
 // Waiters parked by hand, as the enterprise GetResult would park them: a success, an error, a cancel, a dead

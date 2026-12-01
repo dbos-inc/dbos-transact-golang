@@ -20,6 +20,8 @@ TestDelayedExecution
 TestDeleteWorkflow
 TestDeleteWorkflows
 TestEnqueueWithinWorkflowRecordsParentChild
+TestGetResultSuspendIsRefusedWhenShardedOrCockroach
+TestGetResultSuspendIsRefusedWithoutSuspendMode
 TestGetStepAggregates
 TestGetWorkflowAggregates
 TestGoRunningStepsInsideGoRoutines
@@ -47,6 +49,7 @@ TestSendRecv
 TestSendToForks
 TestSpecialSteps
 TestSuspendModeWiring
+TestSuspendedErrorNamesTheAwaitedWorkflow
 TestSystemDBStartupTimeoutDiagnosesExhaustedPostgresPool
 TestWorkflowAttributes
 TestWorkflowDeadLetterQueue

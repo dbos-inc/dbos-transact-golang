@@ -124,6 +124,7 @@ type GetResultOption func(*getResultOptions)
 type getResultOptions struct {
 	timeout      time.Duration
 	pollInterval time.Duration
+	suspend      bool
 }
 
 func defaultGetResultOptions() *getResultOptions {
@@ -146,6 +147,86 @@ func WithHandlePollingInterval(interval time.Duration) GetResultOption {
 			opts.pollInterval = interval
 		}
 	}
+}
+
+// WithHandleSuspend parks a workflow whose GetResult has to wait until the awaited workflow completes or the
+// WithHandleTimeout deadline passes; GetResult returns ErrWorkflowSuspended, which the workflow must return. Needs Config.SuspendMode.
+func WithHandleSuspend() GetResultOption {
+	return func(opts *getResultOptions) {
+		opts.suspend = true
+	}
+}
+
+// refuseResultSuspend is why GetResult cannot suspend from this context, or nil.
+func (c *dbosContext) refuseResultSuspend() error {
+	if c.config.isClient {
+		return models.NewInvalidOptionError("A Client handle cannot suspend")
+	}
+	wfState, ok := c.Value(workflowStateKey).(*workflowState)
+	if !ok || wfState == nil {
+		return models.NewInvalidOptionError("GetResult with suspend must be called from within a workflow")
+	}
+	if wfState.isWithinStep {
+		return models.NewStepExecutionError(wfState.workflowID, "DBOS.getResult", fmt.Errorf("cannot call GetResult within a step"))
+	}
+	if c.suspend == nil {
+		return suspendModeOffError("GetResult")
+	}
+	if c.systemDB.Sharded() {
+		return models.NewInvalidOptionError("GetResult with suspend is not supported on a sharded system database")
+	}
+	if c.systemDB.Dialect().Name() == DialectCockroach {
+		return models.NewInvalidOptionError("GetResult with suspend is not supported on CockroachDB")
+	}
+	return nil
+}
+
+// recordResultDeadline checkpoints a suspending GetResult's deadline as a DBOS.sleep step, by the database clock.
+func (c *dbosContext) recordResultDeadline(timeout time.Duration) (time.Time, error) {
+	deadlineMs, err := runAsTxn(c, func(ctx context.Context, tx Tx) (int64, error) {
+		var ms int64
+		err := tx.QueryRow(ctx, c.systemDB.RenderSQL("SELECT %s + $1", c.systemDB.Dialect().NowMsSQL()), timeout.Milliseconds()).Scan(&ms)
+		return ms, err
+	}, WithStepName("DBOS.sleep"))
+	return time.UnixMilli(deadlineMs), err
+}
+
+// parkOnResult parks the calling workflow on awaitedID's result, or returns the time to wait in place (0: no limit).
+func (c *dbosContext) parkOnResult(awaitedID string, deadline time.Time, timeout time.Duration) (time.Duration, error) {
+	wfState := c.Value(workflowStateKey).(*workflowState)
+	parked, remaining, err := c.suspend.ParkResult(c, SuspendResultInput{
+		WorkflowID:  wfState.workflowID,
+		OwnerXID:    wfState.ownerXID,
+		AwaitedIDs:  []string{awaitedID},
+		WakeAt:      deadline,
+		MinDuration: minSuspendDuration,
+	})
+	if err != nil {
+		return 0, err
+	}
+	if parked {
+		return 0, models.NewWorkflowSuspendedError(wfState.workflowID, nil, awaitedID)
+	}
+	if deadline.IsZero() {
+		return 0, nil
+	}
+	if remaining <= 0 {
+		return 0, models.NewTimeoutError(awaitedID, "", fmt.Sprintf("workflow result timeout after %v", timeout), context.DeadlineExceeded)
+	}
+	return remaining, nil
+}
+
+// prepareResultSuspend refuses a suspending GetResult where it cannot run, and checkpoints its deadline.
+func prepareResultSuspend(ctx Context, options *getResultOptions) (*dbosContext, time.Time, error) {
+	c := ctx.(*dbosContext)
+	if err := c.refuseResultSuspend(); err != nil {
+		return nil, time.Time{}, err
+	}
+	if options.timeout <= 0 {
+		return c, time.Time{}, nil
+	}
+	deadline, err := c.recordResultDeadline(options.timeout)
+	return c, deadline, err
 }
 
 // GetStatus returns the current status of the workflow from the database
@@ -281,6 +362,15 @@ func (h *workflowHandle[R]) GetResult(opts ...GetResultOption) (R, error) {
 
 	startTime := time.Now()
 
+	var suspender *dbosContext
+	var deadline time.Time
+	if options.suspend {
+		var err error
+		if suspender, deadline, err = prepareResultSuspend(h.dbosContext, options); err != nil {
+			return *new(R), err
+		}
+	}
+
 	// If within a workflow, check if we already ran that step
 	result, found, err := checkGetResultExecution[R](h.dbosContext)
 	if found {
@@ -288,6 +378,13 @@ func (h *workflowHandle[R]) GetResult(opts ...GetResultOption) (R, error) {
 	}
 	if err != nil { // not found and err means err is an infrastructure error
 		return *new(R), err
+	}
+
+	if suspender != nil {
+		// Waits in place when it does not park, until the durable deadline if there is one.
+		if options.timeout, err = suspender.parkOnResult(h.workflowID, deadline, options.timeout); err != nil {
+			return *new(R), err
+		}
 	}
 
 	var timeoutChan <-chan time.Time
@@ -303,15 +400,16 @@ func (h *workflowHandle[R]) GetResult(opts ...GetResultOption) (R, error) {
 		}
 		if outcome.suspended {
 			// The workflow was suspended. Fall back to polling.
+			pollingOpts := []GetResultOption{WithHandlePollingInterval(options.pollInterval)}
 			if options.timeout > 0 {
 				remaining := options.timeout - time.Since(startTime)
 				if remaining <= 0 {
 					return *new(R), models.NewTimeoutError(h.workflowID, "", fmt.Sprintf("workflow result timeout after %v", options.timeout), context.DeadlineExceeded)
 				}
-				opts = append(opts, WithHandleTimeout(remaining))
+				pollingOpts = append(pollingOpts, WithHandleTimeout(remaining))
 			}
 			polling := &workflowPollingHandle[R]{baseWorkflowHandle: h.baseWorkflowHandle}
-			return polling.GetResult(opts...)
+			return polling.GetResult(pollingOpts...)
 		}
 		completedTime := time.Now()
 		return h.processOutcome(outcome, startTime, completedTime)
@@ -398,6 +496,15 @@ func (h *workflowPollingHandle[R]) GetResult(opts ...GetResultOption) (R, error)
 
 	startTime := time.Now()
 
+	var suspender *dbosContext
+	var deadline time.Time
+	if options.suspend {
+		var err error
+		if suspender, deadline, err = prepareResultSuspend(h.dbosContext, options); err != nil {
+			return *new(R), err
+		}
+	}
+
 	// If within a workflow, check if we already ran that step
 	result, found, err := checkGetResultExecution[R](h.dbosContext)
 	if found {
@@ -405,6 +512,13 @@ func (h *workflowPollingHandle[R]) GetResult(opts ...GetResultOption) (R, error)
 	}
 	if err != nil {
 		return *new(R), err
+	}
+
+	if suspender != nil {
+		// Waits in place when it does not park, until the durable deadline if there is one.
+		if options.timeout, err = suspender.parkOnResult(h.workflowID, deadline, options.timeout); err != nil {
+			return *new(R), err
+		}
 	}
 
 	// Use timeout if specified, otherwise use DBOS context directly
