@@ -541,6 +541,9 @@ var migration132SearchPathSQL string
 //go:embed migrations/132_set_workflow_status_timestamp_defaults.sql
 var migration132TimestampDefaultsSQL string
 
+//go:embed migrations/133_set_workflow_input_retention_default.sql
+var migration133SQL string
+
 type MigrationFile struct {
 	Version int64
 	SQL     string
@@ -754,6 +757,7 @@ func BuildMigrations(schema string, isCockroach bool) []MigrationFile {
 		{Version: 130, SQL: migration130SQLProcessed},
 		{Version: 131, SQL: fmt.Sprintf(migration131SQL, sanitizedSchema, sanitizedSchema)},
 		{Version: 132, SQL: migration132SQLProcessed},
+		{Version: 133, SQL: fmt.Sprintf(migration133SQL, sanitizedSchema)},
 	}
 }
 

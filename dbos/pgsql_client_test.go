@@ -533,4 +533,26 @@ func TestPgsqlClient(t *testing.T) {
 		assert.GreaterOrEqual(t, earlyUpdatedAt-earlyCreatedAt, int64(0))
 		assert.LessOrEqual(t, earlyUpdatedAt-earlyCreatedAt, int64(1))
 	})
+
+	// Inputs take statement time like their status row, so retention never sees inputs
+	// older than the workflow that owns them.
+	t.Run("EnqueueStampsInputsNoEarlierThanTheirWorkflow", func(t *testing.T) {
+		bg := context.Background()
+		workflowID := uuid.NewString()
+		tx, err := pool.Begin(bg)
+		require.NoError(t, err)
+		defer tx.Rollback(bg)
+		start := clockMillis(t, tx, "now")
+		require.Eventually(t, func() bool { return clockMillis(t, tx, "clock_timestamp") > start }, 5*time.Second, 10*time.Millisecond)
+		enqueueRetrieve(t, tx, workflowID)
+		require.NoError(t, tx.Commit(bg))
+
+		createdAt, _ := timestampsOf(t, workflowID)
+		assert.Greater(t, createdAt, start)
+		var inputsAt int64
+		require.NoError(t, pool.QueryRow(bg, fmt.Sprintf(
+			`SELECT retention_timestamp FROM %s.workflow_input WHERE workflow_uuid = $1`, pgx.Identifier{schema}.Sanitize()),
+			workflowID).Scan(&inputsAt))
+		assert.GreaterOrEqual(t, inputsAt, createdAt)
+	})
 }
