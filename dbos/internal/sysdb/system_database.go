@@ -550,6 +550,9 @@ var migration134SQL string
 //go:embed migrations/135_create_workflow_status_archive_pending_index.sql
 var migration135SQL string
 
+//go:embed migrations/136_add_workflow_status_result_waiter_ids.sql
+var migration136SQL string
+
 type MigrationFile struct {
 	Version int64
 	SQL     string
@@ -766,6 +769,7 @@ func BuildMigrations(schema string, isCockroach bool) []MigrationFile {
 		{Version: 133, SQL: fmt.Sprintf(migration133SQL, sanitizedSchema)},
 		{Version: 134, SQL: fmt.Sprintf(migration134SQL, sanitizedSchema)},
 		{Version: 135, SQL: fmt.Sprintf(migration135SQL, c, sanitizedSchema), Online: !isCockroach},
+		{Version: 136, SQL: fmt.Sprintf(migration136SQL, sanitizedSchema)},
 	}
 }
 

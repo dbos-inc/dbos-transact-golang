@@ -737,6 +737,8 @@ func TestSharedMigrationsThrough135(t *testing.T) {
 			`DROP TABLE IF EXISTS %sexternal_objects`,
 			`DROP INDEX IF EXISTS %sidx_workflow_status_archive_pending`,
 			`ALTER TABLE %sworkflow_status DROP COLUMN archive_pending`,
+			// Migration 136 runs again too, and SQLite's ADD COLUMN has no IF NOT EXISTS.
+			`ALTER TABLE %sworkflow_status DROP COLUMN result_waiter_ids`,
 		}
 		if !sqlite {
 			undo = append(undo,
