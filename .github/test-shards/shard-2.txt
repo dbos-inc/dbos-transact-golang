@@ -11,6 +11,7 @@ TestBackgroundLeaseIsLostWithTheLock
 TestChickenSerializer
 TestChildWorkflow
 TestClientAppName
+TestCompletionWakesResultWaitersWithoutSuspendMode
 TestConcurrentDebounce
 TestDebouncerClientWorkflowOptions
 TestDebouncerConfiguredInstance

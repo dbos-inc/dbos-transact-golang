@@ -899,6 +899,14 @@ func (t *cancelFaultTx) Exec(ctx context.Context, query string, args ...any) (Re
 	return t.Tx.Exec(ctx, query, args...)
 }
 
+// Query faults too: a cancel that wakes result waiters returns the cancelled rows from its transaction.
+func (t *cancelFaultTx) Query(ctx context.Context, query string, args ...any) (Rows, error) {
+	if t.p.isCancelUpdate(query, args) && t.p.fired.CompareAndSwap(false, true) {
+		return nil, errors.New("conn closed")
+	}
+	return t.Tx.Query(ctx, query, args...)
+}
+
 // childListHookPool runs the stored hook once, after the rows of the next query that
 // lists workflows by parent are closed, on the pool or in a transaction it began.
 type childListHookPool struct {

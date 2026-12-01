@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -170,4 +172,116 @@ func TestSuspendRequiresSuspendMode(t *testing.T) {
 	steps, err := GetWorkflowSteps(dbosCtx, handle.GetWorkflowID())
 	require.NoError(t, err)
 	assert.Empty(t, steps)
+}
+
+// Waiters parked by hand, as the enterprise GetResult would park them: a success, an error, a cancel, a dead
+// letter and the timeout sweep each make the awaited workflow's waiters due, the one in a wait for the first of
+// several included, and keep its list; a listed waiter parked on another workflow stays parked.
+func TestCompletionWakesResultWaitersWithoutSuspendMode(t *testing.T) {
+	skipIfCockroach(t, "completions do not wake result waiters on CockroachDB, where GetResult refuses to suspend")
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	require.Nil(t, dbosCtx.(*dbosContext).suspend)
+	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	prefix := sysDB.Dialect().SchemaPrefix(sysDB.Schema())
+	bg := context.Background()
+
+	release := make(chan struct{})
+	target := func(ctx Context, fail bool) (string, error) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		if fail {
+			return "", errors.New("failed")
+		}
+		return "done", nil
+	}
+	RegisterWorkflow(dbosCtx, target)
+	require.NoError(t, Launch(dbosCtx))
+
+	park := func(suspendKey string) string {
+		id := insertSuspendedWorkflow(t, dbosCtx, &suspendKey, 0, nil)
+		_, err := sysDB.Pool().Exec(bg, sysDB.RenderSQL(`UPDATE %sworkflow_status SET delay_until_epoch_ms = NULL WHERE workflow_uuid = $1`, prefix), id)
+		require.NoError(t, err)
+		return id
+	}
+	delayOf := func(id string) *int64 {
+		var delay *int64
+		require.NoError(t, sysDB.Pool().QueryRow(bg, sysDB.RenderSQL(`SELECT delay_until_epoch_ms FROM %sworkflow_status WHERE workflow_uuid = $1`, prefix), id).Scan(&delay))
+		return delay
+	}
+	type started struct {
+		handle  WorkflowHandle[string]
+		waiters []string
+		other   string
+	}
+	start := func(fail bool) started {
+		handle, err := RunWorkflow(dbosCtx, target, fail)
+		require.NoError(t, err)
+		key := sysdb.ResultSuspendKey(handle.GetWorkflowID())
+		s := started{handle: handle, waiters: []string{park(key), park(key), park(sysdb.WaitFirstSuspendKey)}, other: park(sysdb.ResultSuspendKey(uuid.NewString()))}
+		listed, err := sysdb.EncodeResultWaiterIDs(sysDB.Dialect(), append(append([]string{}, s.waiters...), s.other))
+		require.NoError(t, err)
+		_, err = sysDB.Pool().Exec(bg, sysDB.RenderSQL(`UPDATE %sworkflow_status SET result_waiter_ids = $1 WHERE workflow_uuid = $2`, prefix), listed, handle.GetWorkflowID())
+		require.NoError(t, err)
+		return s
+	}
+	check := func(s started) {
+		t.Helper()
+		for _, waiter := range s.waiters {
+			assert.Equal(t, ptrTo(int64(0)), delayOf(waiter), "a waiter on the completed workflow is due")
+		}
+		assert.Nil(t, delayOf(s.other), "a waiter parked on another workflow stays parked")
+		assert.Equal(t, append(append([]string{}, s.waiters...), s.other), resultWaitersOf(t, dbosCtx, s.handle.GetWorkflowID()), "the completed workflow keeps its list")
+	}
+
+	succeeded, failed := start(false), start(true)
+	cancelled := start(false)
+	require.NoError(t, CancelWorkflow(dbosCtx, cancelled.handle.GetWorkflowID()))
+	check(cancelled)
+	dead := start(false)
+	require.NoError(t, sysDB.DeadLetterWorkflows(bg, []string{dead.handle.GetWorkflowID()}, 0))
+	check(dead)
+	timedOut := start(false)
+	_, err := sysDB.Pool().Exec(bg, sysDB.RenderSQL(`UPDATE %sworkflow_status SET workflow_deadline_epoch_ms = 1 WHERE workflow_uuid = $1`, prefix), timedOut.handle.GetWorkflowID())
+	require.NoError(t, err)
+	// The background sweep may cancel it first; either sweep wakes its waiters.
+	require.Eventually(t, func() bool {
+		if _, err := sysDB.CancelTimedOutWorkflows(bg, sysdb.CancelTimedOutWorkflowsDBInput{Limit: 100}); err != nil {
+			return false
+		}
+		status, err := timedOut.handle.GetStatus()
+		return err == nil && status.Status == WorkflowStatusCancelled
+	}, 10*time.Second, 100*time.Millisecond)
+	check(timedOut)
+
+	close(release)
+	result, err := succeeded.handle.GetResult()
+	require.NoError(t, err)
+	assert.Equal(t, "done", result)
+	check(succeeded)
+	_, err = failed.handle.GetResult()
+	require.Error(t, err)
+	check(failed)
+}
+
+func ptrTo[T any](v T) *T { return &v }
+
+// resultWaitersOf reads a workflow's result_waiter_ids.
+func resultWaitersOf(t *testing.T, ctx Context, workflowID string) []string {
+	t.Helper()
+	sysDB := ctx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	var dest any = new([]string)
+	if sysDB.Dialect().Name() == DialectSQLite {
+		dest = new(*string)
+	}
+	require.NoError(t, sysDB.Pool().QueryRow(context.Background(), sysDB.RenderSQL(
+		`SELECT result_waiter_ids FROM %sworkflow_status WHERE workflow_uuid = $1`, sysDB.Dialect().SchemaPrefix(sysDB.Schema())), workflowID).Scan(dest))
+	if p, ok := dest.(**string); ok {
+		dest = *p
+	}
+	ids, err := sysdb.DecodeResultWaiterIDs(dest)
+	require.NoError(t, err)
+	return ids
 }
