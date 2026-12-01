@@ -77,8 +77,10 @@ func ResultSuspendKey(workflowID string) string { return sysdb.ResultSuspendKey(
 // WaitFirstSuspendKey is the suspend_key of a workflow SUSPENDED awaiting the first of several workflows.
 const WaitFirstSuspendKey = sysdb.WaitFirstSuspendKey
 
-// DecodeResultWaiterIDs reads result_waiter_ids as scanned: a []string on Postgres, a JSON array (string or *string) on SQLite.
-func DecodeResultWaiterIDs(column any) ([]string, error) { return sysdb.DecodeResultWaiterIDs(column) }
+// ResultWaiterIDs scans result_waiter_ids: pass Dest() to Scan, then read IDs().
+type ResultWaiterIDs = sysdb.ResultWaiterIDs
+
+func NewResultWaiterIDs(d sysdb.Dialect) *ResultWaiterIDs { return sysdb.NewResultWaiterIDs(d) }
 
 // EncodeResultWaiterIDs binds result_waiter_ids for the dialect; nil binds NULL.
 func EncodeResultWaiterIDs(d sysdb.Dialect, ids []string) (any, error) {
