@@ -12,6 +12,7 @@ import (
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -29,7 +30,9 @@ import (
 //	authenticated_user, authenticated_roles, delay_until_epoch_ms)
 //
 // authenticated_roles is a JSON-encoded array of strings.
-func callEnqueueWorkflow(ctx context.Context, pool *pgxpool.Pool, schema string, params map[string]any) (string, error) {
+func callEnqueueWorkflow(ctx context.Context, pool interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, schema string, params map[string]any) (string, error) {
 	sanitized := pgx.Identifier{schema}.Sanitize()
 	query := fmt.Sprintf(`SELECT %s.enqueue_workflow($1, $2, $3::json[], $4::json, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`, sanitized)
 
@@ -476,5 +479,58 @@ func TestPgsqlClient(t *testing.T) {
 		assert.Zero(t, wakeTimeOf(t, serverCtx, waiting), "a send on the awaited topic makes the workflow due")
 		assert.Equal(t, farAway, wakeTimeOf(t, serverCtx, waitingElsewhere), "a send on another topic wakes nothing")
 		assert.Equal(t, farAway, wakeTimeOf(t, serverCtx, sleeping), "a send never wakes a suspended sleep")
+	})
+
+	clockMillis := func(t *testing.T, q interface {
+		QueryRow(context.Context, string, ...any) pgx.Row
+	}, fn string) int64 {
+		t.Helper()
+		var ms int64
+		require.NoError(t, q.QueryRow(context.Background(), fmt.Sprintf("SELECT (EXTRACT(epoch FROM %s()) * 1000)::bigint", fn)).Scan(&ms))
+		return ms
+	}
+	waitPast := func(t *testing.T, ms int64) {
+		t.Helper()
+		require.Eventually(t, func() bool { return clockMillis(t, pool, "clock_timestamp") > ms }, 5*time.Second, 10*time.Millisecond)
+	}
+	enqueueRetrieve := func(t *testing.T, q interface {
+		QueryRow(context.Context, string, ...any) pgx.Row
+	}, workflowID string) {
+		t.Helper()
+		_, err := callEnqueueWorkflow(context.Background(), q, schema, map[string]any{
+			"workflow_name": "pgsql_retrieve_test",
+			"queue_name":    "unserved_queue",
+			"workflow_id":   workflowID,
+		})
+		require.NoError(t, err)
+	}
+	timestampsOf := func(t *testing.T, workflowID string) (createdAt, updatedAt int64) {
+		t.Helper()
+		require.NoError(t, pool.QueryRow(context.Background(), fmt.Sprintf(
+			`SELECT created_at, updated_at FROM %s.workflow_status WHERE workflow_uuid = $1`, pgx.Identifier{schema}.Sanitize()),
+			workflowID).Scan(&createdAt, &updatedAt))
+		return createdAt, updatedAt
+	}
+
+	// A transaction that starts first but enqueues after another commits sorts behind it.
+	t.Run("EnqueueCreatedAtFollowsCommitOrder", func(t *testing.T) {
+		bg := context.Background()
+		earlyID, lateID := uuid.NewString(), uuid.NewString()
+		early, err := pool.Begin(bg)
+		require.NoError(t, err)
+		defer early.Rollback(bg)
+		earlyStart := clockMillis(t, early, "now")
+		waitPast(t, earlyStart)
+		enqueueRetrieve(t, pool, lateID)
+		lateCreatedAt, _ := timestampsOf(t, lateID)
+		waitPast(t, lateCreatedAt)
+		enqueueRetrieve(t, early, earlyID)
+		require.NoError(t, early.Commit(bg))
+
+		earlyCreatedAt, earlyUpdatedAt := timestampsOf(t, earlyID)
+		assert.Greater(t, earlyCreatedAt, lateCreatedAt)
+		// Each column reads clock_timestamp() separately, so they can round to adjacent ms.
+		assert.GreaterOrEqual(t, earlyUpdatedAt-earlyCreatedAt, int64(0))
+		assert.LessOrEqual(t, earlyUpdatedAt-earlyCreatedAt, int64(1))
 	})
 }
