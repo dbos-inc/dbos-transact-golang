@@ -304,6 +304,92 @@ func TestEnqueueWorkflowsUnkeyedRows(t *testing.T) {
 	}
 }
 
+// Every column of a prepared row is written, created_at stamps updated_at and the input's
+// retention_timestamp, and recovery_attempts is 0.
+func TestEnqueueWorkflowsWritesEveryColumn(t *testing.T) {
+	s := openBatchTestSysDB(t, batchTestURL(t))
+	ctx := context.Background()
+	prefix := randomName("columns")
+	configName := "config"
+	deadline := time.UnixMilli(time.Now().Add(time.Hour).UnixMilli())
+	delayUntil := time.UnixMilli(time.Now().Add(time.Minute).UnixMilli())
+	row := enqueuedRow(prefix+"-0", randomName("unpolled"), "pk")
+	row.ClassName = "Class"
+	row.ConfigName = &configName
+	row.AuthenticatedUser = "alice"
+	row.AssumedRole = "admin"
+	row.AuthenticatedRoles = []string{"admin", "user"}
+	row.ExecutorID = "executor"
+	row.ApplicationVersion = "v1"
+	row.ApplicationID = "app-id"
+	row.Timeout = 5 * time.Second
+	row.Deadline = deadline
+	row.Priority = 7
+	row.ParentWorkflowID = "parent"
+	row.DelayUntil = delayUntil
+	row.Attributes = map[string]any{"k": "v"}
+	row.ScheduleName = "schedule"
+	unowned := enqueuedRow(prefix+"-1", row.QueueName, "")
+	unowned.ApplicationName = "other-app"
+	enqueueRows(t, s, []models.WorkflowStatus{row, unowned})
+
+	listed, err := s.ListWorkflows(ctx, ListWorkflowsDBInput{WorkflowIDs: []string{row.ID, unowned.ID}, LoadInput: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 2 {
+		t.Fatalf("listed %d workflows; want 2", len(listed))
+	}
+	byID := map[string]models.WorkflowStatus{listed[0].ID: listed[0], listed[1].ID: listed[1]}
+	got := byID[row.ID]
+	checks := []struct {
+		name      string
+		got, want any
+	}{
+		{"status", got.Status, row.Status},
+		{"name", got.Name, row.Name},
+		{"class name", got.ClassName, row.ClassName},
+		{"config name", *got.ConfigName, configName},
+		{"queue name", got.QueueName, row.QueueName},
+		{"partition key", got.QueuePartitionKey, row.QueuePartitionKey},
+		{"authenticated user", got.AuthenticatedUser, row.AuthenticatedUser},
+		{"assumed role", got.AssumedRole, row.AssumedRole},
+		{"authenticated roles", strings.Join(got.AuthenticatedRoles, ","), "admin,user"},
+		{"executor ID", got.ExecutorID, row.ExecutorID},
+		{"application version", got.ApplicationVersion, row.ApplicationVersion},
+		{"application ID", got.ApplicationID, row.ApplicationID},
+		{"timeout", got.Timeout, row.Timeout},
+		{"deadline", got.Deadline.UnixMilli(), deadline.UnixMilli()},
+		{"priority", got.Priority, row.Priority},
+		{"parent", got.ParentWorkflowID, row.ParentWorkflowID},
+		{"serialization", got.Serialization, row.Serialization},
+		{"delay until", got.DelayUntil.UnixMilli(), delayUntil.UnixMilli()},
+		{"attributes", fmt.Sprint(got.Attributes), fmt.Sprint(row.Attributes)},
+		{"schedule name", got.ScheduleName, row.ScheduleName},
+		{"application name", got.ApplicationName, "batch-test"},
+		{"attempts", got.Attempts, 0},
+		{"input", fmt.Sprint(*got.Input.(*string)), *row.Input.(*string)},
+		{"explicit application name", byID[unowned.ID].ApplicationName, "other-app"},
+	}
+	for _, c := range checks {
+		if fmt.Sprint(c.got) != fmt.Sprint(c.want) {
+			t.Errorf("%s = %v; want %v", c.name, c.got, c.want)
+		}
+	}
+
+	var createdAt, updatedAt, retention int64
+	var dedup *string
+	if err := s.pool.QueryRow(ctx, s.RenderSQL(`SELECT ws.created_at, ws.updated_at, wi.retention_timestamp, ws.deduplication_id
+		FROM %[1]sworkflow_status ws JOIN %[1]sworkflow_input wi ON wi.workflow_uuid = ws.workflow_uuid
+		WHERE ws.workflow_uuid = $1`, s.dialect.SchemaPrefix(s.schema)), row.ID).Scan(&createdAt, &updatedAt, &retention, &dedup); err != nil {
+		t.Fatal(err)
+	}
+	if updatedAt != createdAt || retention != createdAt || dedup != nil {
+		t.Fatalf("created_at %d, updated_at %d, retention_timestamp %d, deduplication_id %v; want one time and no deduplication ID",
+			createdAt, updatedAt, retention, dedup)
+	}
+}
+
 // Past the 500-row statement, each key's created_at follows its enqueue order with no ties,
 // and the keys share one window rather than one process-wide sequence.
 func TestEnqueueWorkflowsLargeBatchPerKeyOrdering(t *testing.T) {

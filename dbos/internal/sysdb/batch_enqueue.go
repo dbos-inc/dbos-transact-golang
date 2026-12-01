@@ -146,6 +146,7 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 				bind(wf.ID), bind(string(wf.Status)), bind(wf.Name), bind(nonEmpty(wf.ClassName)), bind(wf.ConfigName),
 				bind(nonEmpty(wf.QueueName)), bind(wf.AuthenticatedUser), bind(wf.AssumedRole), bind(string(roles)),
 				bind(wf.ExecutorID), bind(nonEmpty(wf.ApplicationVersion)), bind(wf.ApplicationID),
+				stamp, stamp, "0",
 				bind(timeoutMs(wf)), bind(epochMs(wf.Deadline)), bind(wf.Priority), bind(nonEmpty(wf.QueuePartitionKey)),
 				bind(nonEmpty(wf.ParentWorkflowID)), bind(wf.Serialization), bind(epochMs(wf.DelayUntil)), bind(attributes),
 				bind(nonEmpty(wf.ScheduleName)), bind(applicationName),
@@ -172,6 +173,7 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 		for _, row := range chunk {
 			args = append(args, row.status.ID, row.status.Input)
 			id, input := len(args)-1, len(args)
+			values = append(values, fmt.Sprintf("($%d, $%d, %s)", id, input, createdAt(row, &args)))
 		}
 		query := s.dialect.RewriteQuery(fmt.Sprintf(`INSERT INTO %sworkflow_input (workflow_uuid, inputs, retention_timestamp)
 			VALUES %s ON CONFLICT (workflow_uuid) DO NOTHING`, prefix, strings.Join(values, ", ")))
