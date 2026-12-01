@@ -71,6 +71,8 @@ type SystemDatabase interface {
 	CheckRewindable(ctx context.Context, workflowIDs []string, tx Tx) error
 
 	GetDeduplicatedWorkflow(ctx context.Context, queueName, deduplicationID string) (*string, error)
+	// EnqueueWorkflows inserts ENQUEUED workflows in one transaction, skipping existing IDs, and returns the IDs inserted.
+	EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBInput) ([]string, error)
 
 	// Child workflows
 	GetWorkflowChildren(ctx context.Context, input GetWorkflowChildrenDBInput) ([]models.WorkflowStatus, error)
