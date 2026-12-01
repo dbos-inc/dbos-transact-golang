@@ -51,6 +51,7 @@ type (
 	BackfillScheduleInput    = sysdb.BackfillScheduleDBInput
 	GetWorkflowChildrenInput = sysdb.GetWorkflowChildrenDBInput
 	RewindWorkflowsInput     = sysdb.RewindWorkflowsDBInput
+	EnqueueWorkflowsInput    = sysdb.EnqueueWorkflowsDBInput
 
 	Tx        = sysdb.Tx        // A transaction on the system database pool
 	TxOptions = sysdb.TxOptions // Options for Pool().BeginTx
