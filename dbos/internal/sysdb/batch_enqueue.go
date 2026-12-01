@@ -56,6 +56,11 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 	defer tx.Rollback(ctx)
 	// One global insert order, so batches overlapping across processes wait on each other instead of deadlocking.
 	slices.SortStableFunc(rows, func(a, b batchRow) int { return strings.Compare(a.status.ID, b.status.ID) })
+	createdAt := func(row batchRow, args *[]any) string {
+		if !row.keyed {
+			return statementMsSQL(s.dialect)
+		}
+	}
 	// The text varies with the row count, so it is neither prepared nor cached.
 	var mode []any
 	if s.dialect.Name() != DialectSQLite {
@@ -88,6 +93,7 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 			if wf.ApplicationName != "" {
 				applicationName = &wf.ApplicationName
 			}
+			stamp := createdAt(row, &args)
 			values = append(values, "("+strings.Join([]string{
 				bind(wf.ID), bind(string(wf.Status)), bind(wf.Name), bind(nonEmpty(wf.ClassName)), bind(wf.ConfigName),
 				bind(nonEmpty(wf.QueueName)), bind(wf.AuthenticatedUser), bind(wf.AssumedRole), bind(string(roles)),
@@ -146,6 +152,14 @@ func scanIDs(ctx context.Context, tx Tx, query string, args []any, ids map[strin
 		ids[id] = true
 	}
 	return rows.Err()
+}
+
+// statementMsSQL is the database clock at the statement, as workflow_status.created_at defaults to.
+func statementMsSQL(d Dialect) string {
+	if d.Name() == DialectSQLite {
+		return d.NowMsSQL()
+	}
+	return "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint"
 }
 
 func nonEmpty(value string) *string {

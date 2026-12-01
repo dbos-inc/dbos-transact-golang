@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -126,6 +127,25 @@ func storedRows(t *testing.T, s *SysDB, prefix string) map[string]storedRow {
 	return byID
 }
 
+func databaseNowMs(t *testing.T, s *SysDB) int64 {
+	t.Helper()
+	var now int64
+	if err := s.pool.QueryRow(context.Background(), "SELECT "+s.dialect.NowMsSQL()).Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	return now
+}
+
+// A database clock that runs ahead of, or behind, the process's.
+type shiftedClock struct {
+	Dialect
+	shiftMs int64
+}
+
+func (d shiftedClock) NowMsSQL() string {
+	return fmt.Sprintf("(%s + %d)", d.Dialect.NowMsSQL(), d.shiftMs)
+}
+
 // Redelivering a batch inserts nothing; a partly redelivered one inserts only its new rows.
 func TestEnqueueWorkflowsIdempotent(t *testing.T) {
 	s := openBatchTestSysDB(t, batchTestURL(t))
@@ -179,6 +199,68 @@ func TestEnqueueWorkflowsRefusals(t *testing.T) {
 	}
 	if rows := storedRows(t, s, prefix); len(rows) != 0 {
 		t.Fatalf("a refused batch left %d rows", len(rows))
+	}
+}
+
+// Counts the statements run on the pool outside a transaction.
+type countingPool struct {
+	Pool
+	queries atomic.Int32
+}
+
+func (p *countingPool) Query(ctx context.Context, q string, args ...any) (Rows, error) {
+	p.queries.Add(1)
+	return p.Pool.Query(ctx, q, args...)
+}
+
+func (p *countingPool) QueryRow(ctx context.Context, q string, args ...any) Row {
+	p.queries.Add(1)
+	return p.Pool.QueryRow(ctx, q, args...)
+}
+
+// Rows with no partition key get the database's time and a NULL partition key, touch no cursor,
+// and make no read before the batch.
+func TestEnqueueWorkflowsUnkeyedRows(t *testing.T) {
+	s := openBatchTestSysDB(t, batchTestURL(t))
+	if s.dialect.Name() == DialectSQLite {
+		// The statement time is NowMsSQL on SQLite, so an hour ahead tells it from the process's clock.
+		// Postgres's clock_timestamp() cannot be shifted.
+		s.dialect = shiftedClock{Dialect: s.dialect, shiftMs: 3_600_000}
+	}
+	pool := &countingPool{Pool: s.pool}
+	queueName, prefix := randomName("unpolled"), randomName("none")
+	var rows []models.WorkflowStatus
+	for i := range 3 {
+		rows = append(rows, enqueuedRow(fmt.Sprintf("%s-%d", prefix, i), queueName, ""))
+	}
+
+	before := databaseNowMs(t, s)
+	s.pool = pool
+	if got, want := enqueueRows(t, s, rows), idsOf(prefix, 0, 3); !slices.Equal(got, want) {
+		t.Fatalf("inserted %v; want %v", got, want)
+	}
+	s.pool = pool.Pool
+	if reads := pool.queries.Load(); reads != 0 {
+		t.Fatalf("an unkeyed batch made %d reads before its transaction; want none", reads)
+	}
+	after := databaseNowMs(t, s)
+
+	stored := storedRows(t, s, prefix)
+	if len(stored) != 3 {
+		t.Fatalf("found %d rows; want 3", len(stored))
+	}
+	for id, row := range stored {
+		if row.partitionKey != nil {
+			t.Fatalf("%s has partition key %q; want NULL", id, *row.partitionKey)
+		}
+		if row.createdAt < before || row.createdAt > after {
+			t.Fatalf("%s created_at %d is outside the database's clock [%d, %d]", id, row.createdAt, before, after)
+		}
+	}
+	s.batchCursorsMu.Lock()
+	defer s.batchCursorsMu.Unlock()
+	if len(s.batchCursors) != 0 {
+		t.Fatalf("unkeyed rows set cursors: %v", s.batchCursors)
 	}
 }
 
