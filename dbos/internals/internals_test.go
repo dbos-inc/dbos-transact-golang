@@ -30,7 +30,9 @@ func TestTheRootContextIsARuntime(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "consume", name)
 
-	encoded, serialization, err := rt.EncodeWorkflowInput("message", false)
+	serialization, err := rt.ResolveWorkflowSerialization(consume)
+	require.NoError(t, err)
+	encoded, err := rt.EncodeWorkflowInput("message", serialization)
 	require.NoError(t, err)
 	decoded, err := rt.DecodeStoredValue(*encoded, serialization)
 	require.NoError(t, err)

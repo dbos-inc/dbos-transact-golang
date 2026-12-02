@@ -1020,23 +1020,32 @@ func (c *dbosContext) resolveWorkflowName(workflowFn any) (string, error) {
 // lookupWorkflowName returns the registered name of a workflow function, which is not
 // a configured instance's method.
 func (c *dbosContext) lookupWorkflowName(workflowFn any) (string, error) {
-	if workflowFn == nil {
-		return "", errors.New("workflow function is required")
+	entry, err := c.lookupWorkflowEntry(workflowFn)
+	if err != nil {
+		return "", err
 	}
-	value := reflect.ValueOf(workflowFn)
-	if value.Kind() != reflect.Func {
-		return "", fmt.Errorf("workflow must be a function, got %T", workflowFn)
-	}
-	fqn := runtime.FuncForPC(value.Pointer()).Name()
-	registered, ok := c.workflowRegistry.Load(fqn)
-	if !ok {
-		return "", fmt.Errorf("workflow function not registered: %s", fqn)
-	}
-	entry := registered.(WorkflowRegistryEntry)
 	if entry.Name != "" {
 		return entry.Name, nil
 	}
 	return entry.FQN, nil
+}
+
+// lookupWorkflowEntry returns the registry entry of a workflow function, which is not
+// a configured instance's method.
+func (c *dbosContext) lookupWorkflowEntry(workflowFn any) (WorkflowRegistryEntry, error) {
+	if workflowFn == nil {
+		return WorkflowRegistryEntry{}, errors.New("workflow function is required")
+	}
+	value := reflect.ValueOf(workflowFn)
+	if value.Kind() != reflect.Func {
+		return WorkflowRegistryEntry{}, fmt.Errorf("workflow must be a function, got %T", workflowFn)
+	}
+	fqn := runtime.FuncForPC(value.Pointer()).Name()
+	registered, ok := c.workflowRegistry.Load(fqn)
+	if !ok {
+		return WorkflowRegistryEntry{}, fmt.Errorf("workflow function not registered: %s", fqn)
+	}
+	return registered.(WorkflowRegistryEntry), nil
 }
 
 // isRegisteredPortable reports whether the workflow registered in this process under

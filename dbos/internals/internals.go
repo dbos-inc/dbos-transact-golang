@@ -27,10 +27,12 @@ type Runtime interface {
 	// RewindWorkflows rewinds each workflow from its own start step, all or nothing.
 	RewindWorkflows(input RewindWorkflowsInput) error
 	DecodeStoredValue(value, serialization string) (any, error)
-	// EncodeWorkflowInput encodes a workflow input as an enqueue does, returning the encoded value and its serialization.
-	EncodeWorkflowInput(input any, portable bool) (*string, string, error)
+	// EncodeWorkflowInput encodes a workflow input in the named serialization, as an enqueue in that serialization does.
+	EncodeWorkflowInput(input any, serialization string) (*string, error)
 	// ResolveWorkflowName returns the name workflow_status records for a registered workflow function.
 	ResolveWorkflowName(workflowFn any) (string, error)
+	// ResolveWorkflowSerialization returns the serialization a registered workflow function's input is stored with.
+	ResolveWorkflowSerialization(workflowFn any) (string, error)
 	// RegisterInternalQueue adds an in-process queue, dequeued whatever ListenQueues says; a name already registered returns that queue.
 	RegisterInternalQueue(name string, options ...dbos.QueueOption) (dbos.Queue, error)
 	// RegisterKafkaConsumer adds a consumer handed to the Kafka integration factory at launch; refused after launch.
