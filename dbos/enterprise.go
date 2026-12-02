@@ -206,6 +206,22 @@ func (c *dbosContext) RewindWorkflows(input sysdb.RewindWorkflowsDBInput) error 
 	}, sysdb.WithRetrierLogger(c.logger))
 }
 
+// EncodeWorkflowInput encodes a workflow input as an enqueue does: with the portable
+// format when portable is set, else with the configured serializer.
+func (c *dbosContext) EncodeWorkflowInput(input any, portable bool) (*string, string, error) {
+	return encodeWorkflowInput(c, input, portable)
+}
+
+// ResolveWorkflowName returns the name workflow_status records for a registered
+// workflow function.
+func (c *dbosContext) ResolveWorkflowName(workflowFn any) (string, error) {
+	name, err := c.lookupWorkflowName(workflowFn)
+	if err != nil {
+		return "", models.NewInvalidOptionError(err.Error())
+	}
+	return name, nil
+}
+
 func (c *dbosContext) DecodeStoredValue(value, serialization string) (any, error) {
 	decoder, err := resolveDecoder[any](serialization, getCustomSerializerFromCtx(c))
 	if err != nil {

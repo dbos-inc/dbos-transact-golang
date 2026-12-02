@@ -995,15 +995,29 @@ func RegisterWorkflow[P any, R any](ctx Context, fn Workflow[P, R], opts ...Work
 
 // resolveWorkflowName returns either the FQN or the custom name of a function, if present in the workflow registry
 func (c *dbosContext) resolveWorkflowName(workflowFn any) (string, error) {
+	name, err := c.lookupWorkflowName(workflowFn)
+	if err != nil && workflowFn != nil {
+		return "", fmt.Errorf("%w (note: configured instances are not supported with scheduled workflows)", err)
+	}
+	return name, err
+}
+
+// lookupWorkflowName returns the registered name of a workflow function, which is not
+// a configured instance's method.
+func (c *dbosContext) lookupWorkflowName(workflowFn any) (string, error) {
 	if workflowFn == nil {
 		return "", errors.New("workflow function is required")
 	}
-	fqn := runtime.FuncForPC(reflect.ValueOf(workflowFn).Pointer()).Name()
-	value, ok := c.workflowRegistry.Load(fqn)
-	if !ok {
-		return "", fmt.Errorf("workflow function not registered: %s (note: configured instances are not supported with scheduled workflows)", fqn)
+	value := reflect.ValueOf(workflowFn)
+	if value.Kind() != reflect.Func {
+		return "", fmt.Errorf("workflow must be a function, got %T", workflowFn)
 	}
-	entry := value.(WorkflowRegistryEntry)
+	fqn := runtime.FuncForPC(value.Pointer()).Name()
+	registered, ok := c.workflowRegistry.Load(fqn)
+	if !ok {
+		return "", fmt.Errorf("workflow function not registered: %s", fqn)
+	}
+	entry := registered.(WorkflowRegistryEntry)
 	if entry.Name != "" {
 		return entry.Name, nil
 	}
