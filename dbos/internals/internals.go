@@ -11,7 +11,7 @@ import (
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 )
 
-// Runtime is what the Context passed to a dbos.ConductorFactory also implements,
+// Runtime is what the Context passed to the commercial module's factories also implements,
 // beyond dbos.Context. OSS root context satisfies it.
 type Runtime interface {
 	dbos.Context
@@ -27,6 +27,12 @@ type Runtime interface {
 	// RewindWorkflows rewinds each workflow from its own start step, all or nothing.
 	RewindWorkflows(input RewindWorkflowsInput) error
 	DecodeStoredValue(value, serialization string) (any, error)
+	// EncodeWorkflowInput encodes a workflow input as an enqueue does, returning the encoded value and its serialization.
+	EncodeWorkflowInput(input any, portable bool) (*string, string, error)
+	// ResolveWorkflowName returns the name workflow_status records for a registered workflow function.
+	ResolveWorkflowName(workflowFn any) (string, error)
+	// RegisterInternalQueue adds an in-process queue, dequeued whatever ListenQueues says; a name already registered returns that queue.
+	RegisterInternalQueue(name string, options ...dbos.QueueOption) (dbos.Queue, error)
 }
 
 // RuntimeOf returns the Runtime "view" of a Context created by dbos.NewContext.
