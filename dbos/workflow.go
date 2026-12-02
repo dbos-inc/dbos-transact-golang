@@ -7018,7 +7018,8 @@ func (c *dbosContext) ListenedQueues(_ Context) []string {
 
 // ListenQueues configures which queues the current DBOS process should listen to.
 // By default, all queues are listened to. Once ListenQueues has been called, only
-// the named queues (and the internal DBOS queue) are listened to. This lets
+// the named queues (and the internal DBOS queues: _dbos_internal_queue, and those an
+// enterprise feature such as Kafka consumers adds) are listened to. This lets
 // multiple DBOS processes share the same queues but listen to different subsets.
 //
 // Each call REPLACES the entire listen set. Calling with a

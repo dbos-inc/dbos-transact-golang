@@ -26,6 +26,7 @@ TestDirectRunPortableWorkflow
 TestEnablePatchingIsDeprecated
 TestForkPreservesSerialization
 TestGetEventStaleExecutionRefusesOwnerCheckpoint
+TestInternalQueues
 TestInvalidOptionErrors
 TestKafkaRuntimeAccessors
 TestListQueuedWorkflows

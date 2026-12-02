@@ -2381,7 +2381,7 @@ func TestNewQueueRunner(t *testing.T) {
 	t.Run("init queue runner", func(t *testing.T) {
 		runner := newQueueRunner(slog.New(slog.NewTextHandler(os.Stdout, nil)))
 		require.NotNil(t, runner)
-		require.Equal(t, models.InternalQueueName, runner.internalQueue.Name)
+		require.Equal(t, models.InternalQueueName, runner.internalQueues[0].Name)
 	})
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -484,8 +485,8 @@ func RegisterQueue(ctx Client, name string, options ...QueueOption) (Queue, erro
 }
 
 func (c *dbosContext) RegisterQueue(_ Client, name string, options ...QueueOption) (Queue, error) {
-	if name == models.InternalQueueName {
-		err := models.NewInvalidOptionError(fmt.Sprintf("cannot register queue %q: the name is reserved for the DBOS internal queue", name))
+	if c.queueRunner.isInternalQueue(name) {
+		err := models.NewInvalidOptionError(fmt.Sprintf("cannot register queue %q: the name is reserved for a DBOS internal queue", name))
 		c.logger.Error("queue name conflict", "queue_name", name, "error", err)
 		return nil, err
 	}
@@ -651,9 +652,10 @@ type queueRunner struct {
 	// Supervisor tick: reconciles the worker set.
 	reconcileInterval time.Duration
 
-	// The DBOS internal queue: the only queue that lives in-process rather than
-	// in the queues table. Always available and always listened to.
-	internalQueue workflowQueue
+	// Queues that live in-process rather than in the queues table, always listened to:
+	// _dbos_internal_queue, then any an enterprise feature registers.
+	internalMu     sync.Mutex
+	internalQueues []workflowQueue
 
 	// listenedQueues is the explicit set of queue names this process listens to.
 	listenMu       sync.Mutex
@@ -681,16 +683,68 @@ func newQueueRunner(logger *slog.Logger) *queueRunner {
 		jitterMin:         0.95,
 		jitterMax:         1.05,
 		reconcileInterval: time.Second,
-		internalQueue: workflowQueue{
+		internalQueues: []workflowQueue{{
 			Name:                models.InternalQueueName,
 			basePollingInterval: models.DefaultBasePollingInterval,
 			maxPollingInterval:  _DEFAULT_MAX_POLLING_INTERVAL,
-		},
+		}},
 		listenedQueues: make(map[string]bool),
 		currentQueues:  make(map[string]workflowQueue),
 		completionChan: make(chan struct{}, 1),
 		logger:         logger.With("service", "queue_runner"),
 	}
+}
+
+func (qr *queueRunner) internalQueueList() []workflowQueue {
+	qr.internalMu.Lock()
+	defer qr.internalMu.Unlock()
+	return slices.Clone(qr.internalQueues)
+}
+
+func (qr *queueRunner) isInternalQueue(name string) bool {
+	qr.internalMu.Lock()
+	defer qr.internalMu.Unlock()
+	return slices.ContainsFunc(qr.internalQueues, func(q workflowQueue) bool { return q.Name == name })
+}
+
+// addInternalQueue appends q to the internal queues, or returns the queue already
+// registered under its name.
+func (qr *queueRunner) addInternalQueue(q workflowQueue) workflowQueue {
+	qr.internalMu.Lock()
+	defer qr.internalMu.Unlock()
+	for _, existing := range qr.internalQueues {
+		if existing.Name == q.Name {
+			return existing
+		}
+	}
+	qr.internalQueues = append(qr.internalQueues, q)
+	return q
+}
+
+// RegisterInternalQueue adds an in-process queue, not stored in the queues table, that
+// this process dequeues whatever ListenQueues says. Registering a name already
+// registered returns the existing queue unchanged.
+func (c *dbosContext) RegisterInternalQueue(name string, options ...QueueOption) (Queue, error) {
+	if name == "" {
+		return nil, models.NewInvalidOptionError("internal queue name cannot be empty")
+	}
+	q := workflowQueue{
+		Name:                name,
+		basePollingInterval: models.DefaultBasePollingInterval,
+	}
+	for _, option := range options {
+		option(&q)
+	}
+	if q.PartitionQueue && q.hasPartitionLimits() {
+		return nil, models.NewInvalidOptionError(fmt.Sprintf("queue %s: WithPartitionQueue is deprecated in favor of the partition limits; set only one of them", name))
+	}
+	if err := validateQueueConfig(&q); err != nil {
+		return nil, err
+	}
+	q.PartitionQueue = q.PartitionQueue || q.hasPartitionLimits()
+	q.maxPollingInterval = max(q.basePollingInterval, _DEFAULT_MAX_POLLING_INTERVAL)
+	registered := c.queueRunner.addInternalQueue(q)
+	return &registered, nil
 }
 
 // run supervises queue workers. On each reconcile tick it rebuilds the set of
@@ -745,7 +799,7 @@ func (qr *queueRunner) run(ctx *dbosContext) {
 // run workers for, combining the in-memory registry with database-backed queues
 // (from a single listQueues call) and applying the listen filter set by
 // ListenQueues. An empty listen set means listen to every queue. The internal
-// queue is always included.
+// queues are always included.
 func (qr *queueRunner) queuesToListen(ctx *dbosContext) map[string]workflowQueue {
 	// Snapshot the listen set; ListenQueues may mutate it concurrently after launch.
 	qr.listenMu.Lock()
@@ -757,9 +811,6 @@ func (qr *queueRunner) queuesToListen(ctx *dbosContext) map[string]workflowQueue
 	hasListenFilter := len(listen) > 0
 
 	current := make(map[string]workflowQueue)
-
-	// The internal queue is always listened to, regardless of the listen filter.
-	current[models.InternalQueueName] = qr.internalQueue
 
 	dbQueueCfgs, err := sysdb.RetryWithResult(ctx, func() ([]models.QueueConfig, error) {
 		return ctx.systemDB.ListQueues(ctx, nil)
@@ -781,6 +832,12 @@ func (qr *queueRunner) queuesToListen(ctx *dbosContext) map[string]workflowQueue
 			}
 			current[queue.Name] = queue
 		}
+	}
+
+	// The internal queues are always listened to, whatever the listen filter, and
+	// shadow any database-backed queue of the same name.
+	for _, queue := range qr.internalQueueList() {
+		current[queue.Name] = queue
 	}
 
 	// Publish new set of queues
