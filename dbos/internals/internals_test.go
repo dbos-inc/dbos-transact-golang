@@ -40,6 +40,10 @@ func TestTheRootContextIsARuntime(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, queue.GetPartitionQueue())
 
+	// The Kafka registrations, handed to the integration factory at launch.
+	require.NoError(t, rt.RegisterKafkaConsumer("consumer"))
+	require.NoError(t, rt.ConfigureKafka("config"))
+
 	// The batch enqueue the commercial module inserts its rows with.
 	var _ func(context.Context, EnqueueWorkflowsInput) ([]string, error) = rt.SystemDB().EnqueueWorkflows
 }

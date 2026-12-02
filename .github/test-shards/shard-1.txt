@@ -28,6 +28,8 @@ TestForkPreservesSerialization
 TestGetEventStaleExecutionRefusesOwnerCheckpoint
 TestInternalQueues
 TestInvalidOptionErrors
+TestKafkaIntegrationWiring
+TestKafkaRegistrations
 TestKafkaRuntimeAccessors
 TestListQueuedWorkflows
 TestListenQueues

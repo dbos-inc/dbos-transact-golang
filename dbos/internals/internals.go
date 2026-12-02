@@ -33,6 +33,10 @@ type Runtime interface {
 	ResolveWorkflowName(workflowFn any) (string, error)
 	// RegisterInternalQueue adds an in-process queue, dequeued whatever ListenQueues says; a name already registered returns that queue.
 	RegisterInternalQueue(name string, options ...dbos.QueueOption) (dbos.Queue, error)
+	// RegisterKafkaConsumer adds a consumer handed to the Kafka integration factory at launch; refused after launch.
+	RegisterKafkaConsumer(consumer any) error
+	// ConfigureKafka sets the configuration handed to the Kafka integration factory at launch; refused after launch.
+	ConfigureKafka(config any) error
 }
 
 // RuntimeOf returns the Runtime "view" of a Context created by dbos.NewContext.
