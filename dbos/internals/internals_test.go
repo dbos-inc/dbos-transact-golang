@@ -1,0 +1,49 @@
+package internals
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/dbos-inc/dbos-transact-golang/dbos"
+	_ "github.com/dbos-inc/dbos-transact-golang/dbos/driver/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The commercial module reaches the runtime through RuntimeOf, from outside package dbos.
+func TestTheRootContextIsARuntime(t *testing.T) {
+	ctx, err := dbos.NewContext(context.Background(), dbos.Config{
+		AppName:     "test-app",
+		DatabaseURL: "sqlite:" + filepath.Join(t.TempDir(), "dbos.db"),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dbos.Shutdown(ctx, 5*time.Second) })
+
+	rt, err := RuntimeOf(ctx)
+	require.NoError(t, err)
+
+	consume := func(ctx dbos.Context, msg string) (string, error) { return msg, nil }
+	dbos.RegisterWorkflow(ctx, consume, dbos.WithWorkflowName("consume"))
+	name, err := rt.ResolveWorkflowName(consume)
+	require.NoError(t, err)
+	assert.Equal(t, "consume", name)
+
+	encoded, serialization, err := rt.EncodeWorkflowInput("message", false)
+	require.NoError(t, err)
+	decoded, err := rt.DecodeStoredValue(*encoded, serialization)
+	require.NoError(t, err)
+	assert.Equal(t, "message", decoded)
+
+	queue, err := rt.RegisterInternalQueue("_test_queue", dbos.WithPartitionConcurrency(1))
+	require.NoError(t, err)
+	assert.True(t, queue.GetPartitionQueue())
+
+	// The Kafka registrations, handed to the integration factory at launch.
+	require.NoError(t, rt.RegisterKafkaConsumer("consumer"))
+	require.NoError(t, rt.ConfigureKafka("config"))
+
+	// The batch enqueue the commercial module inserts its rows with.
+	var _ func(context.Context, EnqueueWorkflowsInput) ([]string, error) = rt.SystemDB().EnqueueWorkflows
+}

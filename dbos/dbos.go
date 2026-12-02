@@ -341,7 +341,7 @@ type dbosContext struct {
 
 	launched *atomic.Bool
 	// Launch and shutdown are permanent, one-shot lifecycle transitions.
-	launchStarted   atomic.Bool
+	launchStarted   *atomic.Bool // Shared by the root and its derived contexts
 	shutdownStarted atomic.Bool
 
 	systemDB sysdb.SystemDatabase
@@ -356,6 +356,9 @@ type dbosContext struct {
 
 	// Auto-upgrade, started by Launch when a workflow enrolled
 	autoUpgrader *autoUpgradeLoop
+
+	// Kafka consumers, started by Launch when one is registered; shared by the root and its derived contexts
+	kafkaRegistration *kafkaRegistration
 
 	// Suspend mode's database operations; nil unless Config.SuspendMode is set
 	suspend SuspendBackend
@@ -485,6 +488,8 @@ func (c *dbosContext) clone(ctx context.Context) *dbosContext {
 		queueRunner:             c.queueRunner,
 		serializer:              c.serializer,
 		launched:                c.launched,
+		launchStarted:           c.launchStarted,
+		kafkaRegistration:       c.kafkaRegistration,
 		dataSources:             c.dataSources,
 		suspend:                 c.suspend,
 	}
@@ -682,6 +687,8 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		ctxCancelFunc:               cancelFunc,
 		root:                        true,
 		launched:                    &atomic.Bool{},
+		launchStarted:               &atomic.Bool{},
+		kafkaRegistration:           &kafkaRegistration{},
 		workflowRegistry:            &sync.Map{},
 		workflowCustomNametoFQN:     &sync.Map{},
 		activeExecutions:            &sync.Map{},
@@ -932,7 +939,8 @@ func (c *dbosContext) requestedOwner(explicit string) *string {
 }
 
 // Launch initializes and starts the DBOS runtime components including the system database
-// and conductor (if configured), recovers any pending workflows on this executor (unless
+// and conductor (if configured), starts the Kafka consumers (if any is registered through
+// the enterprise module), recovers any pending workflows on this executor (unless
 // Conductor is configured, in which case Conductor drives recovery), then starts the queue
 // runner and workflow scheduler.
 //
@@ -973,6 +981,11 @@ func (c *dbosContext) Launch() error {
 	} else if latest.Name != c.applicationVersion {
 		c.logger.Warn("Current application version is not the latest",
 			"current", c.applicationVersion, "latest", latest.Name)
+	}
+
+	// Start the Kafka consumers, if any is registered, before recovery and the queue runner.
+	if err := c.startKafkaIntegration(); err != nil {
+		return err
 	}
 
 	// Recover local pending workflows before starting the queue runner so
@@ -1040,19 +1053,20 @@ func (c *dbosContext) Launch() error {
 // Shutdown gracefully shuts down the DBOS runtime by performing a complete, ordered cleanup
 // of all system components. The shutdown sequence includes:
 //
-// 1. Cancels the context to signal all resources and workflows to stop.
+// 1. Stops the Kafka consumers, if any is registered
+// 2. Cancels the context to signal all resources and workflows to stop.
 // In-flight workflows observe the cancellation and unwind, but are not
 // durably cancelled: their status rows are left PENDING so they are
 // recovered on the next launch rather than marked CANCELLED.
-// 2. Stops auto-upgrade, if a workflow enrolled
-// 3. Waits for the schedule reconciler and the background jobs to stop; the background
+// 3. Stops auto-upgrade, if a workflow enrolled
+// 4. Waits for the schedule reconciler and the background jobs to stop; the background
 // jobs release their lock, so another process takes them over
-// 4. Waits for the queue runner to complete processing
-// 5. Stops the workflow scheduler and waits for scheduled jobs to finish
-// 6. Waits for in-flight workflows to finish unwinding
-// 7. Shuts down conductor
-// 8. Shuts down the system database connection pool and notification listener
-// 9. Marks the context as not launched
+// 5. Waits for the queue runner to complete processing
+// 6. Stops the workflow scheduler and waits for scheduled jobs to finish
+// 7. Waits for in-flight workflows to finish unwinding
+// 8. Shuts down conductor
+// 9. Shuts down the system database connection pool and notification listener
+// 10. Marks the context as not launched
 //
 // Each step respects the provided timeout. If any component doesn't shut down within the timeout,
 // a warning is logged and the shutdown continues to the next component.
@@ -1074,6 +1088,9 @@ func (c *dbosContext) Shutdown(_ Client, timeout time.Duration) error {
 
 	// Resources still running when their timeout expired.
 	var pending []string
+
+	// Stop the Kafka consumers first, so nothing is enqueued during the drain.
+	c.stopKafkaIntegration(timeout)
 
 	c.ctxCancelFunc(errShutdown)
 

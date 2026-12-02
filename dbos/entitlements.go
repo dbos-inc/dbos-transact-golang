@@ -26,6 +26,8 @@ var shardingFeature = enterpriseFeature{entitlement: "sharding", description: "U
 
 var suspendFeature = enterpriseFeature{entitlement: "suspendWorkflows", description: "Suspending workflows on recv and sleep"}
 
+var messageQueueIntegrationFeature = enterpriseFeature{entitlement: "messageQueueIntegration", description: "Consuming Kafka messages"}
+
 const conductorFeature = "Connecting to DBOS Conductor"
 
 func enabledFeatures(config *Config) []enterpriseFeature {

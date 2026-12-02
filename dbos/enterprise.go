@@ -8,8 +8,8 @@ package dbos
 //	import _ "go.dbos.dev/dbos-enterprise-go"
 //
 // The commercial module's init() function registers a Conductor constructor, an
-// auto-upgrade pass constructor, a sharded system database backend, and a suspend
-// mode backend.
+// auto-upgrade pass constructor, a sharded system database backend, a suspend
+// mode backend, and a Kafka integration constructor.
 //
 // The other direction, what the enterprise module may use from OSS beyond the
 // public API, is declared in package dbos/internals.
@@ -103,6 +103,37 @@ func registeredAutoUpgradeFactory() AutoUpgradeFactory {
 	autoUpgradeFactoryMu.RLock()
 	defer autoUpgradeFactoryMu.RUnlock()
 	return autoUpgradeFactory
+}
+
+// KafkaIntegration runs the Kafka consumers registered on a Context.
+type KafkaIntegration interface {
+	Start() error               // Starts the consumers; called by Launch before recovery and the queue runner
+	Stop(timeout time.Duration) // Stops the consumers; called first by Shutdown whenever Start was called
+}
+
+// KafkaIntegrationFactory builds the Kafka integration of a Context being launched, from
+// the consumers and the configuration registered through dbos/internals.Runtime. Launch
+// calls it once, only when a consumer is registered. ctx is the root Context, which
+// implements dbos/internals.Runtime; the integration keeps it for Start.
+type KafkaIntegrationFactory func(ctx Context, consumers []any, config any) KafkaIntegration
+
+var (
+	kafkaIntegrationFactoryMu sync.RWMutex
+	kafkaIntegrationFactory   KafkaIntegrationFactory
+)
+
+// RegisterKafkaIntegrationFactory makes Kafka consumers available to every Context
+// launched afterwards. The commercial module calls it from its init function.
+func RegisterKafkaIntegrationFactory(f KafkaIntegrationFactory) {
+	kafkaIntegrationFactoryMu.Lock()
+	defer kafkaIntegrationFactoryMu.Unlock()
+	kafkaIntegrationFactory = f
+}
+
+func registeredKafkaIntegrationFactory() KafkaIntegrationFactory {
+	kafkaIntegrationFactoryMu.RLock()
+	defer kafkaIntegrationFactoryMu.RUnlock()
+	return kafkaIntegrationFactory
 }
 
 // ShardingBackendFactory builds the commercial half of a sharded system database:
@@ -204,6 +235,22 @@ func (c *dbosContext) RewindWorkflows(input sysdb.RewindWorkflowsDBInput) error 
 	return sysdb.Retry(c, func() error {
 		return c.rewindWorkflows(uncancellableCtx, input, c.registeredDataSources())
 	}, sysdb.WithRetrierLogger(c.logger))
+}
+
+// EncodeWorkflowInput encodes a workflow input as an enqueue does: with the portable
+// format when portable is set, else with the configured serializer.
+func (c *dbosContext) EncodeWorkflowInput(input any, portable bool) (*string, string, error) {
+	return encodeWorkflowInput(c, input, portable)
+}
+
+// ResolveWorkflowName returns the name workflow_status records for a registered
+// workflow function.
+func (c *dbosContext) ResolveWorkflowName(workflowFn any) (string, error) {
+	name, err := c.lookupWorkflowName(workflowFn)
+	if err != nil {
+		return "", models.NewInvalidOptionError(err.Error())
+	}
+	return name, nil
 }
 
 func (c *dbosContext) DecodeStoredValue(value, serialization string) (any, error) {

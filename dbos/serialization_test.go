@@ -1204,7 +1204,7 @@ func TestGobSerializer(t *testing.T) {
 // register internal types themselves.
 func TestGobDebounceInsideWorkflow(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true, serializer: NewGobSerializer()})
-	dbosCtx.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	RegisterWorkflow(dbosCtx, debounceTestWorkflow)
 	deb, err := NewDebouncer(dbosCtx, debounceTestWorkflow, WithDebouncerTimeout(10*time.Second))
@@ -2406,7 +2406,7 @@ func storedWorkflowInput(t *testing.T, sysDB *sysdb.SysDB, workflowID string) (s
 // input survives recovery and dequeue.
 func TestPortableParentNonPortableChildInput(t *testing.T) {
 	executor := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
-	executor.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	executor.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	expectedInput := portableChildInput{Name: "native-child", Value: 7}
 
@@ -2506,7 +2506,7 @@ func TestPortableParentNonPortableChildInput(t *testing.T) {
 // Each is marked from a non-portable caller, so nothing is inherited.
 func TestPortableWorkflowNonEnvelopeInput(t *testing.T) {
 	executor := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
-	executor.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	executor.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	expectedInput := portableChildInput{Name: "portable-child", Value: 9}
 

@@ -20,7 +20,7 @@ import (
 var someFeature = enterpriseFeature{entitlement: "someFeature", description: "Some feature"}
 
 func allEntitled() map[string]any {
-	return map[string]any{"sharding": true, "autoUpgrade": true, "suspendWorkflows": true}
+	return map[string]any{"sharding": true, "autoUpgrade": true, "suspendWorkflows": true, "messageQueueIntegration": true}
 }
 
 type entitlementRequest struct {
