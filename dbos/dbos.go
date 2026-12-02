@@ -796,13 +796,12 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		NotificationCoalesceInterval: config.NotificationCoalesceInterval,
 		DisableListener:              config.isClient,
 		Sharding:                     shardingFactory,
-		EncodeScheduledInput: func(ctx context.Context, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error) {
-			ser := resolveEncoder(ctx)
-			encoded, err := ser.Encode(ScheduledWorkflowInput{
+		EncodeScheduledInput: func(ctx context.Context, workflowName string, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error) {
+			input := ScheduledWorkflowInput{
 				ScheduledTime: scheduledTime,
 				Context:       scheduleContext,
-			})
-			return encoded, ser.Name(), err
+			}
+			return encodeWorkflowInput(ctx, input, initExecutor.isRegisteredPortable(workflowName, ""))
 		},
 	}
 

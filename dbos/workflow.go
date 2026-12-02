@@ -740,6 +740,7 @@ type WorkflowRegistryEntry struct {
 	ClassName    string // Receiver type name for configured instance workflows
 	ConfigName   string // Config name for configured instance workflows
 	autoUpgrade  *bool  // WithAutoUpgrade; nil inherits Config.AutoUpgrade
+	portable     bool   // WithWorkflowPortable
 }
 
 func registerWorkflow(ctx Context, entry WorkflowRegistryEntry) {
@@ -797,6 +798,7 @@ type workflowRegistrationOptions struct {
 	name        string
 	instance    ConfiguredInstance
 	autoUpgrade *bool
+	portable    bool
 }
 
 type WorkflowRegistrationOption func(*workflowRegistrationOptions)
@@ -853,6 +855,17 @@ func WithAutoUpgrade(enabled bool) WorkflowRegistrationOption {
 	}
 }
 
+// WithWorkflowPortable registers the workflow in the cross-language portable JSON
+// format: every start of the workflow from this process (RunWorkflow, child workflow,
+// Enqueue, schedule, debounce) is portable, as WithPortableWorkflow makes a single run.
+// Per-call options cannot make it native. Register a workflow this way when
+// applications in other languages call it.
+func WithWorkflowPortable() WorkflowRegistrationOption {
+	return func(p *workflowRegistrationOptions) {
+		p.portable = true
+	}
+}
+
 // resolveWorkflowFunctionName resolves the function name for a workflow function,
 // handling generic workflows by appending the actual type parameters.
 func resolveWorkflowFunctionName[P any, R any](fn Workflow[P, R]) string {
@@ -894,6 +907,7 @@ func resolveWorkflowFunctionName[P any, R any](fn Workflow[P, R]) string {
 //   - WithWorkflowName: Set a custom name for the workflow
 //   - WithInstance: Register a method bound to a named instance
 //   - WithAutoUpgrade: Enroll the workflow in auto-upgrade, or keep it out
+//   - WithWorkflowPortable: Start the workflow in the portable format
 //
 // Example:
 //
@@ -989,6 +1003,7 @@ func RegisterWorkflow[P any, R any](ctx Context, fn Workflow[P, R], opts ...Work
 		ClassName:    className,
 		ConfigName:   configName,
 		autoUpgrade:  registrationParams.autoUpgrade,
+		portable:     registrationParams.portable,
 	})
 
 }
@@ -1022,6 +1037,25 @@ func (c *dbosContext) lookupWorkflowName(workflowFn any) (string, error) {
 		return entry.Name, nil
 	}
 	return entry.FQN, nil
+}
+
+// isRegisteredPortable reports whether the workflow registered in this process under
+// name (qualified with configName for a configured instance) was registered with
+// WithWorkflowPortable.
+func (c *dbosContext) isRegisteredPortable(name, configName string) bool {
+	lookupName := name
+	if configName != "" {
+		lookupName = instanceQualifiedName(name, configName)
+	}
+	fqn, ok := c.workflowCustomNametoFQN.Load(lookupName)
+	if !ok {
+		return false
+	}
+	entry, ok := c.workflowRegistry.Load(fqn.(string))
+	if !ok {
+		return false
+	}
+	return entry.(WorkflowRegistryEntry).portable
 }
 
 // autoUpgradableWorkflows returns the names, as workflow_status records them, of the
@@ -1501,6 +1535,9 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	if len(registeredWorkflow.Name) > 0 {
 		params.WorkflowName = registeredWorkflow.Name
 	}
+	if registeredWorkflow.portable {
+		params.isPortableWorkflow = true
+	}
 
 	// The queue, if any, comes from the WithQueue handle (Enqueue is the name-only path)
 	var queueName string
@@ -1711,7 +1748,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	}
 
 	// Serialize input before storing in workflow status. The format is this workflow's
-	// own (WithPortableWorkflow), never inherited from a portable parent.
+	// own (WithWorkflowPortable or WithPortableWorkflow), never inherited from a portable parent.
 	encodedInput, serialization, serErr := encodeWorkflowInput(c, input, params.isPortableWorkflow)
 	if serErr != nil {
 		c.logger.Error("failed to serialize workflow input", "error", serErr, "workflow_id", workflowID)
@@ -2569,7 +2606,12 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	// Encode input and determine serialization format. The format is the enqueued
 	// workflow's own, never inherited from a portable workflow doing the enqueue.
 	_, isPortableArgs := input.(PortableWorkflowArgs)
-	encodedInput, serialization, err := encodeWorkflowInput(c, input, params.isPortableWorkflow || isPortableArgs)
+	var configName string
+	if params.configName != nil {
+		configName = *params.configName
+	}
+	portable := params.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, configName)
+	encodedInput, serialization, err := encodeWorkflowInput(c, input, portable)
 	if err != nil {
 		return nil, err
 	}

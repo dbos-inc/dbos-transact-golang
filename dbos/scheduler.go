@@ -189,8 +189,7 @@ func (c *dbosContext) buildDBScheduleFunc(schedule WorkflowSchedule) ScheduledWo
 			return nil, nil
 		}
 
-		ser := resolveEncoder(ctx)
-		encodedInput, err := ser.Encode(input)
+		encodedInput, serialization, err := encodeWorkflowInput(c, input, c.isRegisteredPortable(schedule.WorkflowName, ""))
 		if err != nil {
 			return nil, fmt.Errorf("failed to encode scheduled workflow input: %w", err)
 		}
@@ -217,7 +216,7 @@ func (c *dbosContext) buildDBScheduleFunc(schedule WorkflowSchedule) ScheduledWo
 			ID:                 wfID,
 			Input:              encodedInput,
 			QueueName:          queueName,
-			Serialization:      ser.Name(),
+			Serialization:      serialization,
 			ScheduleName:       scheduleName,
 			ApplicationName:    scheduleOwner,
 			ShardKey:           schedule.ShardKey,

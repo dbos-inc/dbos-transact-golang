@@ -3202,3 +3202,293 @@ func TestListingDecodeUsesStoredSerialization(t *testing.T) {
 
 	assert.Equal(t, 2, spy.decodeCalls, "custom serializer must only decode rows tagged with its format")
 }
+
+// portableInstance is a configured instance whose workflow method is registered with
+// WithWorkflowPortable.
+type portableInstance struct{ name string }
+
+func (p *portableInstance) ConfigName() string { return p.name }
+
+func (p *portableInstance) Echo(_ Context, input portableChildInput) (portableChildInput, error) {
+	return input, nil
+}
+
+// TestWorkflowPortableRegistration checks that a workflow registered with
+// WithWorkflowPortable is stored in the portable format on every in-process start
+// path, that a workflow registered without it keeps today's behavior, and that a
+// child's format follows its own registration, not its parent's.
+func TestWorkflowPortableRegistration(t *testing.T) {
+	executor := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	executor.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
+
+	expectedInput := portableChildInput{Name: "registered-portable", Value: 11}
+
+	portableWf := func(ctx Context, input portableChildInput) (portableChildInput, error) {
+		return RunAsStep(ctx, func(_ context.Context) (portableChildInput, error) { return input, nil })
+	}
+	RegisterWorkflow(executor, portableWf, WithWorkflowName("registered_portable_echo"), WithWorkflowPortable())
+
+	nativeWf := func(ctx Context, input portableChildInput) (portableChildInput, error) {
+		return RunAsStep(ctx, func(_ context.Context) (portableChildInput, error) { return input, nil })
+	}
+	RegisterWorkflow(executor, nativeWf, WithWorkflowName("registered_native_echo"))
+
+	instance := &portableInstance{name: "portable-cfg"}
+	RegisterWorkflow(executor, instance.Echo, WithWorkflowName("registered_portable_instance_echo"), WithInstance(instance), WithWorkflowPortable())
+
+	// A native parent starting a portable-registered child, and a portable-registered
+	// parent starting a native child.
+	nativeParent := func(ctx Context, childID string) (portableChildInput, error) {
+		child, err := RunWorkflow(ctx, portableWf, expectedInput, WithWorkflowID(childID))
+		if err != nil {
+			return portableChildInput{}, err
+		}
+		return child.GetResult()
+	}
+	RegisterWorkflow(executor, nativeParent, WithWorkflowName("registered_native_parent"))
+
+	portableParent := func(ctx Context, childID string) (portableChildInput, error) {
+		child, err := RunWorkflow(ctx, nativeWf, expectedInput, WithWorkflowID(childID))
+		if err != nil {
+			return portableChildInput{}, err
+		}
+		return child.GetResult()
+	}
+	RegisterWorkflow(executor, portableParent, WithWorkflowName("registered_portable_parent"), WithWorkflowPortable())
+
+	queue, err := RegisterQueue(executor, "registered-portable-queue", WithQueueBasePollingInterval(10*time.Millisecond))
+	require.NoError(t, err)
+
+	deb, err := NewDebouncer(executor, portableWf)
+	require.NoError(t, err)
+
+	require.NoError(t, Launch(executor))
+	defer Shutdown(executor, 10*time.Second)
+
+	c := executor.(*dbosContext)
+	sysDB := c.systemDB.(*sysdb.SysDB)
+	schemaPrefix := sysDB.Dialect().SchemaPrefix(sysDB.Schema())
+	nativeName := nativeEncoder(executor).Name()
+
+	// requirePortable checks a workflow's stored row is in the portable format and its
+	// input unwraps from the args envelope.
+	requirePortable := func(t *testing.T, workflowID string) {
+		t.Helper()
+		storedInputs, storedSerialization := storedWorkflowInput(t, sysDB, workflowID)
+		require.Equal(t, PortableSerializerName, storedSerialization)
+		decoded, err := decodePortableArgs[portableChildInput](&storedInputs)
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, decoded)
+	}
+	requireNative := func(t *testing.T, workflowID string) {
+		t.Helper()
+		storedInputs, storedSerialization := storedWorkflowInput(t, sysDB, workflowID)
+		require.Equal(t, nativeName, storedSerialization)
+		decoded, err := newJSONSerializer[portableChildInput]().Decode(&storedInputs)
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, decoded)
+	}
+	requireResult := func(t *testing.T, workflowID string) {
+		t.Helper()
+		handle, err := RetrieveWorkflow[portableChildInput](executor, workflowID)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, result)
+	}
+
+	t.Run("RunWorkflow", func(t *testing.T) {
+		handle, err := RunWorkflow(executor, portableWf, expectedInput)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, result)
+		requirePortable(t, handle.GetWorkflowID())
+	})
+
+	t.Run("RunWorkflowOnQueue", func(t *testing.T) {
+		handle, err := RunWorkflow(executor, portableWf, expectedInput, WithQueue(queue))
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requirePortable(t, handle.GetWorkflowID())
+	})
+
+	t.Run("Enqueue", func(t *testing.T) {
+		handle, err := Enqueue[portableChildInput](executor, queue.GetName(), "registered_portable_echo", expectedInput)
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requirePortable(t, handle.GetWorkflowID())
+	})
+
+	t.Run("EnqueueConfiguredInstance", func(t *testing.T) {
+		handle, err := Enqueue[portableChildInput](executor, queue.GetName(), "registered_portable_instance_echo", expectedInput,
+			WithEnqueueConfigName(instance.ConfigName()))
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requirePortable(t, handle.GetWorkflowID())
+	})
+
+	t.Run("EnqueueUnregisteredName", func(t *testing.T) {
+		// The delay keeps the row from being dequeued: nothing here can run it.
+		handle, err := Enqueue[portableChildInput](executor, queue.GetName(), "not_registered_here", expectedInput,
+			WithEnqueueDelay(time.Hour))
+		require.NoError(t, err)
+		requireNative(t, handle.GetWorkflowID())
+		_, err = sysDB.Pool().Exec(context.Background(), sysDB.RenderSQL(`DELETE FROM %sworkflow_status WHERE workflow_uuid = $1`, schemaPrefix), handle.GetWorkflowID())
+		require.NoError(t, err)
+	})
+
+	t.Run("Debounce", func(t *testing.T) {
+		handle, err := deb.Debounce(executor, "registered-portable-key", 0, expectedInput)
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requirePortable(t, handle.GetWorkflowID())
+	})
+
+	t.Run("PortableChildOfNativeParent", func(t *testing.T) {
+		const childID = "registered-portable-child-of-native"
+		parent, err := RunWorkflow(executor, nativeParent, childID)
+		require.NoError(t, err)
+		result, err := parent.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, result)
+		_, parentSerialization := storedWorkflowInput(t, sysDB, parent.GetWorkflowID())
+		assert.Equal(t, nativeName, parentSerialization)
+		requirePortable(t, childID)
+	})
+
+	t.Run("NativeChildOfPortableParent", func(t *testing.T) {
+		const childID = "registered-native-child-of-portable"
+		parent, err := RunWorkflow(executor, portableParent, childID)
+		require.NoError(t, err)
+		result, err := parent.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, result)
+		_, parentSerialization := storedWorkflowInput(t, sysDB, parent.GetWorkflowID())
+		assert.Equal(t, PortableSerializerName, parentSerialization)
+		requireNative(t, childID)
+	})
+
+	t.Run("UnregisteredDefaultsNative", func(t *testing.T) {
+		handle, err := RunWorkflow(executor, nativeWf, expectedInput)
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requireNative(t, handle.GetWorkflowID())
+
+		enqueued, err := Enqueue[portableChildInput](executor, queue.GetName(), "registered_native_echo", expectedInput)
+		require.NoError(t, err)
+		requireResult(t, enqueued.GetWorkflowID())
+		requireNative(t, enqueued.GetWorkflowID())
+	})
+
+	t.Run("PerCallOptionStillPortable", func(t *testing.T) {
+		handle, err := RunWorkflow(executor, nativeWf, expectedInput, WithPortableWorkflow())
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requirePortable(t, handle.GetWorkflowID())
+
+		enqueued, err := Enqueue[portableChildInput](executor, queue.GetName(), "registered_native_echo", expectedInput, WithEnqueuePortableWorkflow())
+		require.NoError(t, err)
+		requireResult(t, enqueued.GetWorkflowID())
+		requirePortable(t, enqueued.GetWorkflowID())
+	})
+
+	t.Run("Recovery", func(t *testing.T) {
+		const workflowID = "registered-portable-recovery"
+		handle, err := RunWorkflow(executor, portableWf, expectedInput, WithWorkflowID(workflowID))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+
+		for _, q := range []string{
+			`UPDATE %sworkflow_status SET status = '` + string(WorkflowStatusPending) + `' WHERE workflow_uuid = $1`,
+			`DELETE FROM %sworkflow_output WHERE workflow_uuid = $1`,
+			`DELETE FROM %soperation_outputs WHERE workflow_uuid = $1`,
+		} {
+			_, err := sysDB.Pool().Exec(context.Background(), sysDB.RenderSQL(q, schemaPrefix), workflowID)
+			require.NoError(t, err)
+		}
+		handles, err := recoverPendingWorkflows(c, []string{"local"})
+		require.NoError(t, err)
+		require.Len(t, handles, 1)
+		_, err = handles[0].GetResult()
+		require.NoError(t, err)
+
+		requireResult(t, workflowID)
+		requirePortable(t, workflowID)
+	})
+}
+
+// TestWorkflowPortableScheduled checks that the ticks, triggers and backfills of a
+// schedule whose workflow is registered with WithWorkflowPortable are stored in the
+// portable format, and that their input decodes on dequeue.
+func TestWorkflowPortableScheduled(t *testing.T) {
+	executor := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	executor.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
+
+	type scheduleContext struct {
+		Region string `json:"region"`
+	}
+	scheduledWf := func(ctx Context, input ScheduledWorkflowInput) (string, error) {
+		decoded, err := DecodeScheduleContext[scheduleContext](input)
+		if err != nil {
+			return "", err
+		}
+		return decoded.Region + "@" + input.ScheduledTime.UTC().Format(time.RFC3339), nil
+	}
+	RegisterWorkflow(executor, scheduledWf, WithWorkflowName("registered_portable_scheduled"), WithWorkflowPortable())
+
+	require.NoError(t, Launch(executor))
+	defer Shutdown(executor, 10*time.Second)
+
+	c := executor.(*dbosContext)
+	sysDB := c.systemDB.(*sysdb.SysDB)
+
+	// Once a year, so the scheduler itself does not fire during the test.
+	const scheduleName = "registered-portable-schedule"
+	require.NoError(t, CreateSchedule(executor, ScheduleSpec{
+		ScheduleName: scheduleName,
+		Schedule:     "0 0 0 1 1 *",
+		Workflow:     scheduledWf,
+		Context:      scheduleContext{Region: "eu"},
+	}))
+	schedule, err := GetSchedule(executor, scheduleName)
+	require.NoError(t, err)
+
+	requirePortableRun := func(t *testing.T, workflowID string, scheduledTime time.Time) {
+		t.Helper()
+		_, storedSerialization := storedWorkflowInput(t, sysDB, workflowID)
+		require.Equal(t, PortableSerializerName, storedSerialization)
+		handle, err := RetrieveWorkflow[string](executor, workflowID)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		if scheduledTime.IsZero() {
+			assert.Contains(t, result, "eu@")
+		} else {
+			assert.Equal(t, "eu@"+scheduledTime.UTC().Format(time.RFC3339), result)
+		}
+	}
+
+	t.Run("Tick", func(t *testing.T) {
+		scheduledTime := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+		tick := c.buildDBScheduleFunc(schedule)
+		_, err := tick(c, ScheduledWorkflowInput{ScheduledTime: scheduledTime, Context: schedule.Context})
+		require.NoError(t, err)
+		requirePortableRun(t, fmt.Sprintf("sched-%s-%s", scheduleName, scheduledTime.Format(time.RFC3339)), scheduledTime)
+	})
+
+	t.Run("Trigger", func(t *testing.T) {
+		handle, err := TriggerSchedule[string](executor, scheduleName)
+		require.NoError(t, err)
+		requirePortableRun(t, handle.GetWorkflowID(), time.Time{})
+	})
+
+	t.Run("Backfill", func(t *testing.T) {
+		tick := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+		ids, err := BackfillSchedule(executor, scheduleName, tick.Add(-time.Second), tick.Add(time.Second))
+		require.NoError(t, err)
+		require.Len(t, ids, 1)
+		requirePortableRun(t, ids[0], tick)
+	})
+}
