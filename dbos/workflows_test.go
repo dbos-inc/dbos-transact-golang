@@ -850,8 +850,9 @@ func sleepStepIDDriftWorkflow(ctx Context, _ string) (string, error) {
 
 // cancelFaultPool wraps a Pool and, once armed for a workflow, makes the next
 // UPDATE that durably cancels that workflow fail with a retryable ("conn closed")
-// error. Postgres runs the cancel as a single data-modifying CTE through Query;
-// SQLite runs an UPDATE through a transaction's Exec. Both are intercepted. The
+// error. Postgres and SQLite run the cancel in a transaction, through its Query, as
+// it wakes the cancelled workflows' result waiters; CockroachDB runs it as a single
+// data-modifying CTE through the pool's Query. Both are intercepted. The
 // match is on the target's ID so the periodic timeout monitor, which also sets
 // CANCELLED, cannot consume the fault. Disarmed (the default) it is a transparent
 // pass-through.
@@ -892,11 +893,11 @@ type cancelFaultTx struct {
 	p *cancelFaultPool
 }
 
-func (t *cancelFaultTx) Exec(ctx context.Context, query string, args ...any) (Result, error) {
+func (t *cancelFaultTx) Query(ctx context.Context, query string, args ...any) (Rows, error) {
 	if t.p.isCancelUpdate(query, args) && t.p.fired.CompareAndSwap(false, true) {
 		return nil, errors.New("conn closed")
 	}
-	return t.Tx.Exec(ctx, query, args...)
+	return t.Tx.Query(ctx, query, args...)
 }
 
 // childListHookPool runs the stored hook once, after the rows of the next query that

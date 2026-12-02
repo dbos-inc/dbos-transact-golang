@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -652,4 +653,112 @@ func TestMigrateSqliteConcurrent(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, Shutdown(ctx, 30*time.Second))
+}
+
+// TestSharedMigrationsThrough135 checks the schema migrations 131 to 135 add, as every SDK has them, on a new
+// database and on one upgraded from version 130.
+func TestSharedMigrationsThrough135(t *testing.T) {
+	ctx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	sysDB := ctx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	prefix := sysDB.Dialect().SchemaPrefix(sysDB.Schema())
+	sqlite := sysDB.Dialect().Name() == DialectSQLite
+	databaseURL := backendDatabaseURL(t)
+	bg := context.Background()
+
+	check := func(t *testing.T) {
+		t.Helper()
+		_, err := sysDB.Pool().Exec(bg, sysDB.RenderSQL(`DELETE FROM %sexternal_objects`, prefix))
+		require.NoError(t, err)
+		insertObject := sysDB.RenderSQL(`INSERT INTO %sexternal_objects (object_key, store_id, workflow_uuid, created_at) VALUES ($1, $2, $3, $4)`, prefix)
+		_, err = sysDB.Pool().Exec(bg, insertObject, "key", "store", "owner", int64(1))
+		require.NoError(t, err)
+		_, err = sysDB.Pool().Exec(bg, insertObject, "key", "store", "other-owner", int64(2))
+		require.Error(t, err)
+		assert.True(t, sysDB.Dialect().IsUniqueViolation(err), "(store_id, object_key) is the primary key: %v", err)
+
+		workflowID := insertSuspendedWorkflow(t, ctx, nil, 0, nil)
+		var archivePending *bool
+		require.NoError(t, sysDB.Pool().QueryRow(bg, sysDB.RenderSQL(`SELECT archive_pending FROM %sworkflow_status WHERE workflow_uuid = $1`, prefix), workflowID).Scan(&archivePending))
+		assert.Nil(t, archivePending, "archive_pending defaults to NULL")
+
+		if sqlite {
+			var columnType string
+			require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT type FROM pragma_table_info('workflow_status') WHERE name = 'archive_pending'`).Scan(&columnType))
+			assert.Equal(t, "BOOLEAN", columnType)
+			require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT type FROM pragma_table_info('workflow_status') WHERE name = 'result_waiter_ids'`).Scan(&columnType))
+			assert.Equal(t, "TEXT", columnType, "migration 136 stores the waiter list as a JSON array in TEXT")
+			for index, want := range map[string][]string{
+				"idx_external_objects_store_created_at": {"store_id", "created_at"},
+				"idx_workflow_status_archive_pending":   {"application_name", "completed_at", "workflow_uuid"},
+			} {
+				rows, err := sysDB.Pool().Query(bg, `SELECT name FROM pragma_index_info(?1) ORDER BY seqno`, index)
+				require.NoError(t, err)
+				var columns []string
+				for rows.Next() {
+					var column string
+					require.NoError(t, rows.Scan(&column))
+					columns = append(columns, column)
+				}
+				require.NoError(t, rows.Close())
+				assert.Equal(t, want, columns, "index %s", index)
+			}
+			var definition string
+			require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_workflow_status_archive_pending'`).Scan(&definition))
+			assert.Contains(t, definition, `WHERE "archive_pending" IS TRUE`)
+			return
+		}
+
+		var dataType string
+		require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT data_type FROM information_schema.columns
+			WHERE table_schema = $1 AND table_name = 'workflow_status' AND column_name = 'archive_pending'`, sysDB.Schema()).Scan(&dataType))
+		assert.Equal(t, "boolean", dataType)
+		var waitersType, waitersElement string
+		require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT data_type, udt_name FROM information_schema.columns
+			WHERE table_schema = $1 AND table_name = 'workflow_status' AND column_name = 'result_waiter_ids'`, sysDB.Schema()).Scan(&waitersType, &waitersElement))
+		assert.Equal(t, "ARRAY", waitersType, "migration 136 adds result_waiter_ids as text[]")
+		assert.Equal(t, "_text", waitersElement)
+		// CockroachDB spells out each column's direction and lowercases the literal.
+		normalize := strings.NewReplacer(" ASC", "", "true", "TRUE")
+		for index, want := range map[string][]string{
+			"idx_external_objects_store_created_at": {"(store_id, created_at)"},
+			"idx_workflow_status_archive_pending":   {"(application_name, completed_at, workflow_uuid)", "WHERE (archive_pending IS TRUE)"},
+		} {
+			var definition string
+			require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = $2`, sysDB.Schema(), index).Scan(&definition), "index %s", index)
+			for _, fragment := range want {
+				assert.Contains(t, normalize.Replace(definition), fragment, "index %s", index)
+			}
+		}
+		var statementTime int
+		require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT count(*) FROM information_schema.columns WHERE table_schema = $1
+			AND ((table_name = 'workflow_status' AND column_name IN ('created_at', 'updated_at'))
+				OR (table_name = 'workflow_input' AND column_name = 'retention_timestamp'))
+			AND column_default LIKE '%clock_timestamp()%'`, sysDB.Schema()).Scan(&statementTime))
+		assert.Equal(t, 3, statementTime, "created_at, updated_at and retention_timestamp default to statement time")
+	}
+
+	t.Run("NewDatabase", check)
+
+	t.Run("UpgradedFromVersion130", func(t *testing.T) {
+		undo := []string{
+			`DROP TABLE IF EXISTS %sexternal_objects`,
+			`DROP INDEX IF EXISTS %sidx_workflow_status_archive_pending`,
+			`ALTER TABLE %sworkflow_status DROP COLUMN archive_pending`,
+			// Migration 136 runs again too, and SQLite's ADD COLUMN has no IF NOT EXISTS.
+			`ALTER TABLE %sworkflow_status DROP COLUMN result_waiter_ids`,
+		}
+		if !sqlite {
+			undo = append(undo,
+				`ALTER TABLE %sworkflow_status ALTER COLUMN created_at SET DEFAULT (EXTRACT(epoch FROM now()) * 1000.0)::bigint`,
+				`ALTER TABLE %sworkflow_status ALTER COLUMN updated_at SET DEFAULT (EXTRACT(epoch FROM now()) * 1000.0)::bigint`,
+				`ALTER TABLE %sworkflow_input ALTER COLUMN retention_timestamp SET DEFAULT (EXTRACT(epoch FROM now()) * 1000.0)::bigint`)
+		}
+		undo = append(undo, `UPDATE %sdbos_migrations SET version = 130`)
+		for _, statement := range undo {
+			_, err := sysDB.Pool().Exec(bg, sysDB.RenderSQL(statement, prefix))
+			require.NoError(t, err, statement)
+		}
+		require.NoError(t, Migrate(bg, databaseURL))
+		check(t)
+	})
 }

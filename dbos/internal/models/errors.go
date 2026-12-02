@@ -114,6 +114,8 @@ type Error struct {
 	RecordedName    string // Actually recorded function name (for determinism errors)
 	MaxRetries      int    // Maximum retry limit (for retry-related errors)
 
+	AwaitedWorkflowIDs []string // Workflows whose result a suspended workflow awaits
+
 	// CauseKind marks well-known stdlib wrapped causes ("canceled", "deadline")
 	// so they survive serialization (wrappedErr is unexported and not encoded).
 	// Set by constructors; not intended for direct use.
@@ -391,16 +393,23 @@ func NewWorkflowIDInUseError(workflowID string, status WorkflowStatusType, workf
 	}
 }
 
-// NewWorkflowSuspendedError takes the topic the workflow waits on, or nil when it sleeps.
-func NewWorkflowSuspendedError(workflowID string, topic *string) *Error {
+// NewWorkflowSuspendedError takes the topic the workflow waits on, or nil when it sleeps,
+// and the workflows whose result it awaits, if any.
+func NewWorkflowSuspendedError(workflowID string, topic *string, awaitedWorkflowIDs ...string) *Error {
 	waiting := "sleeping"
-	if topic != nil {
+	switch {
+	case len(awaitedWorkflowIDs) == 1:
+		waiting = "awaiting the result of workflow " + awaitedWorkflowIDs[0]
+	case len(awaitedWorkflowIDs) > 1:
+		waiting = fmt.Sprintf("awaiting the first of %d workflows", len(awaitedWorkflowIDs))
+	case topic != nil:
 		waiting = "waiting on topic " + *topic
 	}
 	return &Error{
-		Message:    fmt.Sprintf("Workflow %s suspended %s", workflowID, waiting),
-		Code:       ErrorCodeWorkflowSuspended,
-		WorkflowID: workflowID,
+		Message:            fmt.Sprintf("Workflow %s suspended %s", workflowID, waiting),
+		Code:               ErrorCodeWorkflowSuspended,
+		WorkflowID:         workflowID,
+		AwaitedWorkflowIDs: awaitedWorkflowIDs,
 	}
 }
 
