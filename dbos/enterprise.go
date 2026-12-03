@@ -237,10 +237,35 @@ func (c *dbosContext) RewindWorkflows(input sysdb.RewindWorkflowsDBInput) error 
 	}, sysdb.WithRetrierLogger(c.logger))
 }
 
-// EncodeWorkflowInput encodes a workflow input as an enqueue does: with the portable
-// format when portable is set, else with the configured serializer.
-func (c *dbosContext) EncodeWorkflowInput(input any, portable bool) (*string, string, error) {
-	return encodeWorkflowInput(c, input, portable)
+// EncodeWorkflowInput encodes a workflow input in the named serialization, as an
+// enqueue in that serialization does.
+func (c *dbosContext) EncodeWorkflowInput(input any, serialization string) (*string, error) {
+	if serialization == PortableSerializerName {
+		encoded, _, err := encodeWorkflowInput(c, input, true)
+		return encoded, err
+	}
+	ser, err := resolveDecoder[any](serialization, getCustomSerializerFromCtx(c))
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := ser.Encode(input)
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize workflow input: %w", err)
+	}
+	return encoded, nil
+}
+
+// ResolveWorkflowSerialization returns the serialization a registered workflow
+// function's input is stored with.
+func (c *dbosContext) ResolveWorkflowSerialization(workflowFn any) (string, error) {
+	entry, err := c.lookupWorkflowEntry(workflowFn)
+	if err != nil {
+		return "", models.NewInvalidOptionError(err.Error())
+	}
+	if entry.portable {
+		return PortableSerializerName, nil
+	}
+	return nativeEncoder(c).Name(), nil
 }
 
 // ResolveWorkflowName returns the name workflow_status records for a registered

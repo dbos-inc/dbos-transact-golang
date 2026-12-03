@@ -222,9 +222,9 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 
 	// Serialize new inputs with the same encoder Enqueue uses, so a bounce stays
 	// consistent with the initial enqueue. The workflow is portable when the caller
-	// asks for it or passes the envelope.
+	// asks for it, passes the envelope, or registered it with WithWorkflowPortable.
 	_, isPortableArgs := any(input).(PortableWorkflowArgs)
-	isPortable := options.isPortableWorkflow || isPortableArgs
+	isPortable := options.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, params.configName)
 	encodedInput, serialization, err := encodeWorkflowInput(c, input, isPortable)
 	if err != nil {
 		return nil, err

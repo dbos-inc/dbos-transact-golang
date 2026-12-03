@@ -165,7 +165,7 @@ type SysDB struct {
 	notificationCoalesceInterval time.Duration
 
 	logger               *slog.Logger
-	encodeScheduledInput func(ctx context.Context, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error)
+	encodeScheduledInput func(ctx context.Context, workflowName string, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error)
 	schema               string
 	launched             bool
 	disableListener      bool
@@ -1064,7 +1064,7 @@ type NewSystemDatabaseInput struct {
 	// EncodeScheduledInput serializes the input of a schedule-created workflow
 	// (backfill/trigger). Injected by the caller to keep serialization concerns
 	// out of the system database.
-	EncodeScheduledInput func(ctx context.Context, scheduledTime time.Time, scheduleContext json.RawMessage) (encoded *string, serialization string, err error)
+	EncodeScheduledInput func(ctx context.Context, workflowName string, scheduledTime time.Time, scheduleContext json.RawMessage) (encoded *string, serialization string, err error)
 }
 
 func startupError(ctx context.Context, timeout time.Duration, phase string, pool *pgxpool.Pool, err error) error {
@@ -7758,7 +7758,7 @@ func (s *SysDB) BackfillSchedule(ctx context.Context, input BackfillScheduleDBIn
 			return nil, fmt.Errorf("failed to check workflow existence for %s: %w", workflowID, err)
 		}
 
-		encodedInput, serName, encErr := s.encodeScheduledInput(ctx, nextTime, schedule.Context)
+		encodedInput, serName, encErr := s.encodeScheduledInput(ctx, schedule.WorkflowName, nextTime, schedule.Context)
 		if encErr != nil {
 			return nil, fmt.Errorf("failed to encode scheduled workflow input for %s: %w", workflowID, encErr)
 		}
@@ -7829,7 +7829,7 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 	now := time.Now()
 	workflowID := fmt.Sprintf("sched-%s-trigger-%s", scheduleName, now.Format(time.RFC3339Nano))
 
-	encodedInput, serName, err := s.encodeScheduledInput(ctx, now, schedule.Context)
+	encodedInput, serName, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, now, schedule.Context)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to encode scheduled workflow input: %w", err)
 	}
