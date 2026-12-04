@@ -101,12 +101,12 @@ type Dialect interface {
 	// cannot faithfully reproduce it, so the filter is rejected there.
 	SupportsAttributesContainment() bool
 
-	// MergeJSONObjectSQL returns an expression that shallow-merges the JSON
-	// object bound at placeholder $idx into column: keys from the parameter
-	// overwrite the column's top-level keys, nested values are replaced rather
-	// than merged, and null values are kept. A NULL or non-object column is
-	// treated as an empty object.
-	MergeJSONObjectSQL(column string, idx int) string
+	// UpdateJSONObjectSQL returns an expression for column with the set keys
+	// written and then the remove keys deleted, and the arguments it binds from
+	// placeholder $idx on. Only top-level keys change: a nested value is
+	// replaced rather than merged, and a null value is kept. A NULL or
+	// non-object column is treated as an empty object.
+	UpdateJSONObjectSQL(column string, idx int, set map[string]any, remove []string) (string, []any, error)
 
 	// IsUniqueViolation reports whether err represents a unique-constraint
 	// violation surfaced from the driver.
@@ -238,8 +238,16 @@ func (PostgresDialect) SupportsArrayParameters() bool       { return true }
 func (PostgresDialect) SupportsDataModifyingCTE() bool      { return true }
 func (PostgresDialect) SupportsAttributesContainment() bool { return true }
 
-func (PostgresDialect) MergeJSONObjectSQL(column string, idx int) string {
-	return fmt.Sprintf(`(CASE WHEN jsonb_typeof(%[1]s) = 'object' THEN %[1]s ELSE '{}'::jsonb END || $%[2]d::jsonb)`, column, idx)
+func (PostgresDialect) UpdateJSONObjectSQL(column string, idx int, set map[string]any, remove []string) (string, []any, error) {
+	setJSON, err := json.Marshal(set)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to marshal workflow attributes: %w", err)
+	}
+	if remove == nil {
+		remove = []string{} // jsonb - NULL is NULL
+	}
+	return fmt.Sprintf(`((CASE WHEN jsonb_typeof(%[1]s) = 'object' THEN %[1]s ELSE '{}'::jsonb END || $%[2]d::jsonb) - $%[3]d::text[])`, column, idx, idx+1),
+		[]any{string(setJSON), remove}, nil
 }
 
 // pgErrCode extracts the SQLSTATE code from a pgconn.PgError, or "" if err is
@@ -408,22 +416,34 @@ func (SqliteDialect) SupportsArrayParameters() bool                { return fals
 func (SqliteDialect) SupportsDataModifyingCTE() bool               { return false }
 func (SqliteDialect) SupportsAttributesContainment() bool          { return false }
 
-// MergeJSONObjectSQL rebuilds the object from the column's entries that the
-// parameter does not override, followed by every parameter entry. json_patch
-// cannot be used: it drops null values and merges nested objects recursively.
-// Virtual-table columns carry no JSON subtype, so objects, arrays and booleans
-// are re-tagged with json(); strings, numbers and null pass through as SQL
-// values that json_group_object encodes itself.
-func (SqliteDialect) MergeJSONObjectSQL(column string, idx int) string {
-	return fmt.Sprintf(`(SELECT json_group_object(key, CASE type
-			WHEN 'object' THEN json(value) WHEN 'array' THEN json(value)
-			WHEN 'true' THEN json('true') WHEN 'false' THEN json('false')
-			ELSE value END) FROM (
-		SELECT key, type, value FROM json_each(CASE WHEN json_type(%[1]s) = 'object' THEN %[1]s ELSE '{}' END)
-		WHERE key NOT IN (SELECT key FROM json_each($%[2]d))
-		UNION ALL
-		SELECT key, type, value FROM json_each($%[2]d)
-	))`, column, idx)
+// UpdateJSONObjectSQL patches every named key (set or removed) away with
+// json_patch, then appends the set object's JSON text. JSON paths can't name
+// every key on older SQLite versions, and rebuilding the object entry by entry
+// with json_each turns integers beyond 64 bits into floats, so neither is used.
+// json_patch is safe here because it only ever deletes. Known limit: json_patch
+// ends a key at NUL, so naming "a" also deletes a stored "a\u0000b".
+func (SqliteDialect) UpdateJSONObjectSQL(column string, idx int, set map[string]any, remove []string) (string, []any, error) {
+	setJSON, err := json.Marshal(set)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to marshal workflow attributes: %w", err)
+	}
+	named := make(map[string]any, len(set)+len(remove))
+	for key := range set {
+		named[key] = nil
+	}
+	for _, key := range remove {
+		named[key] = nil
+	}
+	namedJSON, err := json.Marshal(named)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to marshal workflow attribute keys: %w", err)
+	}
+	return fmt.Sprintf(`(SELECT CASE
+			WHEN $%[2]d = '{}' THEN kept
+			WHEN kept = '{}' THEN $%[2]d
+			ELSE substr(kept, 1, length(kept) - 1) || ',' || substr($%[2]d, 2)
+		END FROM (SELECT json_patch(CASE WHEN json_type(%[1]s) = 'object' THEN %[1]s ELSE '{}' END, $%[3]d) AS kept))`, column, idx, idx+1),
+		[]any{string(setJSON), string(namedJSON)}, nil
 }
 
 // Classify sqlite errors via the registered driver's ErrorCode extractor

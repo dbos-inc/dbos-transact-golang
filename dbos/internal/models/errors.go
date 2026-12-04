@@ -115,6 +115,7 @@ type Error struct {
 	MaxRetries      int    // Maximum retry limit (for retry-related errors)
 
 	AwaitedWorkflowIDs []string // Workflows whose result a suspended workflow awaits
+	MissingWorkflowIDs []string // Workflows a batch named that do not exist
 
 	// CauseKind marks well-known stdlib wrapped causes ("canceled", "deadline")
 	// so they survive serialization (wrappedErr is unexported and not encoded).
@@ -253,6 +254,22 @@ func NewNonExistentWorkflowError(workflowID string) *Error {
 		Message:    fmt.Sprintf("workflow %s does not exist", workflowID),
 		Code:       ErrorCodeNonExistentWorkflow,
 		WorkflowID: workflowID,
+	}
+}
+
+// NewNonExistentWorkflowsError refuses a batch naming workflows that do not exist,
+// listing them in MissingWorkflowIDs. With one missing ID it reads as
+// NewNonExistentWorkflowError's.
+func NewNonExistentWorkflowsError(workflowIDs []string) *Error {
+	if len(workflowIDs) == 1 {
+		err := NewNonExistentWorkflowError(workflowIDs[0])
+		err.MissingWorkflowIDs = workflowIDs
+		return err
+	}
+	return &Error{
+		Message:            fmt.Sprintf("workflows %s do not exist", strings.Join(workflowIDs, ", ")),
+		Code:               ErrorCodeNonExistentWorkflow,
+		MissingWorkflowIDs: workflowIDs,
 	}
 }
 
