@@ -59,11 +59,12 @@ type (
 
 	// These are internal types, not importable from outside the OSS package
 	// We alias them publicly for the commercial package to use
-	DeleteWorkflowsInput     = sysdb.DeleteWorkflowsDBInput
-	BackfillScheduleInput    = sysdb.BackfillScheduleDBInput
-	GetWorkflowChildrenInput = sysdb.GetWorkflowChildrenDBInput
-	RewindWorkflowsInput     = sysdb.RewindWorkflowsDBInput
-	EnqueueWorkflowsInput    = sysdb.EnqueueWorkflowsDBInput
+	DeleteWorkflowsInput       = sysdb.DeleteWorkflowsDBInput
+	BackfillScheduleInput      = sysdb.BackfillScheduleDBInput
+	GetWorkflowChildrenInput   = sysdb.GetWorkflowChildrenDBInput
+	RewindWorkflowsInput       = sysdb.RewindWorkflowsDBInput
+	EnqueueWorkflowsInput      = sysdb.EnqueueWorkflowsDBInput
+	SetWorkflowAttributesInput = sysdb.SetWorkflowAttributesDBInput
 
 	Tx        = sysdb.Tx        // A transaction on the system database pool
 	TxOptions = sysdb.TxOptions // Options for Pool().BeginTx

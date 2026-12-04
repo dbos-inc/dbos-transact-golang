@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -2535,60 +2536,153 @@ func (s *SysDB) wakeResultWaiters(ctx context.Context, q Querier, completed []co
 }
 
 type SetWorkflowAttributesDBInput struct {
-	WorkflowID string
-	Attributes map[string]any
+	// WorkflowID addresses one workflow. WorkflowIDs, when non-nil, addresses a
+	// batch instead (duplicates count once, and an empty batch is a no-op); set
+	// one of the two.
+	WorkflowID  string
+	WorkflowIDs []string
+	Attributes  map[string]any
 	// Merge shallow-merges top-level keys into the stored object. A nil map is
 	// rejected. An empty map leaves an existing object unchanged.
 	Merge bool
-	Tx    Tx
+	// Remove deletes these top-level keys after the set keys are written.
+	// Requires Merge, and must not name a key of Attributes. Removing the last
+	// key leaves an empty object, not NULL.
+	Remove []string
+	Tx     Tx
 }
 
-// SetWorkflowAttributes replaces the custom attributes attached to an existing
-// workflow. A nil/empty attributes map clears them (stored as NULL) unless
-// Merge is set, in which case top-level keys are shallow-merged in one update.
-// Returns a non-existent workflow error if no workflow with the given ID exists.
+// SetWorkflowAttributes replaces the custom attributes attached to existing
+// workflows. A nil/empty attributes map clears them (stored as NULL) unless
+// Merge is set, in which case top-level keys are shallow-merged and the Remove
+// keys deleted. Every addressed workflow is updated in one statement, all or
+// nothing: if any is missing, nothing changes and it returns a non-existent
+// workflow error whose MissingWorkflowIDs names each missing ID.
 func (s *SysDB) SetWorkflowAttributes(ctx context.Context, input SetWorkflowAttributesDBInput) error {
 	if input.Merge && input.Attributes == nil {
 		return models.NewInvalidOptionError("cannot merge nil into workflow attributes")
 	}
-
-	var attributesJSON *string
-	if input.Merge || len(input.Attributes) > 0 {
-		marshaled, err := json.Marshal(input.Attributes)
-		if err != nil {
-			return fmt.Errorf("failed to marshal workflow attributes: %w", err)
+	if len(input.Remove) > 0 && !input.Merge {
+		return models.NewInvalidOptionError("removing workflow attribute keys requires merge")
+	}
+	var conflicting []string
+	for _, key := range input.Remove {
+		if _, ok := input.Attributes[key]; ok {
+			conflicting = append(conflicting, strconv.Quote(key))
 		}
-		attributesStr := string(marshaled)
-		attributesJSON = &attributesStr
+	}
+	if len(conflicting) > 0 {
+		return models.NewInvalidOptionError(fmt.Sprintf("workflow attribute keys both set and removed: %s", strings.Join(conflicting, ", ")))
+	}
+	workflowIDs := []string{input.WorkflowID}
+	if input.WorkflowIDs != nil {
+		if input.WorkflowID != "" {
+			return models.NewInvalidOptionError("set WorkflowID or WorkflowIDs, not both")
+		}
+		workflowIDs = make([]string, 0, len(input.WorkflowIDs))
+		seen := make(map[string]struct{}, len(input.WorkflowIDs))
+		for _, id := range input.WorkflowIDs {
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				workflowIDs = append(workflowIDs, id)
+			}
+		}
+		if len(workflowIDs) == 0 {
+			return nil
+		}
 	}
 
-	key, err := s.keyOf(ctx, input.WorkflowID)
+	key, err := s.singleKeyOf(ctx, workflowIDs, "SetWorkflowAttributes")
 	if err != nil {
 		return err
 	}
-	value := "$1"
+	// One ID is bound as itself: SQLite's JSON-encoded list would turn invalid UTF-8 into
+	// U+FFFD, and so name another workflow.
+	idClause := "workflow_uuid = $1"
+	var idsArg any = workflowIDs[0]
+	if len(workflowIDs) > 1 {
+		idClause = dialectAnyClause(s.dialect, "workflow_uuid", 1)
+		idsArg, err = encodeArrayParam(s.dialect, workflowIDs)
+		if err != nil {
+			return fmt.Errorf("set workflow attributes: %w", err)
+		}
+	}
+	args := []any{idsArg}
+	value := "$2"
 	if input.Merge {
-		value = s.dialect.MergeJSONObjectSQL("attributes", 1)
-	}
-	args := []any{attributesJSON, input.WorkflowID}
-	query := s.RenderSQL(`UPDATE %sworkflow_status SET attributes = %s, updated_at = %s WHERE workflow_uuid = $2`+andKey(key, &args),
-		s.dialect.SchemaPrefix(s.schema), value, s.dialect.NowMsSQL())
-
-	var res Result
-	if input.Tx != nil {
-		res, err = input.Tx.Exec(ctx, query, args...)
+		var valueArgs []any
+		value, valueArgs, err = s.dialect.UpdateJSONObjectSQL("attributes", 2, input.Attributes, input.Remove)
+		if err != nil {
+			return err
+		}
+		args = append(args, valueArgs...)
 	} else {
-		res, err = s.pool.Exec(ctx, query, args...)
+		var attributesJSON *string
+		if len(input.Attributes) > 0 {
+			marshaled, err := json.Marshal(input.Attributes)
+			if err != nil {
+				return fmt.Errorf("failed to marshal workflow attributes: %w", err)
+			}
+			attributesStr := string(marshaled)
+			attributesJSON = &attributesStr
+		}
+		args = append(args, attributesJSON)
 	}
+	query := s.RenderSQL(`UPDATE %sworkflow_status SET attributes = %s, updated_at = %s WHERE %s%s RETURNING workflow_uuid`,
+		s.dialect.SchemaPrefix(s.schema), value, s.dialect.NowMsSQL(),
+		idClause, andKey(key, &args))
+
+	update := func(q Querier) error {
+		rows, err := q.Query(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("failed to update workflow attributes: %w", err)
+		}
+		updated := make(map[string]struct{}, len(workflowIDs))
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("failed to read updated workflow IDs: %w", err)
+			}
+			updated[id] = struct{}{}
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("failed to update workflow attributes: %w", err)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("failed to update workflow attributes: %w", err)
+		}
+		var missing []string
+		for _, id := range workflowIDs {
+			if _, ok := updated[id]; !ok {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) > 0 {
+			return models.NewNonExistentWorkflowsError(missing)
+		}
+		return nil
+	}
+
+	if input.Tx != nil {
+		// The caller must discard its transaction's writes on an error, as runAsTxn's savepoint does.
+		return update(input.Tx)
+	}
+	if len(workflowIDs) == 1 {
+		// One statement is atomic, and writes nothing if the workflow is missing. Outside an
+		// explicit transaction, CockroachDB also retries its conflicts itself.
+		return update(s.pool)
+	}
+	tx, err := s.pool.BeginTx(ctx, TxOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to update workflow attributes: %w", err)
+		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to read rows affected: %w", err)
+	defer tx.Rollback(ctx)
+	if err := update(tx); err != nil {
+		return err
 	}
-	if affected == 0 {
-		return models.NewNonExistentWorkflowError(input.WorkflowID)
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit workflow attributes update: %w", err)
 	}
 	return nil
 }

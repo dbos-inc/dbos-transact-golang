@@ -11996,6 +11996,275 @@ func TestWorkflowAttributes(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, map[string]any{"source": "updated", "count": float64(1)}, status.Attributes)
 	})
+
+	// updateAttributes calls the system database's batch update, which only the commercial module uses.
+	updateAttributes := func(workflowIDs []string, set map[string]any, remove []string) error {
+		return dbosCtx.(*dbosContext).systemDB.SetWorkflowAttributes(dbosCtx, sysdb.SetWorkflowAttributesDBInput{
+			WorkflowIDs: workflowIDs,
+			Attributes:  set,
+			Merge:       true,
+			Remove:      remove,
+		})
+	}
+	finishedNoop := func(t *testing.T, attributes map[string]any) WorkflowHandle[int] {
+		t.Helper()
+		var opts []WorkflowOption
+		if attributes != nil {
+			opts = append(opts, WithWorkflowAttributes(attributes))
+		}
+		handle, err := RunWorkflow(dbosCtx, attrNoopWorkflow, 1, opts...)
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		return handle
+	}
+	attributesOf := func(t *testing.T, handle WorkflowHandle[int]) map[string]any {
+		t.Helper()
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		return status.Attributes
+	}
+
+	t.Run("BatchSetsAndRemovesKeys", func(t *testing.T) {
+		first := finishedNoop(t, map[string]any{"customer": "acme", "stale": 1, "nested": map[string]any{"old": 1}, "dbos.reserved": "kept"})
+		second := finishedNoop(t, map[string]any{"stale": 2, "region": "eu"})
+		untouched := finishedNoop(t, nil)
+
+		// A duplicate ID counts once, and removing a key a workflow lacks is no error.
+		require.NoError(t, updateAttributes(
+			[]string{first.GetWorkflowID(), second.GetWorkflowID(), first.GetWorkflowID()},
+			map[string]any{"nested": map[string]any{"new": 2}, "nullable": nil},
+			[]string{"stale", "absent"},
+		))
+		assert.Equal(t, map[string]any{
+			"customer":      "acme",
+			"nested":        map[string]any{"new": float64(2)},
+			"nullable":      nil,
+			"dbos.reserved": "kept",
+		}, attributesOf(t, first))
+		assert.Equal(t, map[string]any{
+			"region":   "eu",
+			"nested":   map[string]any{"new": float64(2)},
+			"nullable": nil,
+		}, attributesOf(t, second))
+		assert.Nil(t, attributesOf(t, untouched))
+
+		// Removing the last key leaves {}, not NULL.
+		require.NoError(t, updateAttributes([]string{second.GetWorkflowID()}, map[string]any{}, []string{"region", "nested", "nullable"}))
+		assert.Equal(t, map[string]any{}, attributesOf(t, second))
+
+		// An empty batch is a no-op.
+		require.NoError(t, updateAttributes([]string{}, map[string]any{"a": 1}, nil))
+	})
+
+	t.Run("BatchRefusesMissingWorkflows", func(t *testing.T) {
+		handle := finishedNoop(t, map[string]any{"customer": "acme"})
+
+		// An ID may hold the separator the message joins IDs with.
+		missing := []string{"missing, " + uuid.NewString(), uuid.NewString()}
+		err := updateAttributes(
+			[]string{missing[0], handle.GetWorkflowID(), missing[1], missing[0]},
+			map[string]any{"tier": 1},
+			[]string{"customer"},
+		)
+		require.ErrorIs(t, err, ErrNonExistentWorkflow)
+		var dbosErr *Error
+		require.ErrorAs(t, err, &dbosErr)
+		assert.Equal(t, missing, dbosErr.MissingWorkflowIDs)
+		assert.Equal(t, map[string]any{"customer": "acme"}, attributesOf(t, handle))
+
+		// The public API's error for one workflow reads as before.
+		err = SetWorkflowAttributes(dbosCtx, missing[1], map[string]any{"k": "v"})
+		require.ErrorAs(t, err, &dbosErr)
+		assert.Equal(t, missing[1], dbosErr.WorkflowID)
+		assert.Equal(t, fmt.Sprintf("workflow %s does not exist", missing[1]), dbosErr.Message)
+		assert.Equal(t, []string{missing[1]}, dbosErr.MissingWorkflowIDs)
+	})
+
+	t.Run("BatchRefusals", func(t *testing.T) {
+		handle := finishedNoop(t, map[string]any{"customer": "acme"})
+		id := handle.GetWorkflowID()
+		systemDB := dbosCtx.(*dbosContext).systemDB
+
+		err := updateAttributes([]string{id}, map[string]any{"customer": "bigco", "tier": 1}, []string{"customer"})
+		require.ErrorIs(t, err, ErrInvalidOption)
+		assert.ErrorContains(t, err, `"customer"`)
+
+		err = systemDB.SetWorkflowAttributes(dbosCtx, sysdb.SetWorkflowAttributesDBInput{WorkflowIDs: []string{id}, Attributes: map[string]any{}, Remove: []string{"customer"}})
+		require.ErrorIs(t, err, ErrInvalidOption)
+		assert.ErrorContains(t, err, "requires merge")
+
+		err = systemDB.SetWorkflowAttributes(dbosCtx, sysdb.SetWorkflowAttributesDBInput{WorkflowID: id, WorkflowIDs: []string{id}, Attributes: map[string]any{}, Merge: true})
+		require.ErrorIs(t, err, ErrInvalidOption)
+
+		assert.Equal(t, map[string]any{"customer": "acme"}, attributesOf(t, handle))
+	})
+
+	t.Run("BatchAnyKey", func(t *testing.T) {
+		for _, key := range []string{`a"b`, "é", `a\b`, "", "a.b", "a[0]", "$", "a'b", "日本", "😀", "a\nb", "<&>", "dbos.x"} {
+			handle := finishedNoop(t, map[string]any{"keep": true})
+			update := func(set map[string]any, remove []string) map[string]any {
+				require.NoError(t, updateAttributes([]string{handle.GetWorkflowID()}, set, remove), "key %q", key)
+				return attributesOf(t, handle)
+			}
+			assert.Equal(t, map[string]any{"keep": true, key: float64(1)}, update(map[string]any{key: 1}, nil), "key %q", key)
+			assert.Equal(t, map[string]any{"keep": true, key: float64(2)}, update(map[string]any{key: 2}, nil), "key %q", key)
+			assert.Equal(t, map[string]any{"keep": true, key: float64(2), "other": float64(3)}, update(map[string]any{"other": 3}, []string{"absent"}), "key %q", key)
+			assert.Equal(t, map[string]any{"keep": true, "other": float64(3)}, update(map[string]any{}, []string{key}), "key %q", key)
+		}
+	})
+
+	// Raw access to the column, for values the API would refuse or can't show.
+	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	storeAttributes := func(t *testing.T, workflowID string, stored *string) {
+		t.Helper()
+		columnType := "JSONB"
+		if useSqliteBackend() {
+			columnType = "TEXT"
+		}
+		query := sysDB.Dialect().RewriteQuery(fmt.Sprintf(`UPDATE %sworkflow_status SET attributes = CAST($1 AS %s) WHERE workflow_uuid = $2`,
+			sysDB.Dialect().SchemaPrefix(sysDB.Schema()), columnType))
+		_, err := sysDB.Pool().Exec(context.Background(), query, stored, workflowID)
+		require.NoError(t, err)
+	}
+	rawMembers := func(t *testing.T, workflowID string) map[string]json.RawMessage {
+		t.Helper()
+		column := "attributes::text"
+		if useSqliteBackend() {
+			column = "attributes"
+		}
+		query := sysDB.Dialect().RewriteQuery(fmt.Sprintf(`SELECT %s FROM %sworkflow_status WHERE workflow_uuid = $1`,
+			column, sysDB.Dialect().SchemaPrefix(sysDB.Schema())))
+		var text string
+		require.NoError(t, sysDB.Pool().QueryRow(context.Background(), query, workflowID).Scan(&text))
+		var members map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal([]byte(text), &members))
+		return members
+	}
+
+	t.Run("BatchPreservesValues", func(t *testing.T) {
+		// Numbers are float64 so that they read back equal.
+		values := map[string]any{
+			"null":         nil,
+			"true":         true,
+			"false":        false,
+			"float":        0.1 + 0.2,
+			"text":         "it's \"quoted\" \\ é\n",
+			"json text":    `{"a": 1}`,
+			"list":         []any{float64(1), "two", nil, true, map[string]any{"a": 0.1 + 0.2}},
+			"object":       map[string]any{"a": map[string]any{"b": nil}, `c"d`: []any{false}},
+			"empty list":   []any{},
+			"empty object": map[string]any{},
+		}
+		kept := finishedNoop(t, values)
+		written := finishedNoop(t, nil)
+
+		require.NoError(t, updateAttributes([]string{kept.GetWorkflowID()}, map[string]any{"new": 1}, []string{"absent"}))
+		require.NoError(t, updateAttributes([]string{written.GetWorkflowID()}, values, nil))
+		assert.Equal(t, values, attributesOf(t, written))
+		values["new"] = float64(1)
+		assert.Equal(t, values, attributesOf(t, kept))
+
+		// The status API reads numbers as float64, so read the column to see an integer
+		// beyond 64 bits survive being set, then being kept by another update.
+		big := "1180591620717411303425" // 2^70 + 1
+		require.NoError(t, updateAttributes([]string{written.GetWorkflowID()}, map[string]any{"integer": json.Number(big)}, nil))
+		require.NoError(t, updateAttributes([]string{written.GetWorkflowID()}, map[string]any{"other": 1}, []string{"null"}))
+		assert.Equal(t, big, string(rawMembers(t, written.GetWorkflowID())["integer"]))
+	})
+
+	t.Run("BatchOfNonObjectAttributes", func(t *testing.T) {
+		stored := []*string{nil}
+		for _, s := range []string{"null", "[1, 2]", `"text"`, "3", "true"} {
+			stored = append(stored, &s)
+		}
+		for _, s := range stored {
+			handle := finishedNoop(t, nil)
+			storeAttributes(t, handle.GetWorkflowID(), s)
+			require.NoError(t, updateAttributes([]string{handle.GetWorkflowID()}, map[string]any{"a": 1}, []string{"b"}))
+			assert.Equal(t, map[string]any{"a": float64(1)}, attributesOf(t, handle))
+
+			storeAttributes(t, handle.GetWorkflowID(), s)
+			require.NoError(t, updateAttributes([]string{handle.GetWorkflowID()}, map[string]any{}, []string{"b"}))
+			assert.Equal(t, map[string]any{}, attributesOf(t, handle))
+		}
+	})
+
+	t.Run("BatchOfStoredJSONText", func(t *testing.T) {
+		if !useSqliteBackend() {
+			t.Skip("Postgres stores JSONB, not text")
+		}
+		// Another writer may escape and space the stored JSON differently.
+		for _, stored := range []string{
+			`{"\u00e9": 1, "a\/b": 2, "keep": 3}`,
+			"{ \"é\" : 1 , \"a/b\" : 2 , \"keep\" : 3 }\n",
+		} {
+			handle := finishedNoop(t, nil)
+			storeAttributes(t, handle.GetWorkflowID(), &stored)
+			require.NoError(t, updateAttributes([]string{handle.GetWorkflowID()}, map[string]any{"é": "new"}, []string{"a/b"}))
+			assert.Equal(t, map[string]any{"é": "new", "keep": float64(3)}, attributesOf(t, handle), "stored %q", stored)
+		}
+	})
+
+	t.Run("BatchKeepsALoneSurrogate", func(t *testing.T) {
+		if !useSqliteBackend() {
+			t.Skip("JSONB can't store a lone surrogate")
+		}
+		handle := finishedNoop(t, nil)
+		stored := `{"text": "\ud800"}`
+		storeAttributes(t, handle.GetWorkflowID(), &stored)
+		require.NoError(t, updateAttributes([]string{handle.GetWorkflowID()}, map[string]any{"new": 1}, nil))
+		// The row stays readable (Go decodes the lone surrogate as U+FFFD), and the stored escape survives.
+		assert.Equal(t, map[string]any{"text": "\ufffd", "new": float64(1)}, attributesOf(t, handle))
+		assert.Equal(t, `"\ud800"`, string(rawMembers(t, handle.GetWorkflowID())["text"]))
+	})
+
+	t.Run("BatchListFilter", func(t *testing.T) {
+		skipIfSqlite(t, "filtering by attributes is Postgres only")
+		// Values unique to this subtest, so no other workflow matches.
+		ticket := "INC-" + uuid.NewString()
+		var ids []string
+		for range 3 {
+			ids = append(ids, finishedNoop(t, map[string]any{"stale": ticket}).GetWorkflowID())
+		}
+		require.NoError(t, updateAttributes(ids[:2], map[string]any{"ticket": ticket, "note": nil}, []string{"stale"}))
+
+		updated := map[string]bool{ids[0]: true, ids[1]: true}
+		assert.Equal(t, updated, matchedIDs(t, map[string]any{"ticket": ticket}))
+		assert.Equal(t, updated, matchedIDs(t, map[string]any{"ticket": ticket, "note": nil}))
+		assert.Equal(t, map[string]bool{ids[2]: true}, matchedIDs(t, map[string]any{"stale": ticket}))
+	})
+
+	t.Run("BatchConcurrently", func(t *testing.T) {
+		old := make(map[string]any, 8)
+		expected := make(map[string]any, 8)
+		for i := range 8 {
+			old[fmt.Sprintf("old%d", i)] = i
+			expected[fmt.Sprintf("new%d", i)] = float64(i)
+		}
+		handles := []WorkflowHandle[int]{finishedNoop(t, old), finishedNoop(t, old)}
+		ids := []string{handles[0].GetWorkflowID(), handles[1].GetWorkflowID()}
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 8)
+		for i := range 8 {
+			wg.Go(func() {
+				// Retried as a batch caller retries: SQLite may report the database busy, and
+				// CockroachDB may report a serialization conflict.
+				errCh <- sysdb.Retry(dbosCtx, func() error {
+					return updateAttributes(ids, map[string]any{fmt.Sprintf("new%d", i): i}, []string{fmt.Sprintf("old%d", i)})
+				}, sysdb.WithRetryCondition(sysDB.Dialect().IsRetryableTransaction))
+			})
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			require.NoError(t, err)
+		}
+		for _, handle := range handles {
+			assert.Equal(t, expected, attributesOf(t, handle))
+		}
+	})
 }
 
 func TestFork(t *testing.T) {
