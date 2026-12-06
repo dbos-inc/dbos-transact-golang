@@ -163,6 +163,50 @@ func clientStepErr(host *dbosContext, name string, fn func() error) error {
 	return err
 }
 
+// clientHandleRecord is what a client step records of a workflow handle.
+type clientHandleRecord struct {
+	WorkflowID string `json:"workflow_id"`
+	ShardKey   string `json:"shard_key,omitempty"`
+}
+
+// clientHandleStep records the handle fn returns and rebuilds it on the bound client c.
+func (c *dbosContext) clientHandleStep(host *dbosContext, name string, fn func() (WorkflowHandle[any], error)) (WorkflowHandle[any], error) {
+	record, err := clientStep(host, name, func() (clientHandleRecord, error) {
+		handle, err := fn()
+		if err != nil {
+			return clientHandleRecord{}, err
+		}
+		return clientHandleRecord{WorkflowID: handle.GetWorkflowID(), ShardKey: handleShardKey(handle)}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return newWorkflowPollingHandle[any](c, record.WorkflowID, record.ShardKey), nil
+}
+
+// clientHandlesStep is clientHandleStep for an operation returning several handles.
+func (c *dbosContext) clientHandlesStep(host *dbosContext, name string, fn func() ([]WorkflowHandle[any], error)) ([]WorkflowHandle[any], error) {
+	records, err := clientStep(host, name, func() ([]clientHandleRecord, error) {
+		handles, err := fn()
+		if err != nil {
+			return nil, err
+		}
+		records := make([]clientHandleRecord, len(handles))
+		for i, handle := range handles {
+			records[i] = clientHandleRecord{WorkflowID: handle.GetWorkflowID(), ShardKey: handleShardKey(handle)}
+		}
+		return records, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	handles := make([]WorkflowHandle[any], len(records))
+	for i, record := range records {
+		handles[i] = newWorkflowPollingHandle[any](c, record.WorkflowID, record.ShardKey)
+	}
+	return handles, nil
+}
+
 // refusedInWorkflowBody is the error of a client operation that belongs in a step.
 func refusedInWorkflowBody(operation string) error {
 	return models.NewInvalidOptionError(fmt.Sprintf("DBOSClient.%s cannot be called from a workflow; call it from a step", operation))

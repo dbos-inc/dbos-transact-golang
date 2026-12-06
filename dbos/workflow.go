@@ -241,6 +241,11 @@ func (h *baseWorkflowHandle) GetStatus() (WorkflowStatus, error) {
 		loadOutput = true
 	}
 	c := h.dbosContext.(*dbosContext)
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "getStatus", func() (WorkflowStatus, error) {
+			return newWorkflowPollingHandle[any](client, h.workflowID, h.shardKey).GetStatus()
+		})
+	}
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && workflowState != nil
 	var workflowStatuses []WorkflowStatus
@@ -502,6 +507,16 @@ func (h *workflowPollingHandle[R]) GetResult(opts ...GetResultOption) (R, error)
 	options := defaultGetResultOptions()
 	for _, opt := range opts {
 		opt(options)
+	}
+	if c, ok := h.dbosContext.(*dbosContext); ok {
+		if host, client := c.boundWorkflow(); host != nil {
+			if options.suspend {
+				return *new(R), models.NewInvalidOptionError("DBOSClient.getResult cannot suspend: a Client handle cannot suspend")
+			}
+			return clientStep(host, "getResult", func() (R, error) {
+				return newWorkflowPollingHandle[R](client, h.workflowID, h.shardKey).GetResult(opts...)
+			})
+		}
 	}
 
 	startTime := time.Now()
@@ -5426,6 +5441,11 @@ func GetAuthenticatedUser(ctx Context) (string, error) {
 }
 
 func (c *dbosContext) RetrieveWorkflow(_ Client, workflowID string) (WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.clientHandleStep(host, "retrieveWorkflow", func() (WorkflowHandle[any], error) {
+			return client.RetrieveWorkflow(client, workflowID)
+		})
+	}
 	// On a sharded database the caller names the workflow's key (BindShardKey), as an ID alone may live under several.
 	shardKey, err := c.systemDB.KeyHint(c, workflowID)
 	if err != nil {

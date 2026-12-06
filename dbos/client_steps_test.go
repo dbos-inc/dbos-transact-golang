@@ -274,6 +274,32 @@ func TestClientSteps(t *testing.T) {
 	}
 
 	cases := map[string]clientStepCase{
+		"getResult and getStatus": {
+			steps: []string{"DBOSClient.retrieveWorkflow", "DBOSClient.getResult", "DBOSClient.getStatus"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				handle, err := RetrieveWorkflow[string](remote, t.WorkflowID)
+				if err != nil {
+					return "", err
+				}
+				result, err := handle.GetResult()
+				if err != nil {
+					return "", err
+				}
+				status, err := handle.GetStatus()
+				return result + "|" + string(status.Status), err
+			},
+		},
+		"getResult of a failed workflow": {
+			steps: []string{"DBOSClient.retrieveWorkflow", "DBOSClient.getResult"},
+			err:   "step failed",
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				handle, err := RetrieveWorkflow[string](remote, t.FailedID)
+				if err != nil {
+					return "", err
+				}
+				return handle.GetResult()
+			},
+		},
 	}
 
 	for name, c := range cases {
@@ -352,6 +378,13 @@ func TestClientSteps(t *testing.T) {
 		call    func(remote Client, t clientStepTargets) error
 		inStep  bool // Run it in a step too, where it is allowed
 	}{
+		"getResult with suspend": {
+			message: "DBOSClient.getResult cannot suspend",
+			call: func(remote Client, t clientStepTargets) error {
+				_, err := newWorkflowPollingHandle[string](remote.(*dbosContext), t.WorkflowID, "").GetResult(WithHandleSuspend())
+				return err
+			},
+		},
 	}
 	for name, r := range refused {
 		t.Run("Refused/"+name, func(t *testing.T) {
@@ -436,6 +469,34 @@ func TestClientSteps(t *testing.T) {
 		assert.Equal(t, "1|[stream:t]|true|event:t", result)
 		assert.Equal(t, []string{"inStep", "aStep"}, stepNames(steps))
 		assert.Equal(t, []int{0, 1}, stepIDs(steps))
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+	})
+
+	t.Run("ADebouncerHandleOnABoundCopyRecordsItsReads", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			debouncer := NewDebouncerClient[string, string]("ClientStepsTarget", remote)
+			if _, err := debouncer.Debounce(t.Queue, time.Hour, "first"); err != nil {
+				return "", err
+			}
+			handle, err := debouncer.Debounce(t.Queue, 10*time.Millisecond, "second")
+			if err != nil {
+				return "", err
+			}
+			status, err := handle.GetStatus()
+			if err != nil {
+				return "", err
+			}
+			result, err := handle.GetResult()
+			if err != nil {
+				return "", err
+			}
+			return status.Name + "|" + result, aStep(ctx)
+		}
+		result, steps, workflowID := runCalling(t, targets)
+		assert.Equal(t, "ClientStepsTarget|target:second", result)
+		assert.Equal(t, []string{"DBOSClient.getStatus", "DBOSClient.getResult", "aStep"}, stepNames(steps))
+		assert.Equal(t, []int{0, 1, 2}, stepIDs(steps))
 		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
 	})
 
