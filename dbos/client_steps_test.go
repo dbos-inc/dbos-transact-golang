@@ -274,6 +274,18 @@ func TestClientSteps(t *testing.T) {
 	}
 
 	cases := map[string]clientStepCase{
+		"enqueue": {
+			steps: []string{"DBOSClient.enqueue"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return handleID(Enqueue[string](remote, t.Queue, "ClientStepsTarget", "enqueued"))
+			},
+		},
+		"enqueue through the method": {
+			steps: []string{"DBOSClient.enqueue"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return handleID(remote.Enqueue(remote, t.Queue, "ClientStepsTarget", "enqueued"))
+			},
+		},
 		"getResult and getStatus": {
 			steps: []string{"DBOSClient.retrieveWorkflow", "DBOSClient.getResult", "DBOSClient.getStatus"},
 			call: func(remote Client, t clientStepTargets) (string, error) {
@@ -332,6 +344,83 @@ func TestClientSteps(t *testing.T) {
 		})
 	}
 
+	t.Run("EnqueueRecordsAChildAndAReplayDoesNotEnqueueAgain", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			handle, err := Enqueue[string](remote, queue.GetName(), "ClientStepsTarget", "in")
+			if err != nil {
+				return "", err
+			}
+			result, err := handle.GetResult()
+			if err != nil {
+				return "", err
+			}
+			return handle.GetWorkflowID() + "|" + result, aStep(ctx)
+		}
+		targetRuns.Store(0)
+		result, steps, workflowID := runCalling(t, targets)
+		assert.Equal(t, []string{"DBOSClient.enqueue", "DBOSClient.getResult", "aStep"}, stepNames(steps))
+
+		// The child's ID derives from the enqueuing step, and each end records the other.
+		childID := fmt.Sprintf("%s-%d", workflowID, steps[0].StepID)
+		assert.Equal(t, childID, steps[0].ChildWorkflowID)
+		assert.Equal(t, childID+"|target:in", result)
+		children, err := ListWorkflows(serverCtx, WithFilterParentWorkflowID(workflowID))
+		require.NoError(t, err)
+		require.Len(t, children, 1)
+		assert.Equal(t, childID, children[0].ID)
+
+		assert.Equal(t, result, replayAll[string](t, serverCtx, workflowID))
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+		assert.Equal(t, int32(1), targetRuns.Load())
+	})
+
+	t.Run("EnqueueKeepsANamedWorkflowID", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(_ Context, remote Client, t clientStepTargets) (string, error) {
+			return handleID(Enqueue[string](remote, t.Queue, "ClientStepsTarget", "named", WithEnqueueWorkflowID(t.Queue+"-child")))
+		}
+		result, steps, _ := runCalling(t, targets)
+		assert.Equal(t, targets.Queue+"-child", result)
+		require.Equal(t, []string{"DBOSClient.enqueue"}, stepNames(steps))
+		assert.Equal(t, result, steps[0].ChildWorkflowID)
+	})
+
+	t.Run("EnqueueStepRecognizesItsChildWhenItRunsAgain", func(t *testing.T) {
+		targets := newTargets(t)
+		childID := "client-steps-rerun-" + uuid.NewString()
+		call = func(_ Context, remote Client, t clientStepTargets) (string, error) {
+			return handleID(Enqueue[string](remote, t.Queue, "ClientStepsTarget", "rerun",
+				WithEnqueueWorkflowID(childID), WithEnqueueWorkflowIDReusePolicy(WorkflowIDReusePolicyReject)))
+		}
+		result, _, workflowID := runCalling(t, targets)
+		require.Equal(t, childID, result)
+
+		// The child's creator_xid names the parent's step: application, parent key, parent ID, step ID.
+		sysDB := serverCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+		prefix := sysDB.Dialect().SchemaPrefix(sysDB.Schema())
+		var creatorXID string
+		require.NoError(t, sysDB.Pool().QueryRow(context.Background(),
+			sysDB.Dialect().RewriteQuery(fmt.Sprintf("SELECT creator_xid FROM %sworkflow_status WHERE workflow_uuid = $1", prefix)),
+			childID).Scan(&creatorXID))
+		assert.Equal(t, fmt.Sprintf("test-app::%s:0", workflowID), creatorXID)
+
+		// The step inserted its child, then crashed before it was recorded: running it again is no reuse.
+		_, err := sysDB.Pool().Exec(context.Background(),
+			sysDB.Dialect().RewriteQuery(fmt.Sprintf("DELETE FROM %soperation_outputs WHERE workflow_uuid = $1", prefix)), workflowID)
+		require.NoError(t, err)
+		assert.Equal(t, childID, rerunInPlace[string](t, serverCtx, workflowID))
+		steps, err := GetWorkflowSteps(serverCtx, workflowID)
+		require.NoError(t, err)
+		require.Equal(t, []string{"DBOSClient.enqueue"}, stepNames(steps))
+		assert.Equal(t, childID, steps[0].ChildWorkflowID)
+
+		// A caller outside the workflow did not create the row.
+		_, err = Enqueue[string](client, targets.Queue, "ClientStepsTarget", "rerun",
+			WithEnqueueWorkflowID(childID), WithEnqueueWorkflowIDReusePolicy(WorkflowIDReusePolicyReject))
+		assert.ErrorIs(t, err, ErrWorkflowIDInUse)
+	})
+
 	t.Run("NotAStepOutsideAWorkflowBody", func(t *testing.T) {
 		// Bound to a Context that runs no workflow, the client is unchanged.
 		assert.Same(t, client, BindWorkflowContext(client, serverCtx))
@@ -378,6 +467,13 @@ func TestClientSteps(t *testing.T) {
 		call    func(remote Client, t clientStepTargets) error
 		inStep  bool // Run it in a step too, where it is allowed
 	}{
+		"enqueueInTransaction": {
+			message: "DBOSClient.enqueueInTransaction cannot be called from a workflow; call it from a step",
+			call: func(remote Client, t clientStepTargets) error {
+				_, err := Enqueue[string](remote, t.Queue, "ClientStepsTarget", "tx", WithEnqueueTransaction(struct{}{}))
+				return err
+			},
+		},
 		"getResult with suspend": {
 			message: "DBOSClient.getResult cannot suspend",
 			call: func(remote Client, t clientStepTargets) error {
@@ -417,6 +513,23 @@ func TestClientSteps(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("AFailedEnqueueRecordsItsErrorAndNoChild", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(_ Context, remote Client, t clientStepTargets) (string, error) {
+			return handleID(Enqueue[string](remote, "", "ClientStepsTarget", "no queue"))
+		}
+		result, steps, workflowID := runCalling(t, targets)
+		assert.Contains(t, result, "queue name is required")
+		require.Equal(t, []string{"DBOSClient.enqueue"}, stepNames(steps))
+		require.Error(t, steps[0].Error)
+		assert.Contains(t, steps[0].Error.Error(), "queue name is required")
+		assert.Empty(t, steps[0].ChildWorkflowID)
+		children, err := ListWorkflows(serverCtx, WithFilterParentWorkflowID(workflowID))
+		require.NoError(t, err)
+		assert.Empty(t, children)
+		assert.Equal(t, result, replayAll[string](t, serverCtx, workflowID))
+	})
 
 	t.Run("ADebouncerOnABoundCopyRecordsNothing", func(t *testing.T) {
 		targets := newTargets(t)

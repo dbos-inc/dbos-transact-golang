@@ -2467,6 +2467,21 @@ type enqueueOptions struct {
 	tx                  any
 	txSet               bool
 	shardKey            *string
+	parent              *enqueueParent
+}
+
+// enqueueParent is the workflow a bound client enqueues from, in another system database.
+type enqueueParent struct {
+	workflowID string
+	shardKey   string
+	creatorXID string
+}
+
+// withEnqueueParent records the calling workflow of a bound client as the parent.
+func withEnqueueParent(parent enqueueParent) EnqueueOption {
+	return func(opts *enqueueOptions) {
+		opts.parent = &parent
+	}
 }
 
 // WithEnqueueShardKey sets the shard key the enqueued workflow lives under. It is
@@ -2536,6 +2551,9 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	}
 	for _, opt := range opts {
 		opt(params)
+	}
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.enqueueFromWorkflow(host, client, queueName, workflowName, input, params, opts)
 	}
 	var shardKey string
 	if params.shardKey != nil {
@@ -2683,6 +2701,13 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	uncancellableCtx := WithoutCancel(c)
 	returnExisting := params.deduplicationPolicy == DeduplicationPolicyReturnExisting
 	creatorXID := uuid.New().String()
+	if params.parent != nil {
+		status.ParentWorkflowID = params.parent.workflowID
+		if c.systemDB.Sharded() {
+			status.ParentShardKey = params.parent.shardKey
+		}
+		creatorXID = params.parent.creatorXID
+	}
 
 	for {
 		var enqueuedID string
@@ -2745,6 +2770,43 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		}
 		return newWorkflowPollingHandle[any](uncancellableCtx, enqueuedID, shardKey), nil
 	}
+}
+
+// enqueueFromWorkflow enqueues through client as a step of host that records a child with a step-derived ID.
+func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, workflowName string, input any, params *enqueueOptions, opts []EnqueueOption) (WorkflowHandle[any], error) {
+	if params.txSet {
+		return nil, refusedInWorkflowBody("enqueueInTransaction")
+	}
+	var shardKey string
+	if params.shardKey != nil {
+		shardKey = *params.shardKey
+	}
+	parent := bodyStateOf(host)
+	if parent == nil {
+		return nil, errors.New("DBOSClient.enqueue: the bound workflow is not running its body")
+	}
+	stepID := parent.nextStepID()
+	opts = slices.Clone(opts)
+	if params.workflowID == "" {
+		opts = append(opts, WithEnqueueWorkflowID(sysdb.ChildWorkflowID(parent.workflowID, stepID, parent.shardKey, shardKey)))
+	}
+	opts = append(opts, withEnqueueParent(enqueueParent{
+		workflowID: parent.workflowID,
+		shardKey:   parent.shardKey,
+		// Named after the parent's step, so the step recognizes its own row when it runs again
+		creatorXID: fmt.Sprintf("%s:%s:%s:%d", host.ownerAppName(), parent.shardKey, parent.workflowID, stepID),
+	}))
+	enqueuedID, err := RunAsStep(host, func(context.Context) (string, error) {
+		handle, err := client.Enqueue(client, queueName, workflowName, input, opts...)
+		if err != nil {
+			return "", err
+		}
+		return handle.GetWorkflowID(), nil
+	}, WithStepName("DBOSClient.enqueue"), withChildWorkflowIDOutput(), withChildShardKey(shardKey), withNextStepID(stepID))
+	if err != nil {
+		return nil, err
+	}
+	return newWorkflowPollingHandle[any](c, enqueuedID, shardKey), nil
 }
 
 // Insert the enqueued workflow and lookup any existing deduplicated workflow if
