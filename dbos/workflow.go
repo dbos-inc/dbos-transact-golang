@@ -7320,6 +7320,11 @@ func (c *dbosContext) resolveScheduleWorkflowName(spec ScheduleSpec) (string, er
 }
 
 func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "createSchedule", func() error {
+			return client.CreateSchedule(client, spec)
+		})
+	}
 	if spec.ScheduleName == "" {
 		return models.NewInvalidOptionError("schedule_name is required")
 	}
@@ -7394,6 +7399,11 @@ func CreateSchedule(ctx Client, spec ScheduleSpec) error {
 }
 
 func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "applySchedules", func() error {
+			return client.ApplySchedules(client, schedules)
+		})
+	}
 	if state, ok := c.Value(workflowStateKey).(*workflowState); ok && state != nil {
 		return errors.New("DBOS.ApplySchedules cannot be called from within a workflow")
 	}
@@ -7483,6 +7493,11 @@ func ApplySchedules(ctx Client, schedules []ScheduleSpec) error {
 }
 
 func (c *dbosContext) PauseSchedule(_ Client, scheduleName string) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "pauseSchedule", func() error {
+			return client.PauseSchedule(client, scheduleName)
+		})
+	}
 	if scheduleName == "" {
 		return errors.New("schedule_name is required")
 	}
@@ -7523,6 +7538,11 @@ func PauseSchedule(ctx Client, scheduleName string) error {
 }
 
 func (c *dbosContext) ResumeSchedule(_ Client, scheduleName string) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "resumeSchedule", func() error {
+			return client.ResumeSchedule(client, scheduleName)
+		})
+	}
 	if scheduleName == "" {
 		return errors.New("schedule_name is required")
 	}
@@ -7563,6 +7583,11 @@ func ResumeSchedule(ctx Client, scheduleName string) error {
 }
 
 func (c *dbosContext) DeleteSchedule(_ Client, scheduleName string) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "deleteSchedule", func() error {
+			return client.DeleteSchedule(client, scheduleName)
+		})
+	}
 	if scheduleName == "" {
 		return errors.New("schedule_name is required")
 	}
@@ -7593,6 +7618,11 @@ func DeleteSchedule(ctx Client, scheduleName string) error {
 }
 
 func (c *dbosContext) GetSchedule(_ Client, scheduleName string) (WorkflowSchedule, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "getSchedule", func() (WorkflowSchedule, error) {
+			return client.GetSchedule(client, scheduleName)
+		})
+	}
 	if scheduleName == "" {
 		return WorkflowSchedule{}, errors.New("schedule_name is required")
 	}
@@ -7633,6 +7663,11 @@ func GetSchedule(ctx Client, scheduleName string) (WorkflowSchedule, error) {
 }
 
 func (c *dbosContext) ListSchedules(_ Client, opts ...ListSchedulesOption) ([]WorkflowSchedule, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "listSchedules", func() ([]WorkflowSchedule, error) {
+			return client.ListSchedules(client, opts...)
+		})
+	}
 	var o models.ListSchedulesInput
 	for _, opt := range opts {
 		opt(&o)
@@ -7707,6 +7742,9 @@ func ListSchedules(ctx Client, opts ...ListSchedulesOption) ([]WorkflowSchedule,
 }
 
 func (c *dbosContext) BackfillSchedule(_ Client, scheduleName string, start time.Time, end time.Time) ([]string, error) {
+	if host, _ := c.boundWorkflow(); host != nil {
+		return nil, refusedInWorkflowBody("backfillSchedule")
+	}
 	if state, ok := c.Value(workflowStateKey).(*workflowState); ok && state != nil {
 		return nil, errors.New("DBOS.BackfillSchedule cannot be called from within a workflow")
 	}
@@ -7745,6 +7783,9 @@ func BackfillSchedule(ctx Client, scheduleName string, start, end time.Time) ([]
 }
 
 func (c *dbosContext) TriggerSchedule(_ Client, scheduleName string) (WorkflowHandle[any], error) {
+	if host, _ := c.boundWorkflow(); host != nil {
+		return nil, refusedInWorkflowBody("triggerSchedule")
+	}
 	if scheduleName == "" {
 		return nil, errors.New("schedule_name is required")
 	}
@@ -7781,6 +7822,11 @@ func TriggerSchedule[R any](ctx Client, scheduleName string) (WorkflowHandle[R],
 // ListApplicationVersions returns every registered application version ordered
 // by timestamp (newest first).
 func (c *dbosContext) ListApplicationVersions(_ Client) ([]VersionInfo, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "listApplicationVersions", func() ([]VersionInfo, error) {
+			return client.ListApplicationVersions(client)
+		})
+	}
 	return sysdb.RetryWithResult(c, func() ([]VersionInfo, error) {
 		return c.systemDB.ListApplicationVersions(c)
 	}, sysdb.WithRetrierLogger(c.logger))
@@ -7797,6 +7843,11 @@ func ListApplicationVersions(ctx Client) ([]VersionInfo, error) {
 // GetLatestApplicationVersion returns the application version with the most
 // recent timestamp.
 func (c *dbosContext) GetLatestApplicationVersion(_ Client) (VersionInfo, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "getLatestApplicationVersion", func() (VersionInfo, error) {
+			return client.GetLatestApplicationVersion(client)
+		})
+	}
 	latest, err := sysdb.RetryWithResult(c, func() (*VersionInfo, error) {
 		return c.systemDB.GetLatestApplicationVersion(c, nil, "")
 	}, sysdb.WithRetrierLogger(c.logger))
@@ -7818,6 +7869,11 @@ func GetLatestApplicationVersion(ctx Client) (VersionInfo, error) {
 // updating its timestamp to the current time, bumped past the current latest so
 // the promoted version sorts strictly ahead even on same-millisecond ties.
 func (c *dbosContext) SetLatestApplicationVersion(_ Client, versionName string) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "setLatestApplicationVersion", func() error {
+			return client.SetLatestApplicationVersion(client, versionName)
+		})
+	}
 	if versionName == "" {
 		return errors.New("version_name is required")
 	}
@@ -7850,6 +7906,11 @@ type RenameApplicationInput struct {
 }
 
 func (c *dbosContext) RenameApplication(_ Client, input RenameApplicationInput) (ApplicationRowCounts, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "renameApplication", func() (ApplicationRowCounts, error) {
+			return client.RenameApplication(client, input)
+		})
+	}
 	if input.OldName == "" && !input.AdoptUnclaimedRows {
 		return ApplicationRowCounts{}, errors.New("nothing to re-own: name the application to rename, adopt unclaimed rows, or both")
 	}

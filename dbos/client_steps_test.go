@@ -514,6 +514,70 @@ func TestClientSteps(t *testing.T) {
 				return none(DeleteQueue(remote, t.Queue))
 			},
 		},
+		"createSchedule": {
+			steps: []string{"DBOSClient.createSchedule"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(CreateSchedule(remote, ScheduleSpec{ScheduleName: t.Schedule + "-created", WorkflowName: "ClientStepsScheduled", Schedule: "0 0 0 1 1 *"}))
+			},
+		},
+		"applySchedules": {
+			steps: []string{"DBOSClient.applySchedules"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(ApplySchedules(remote, []ScheduleSpec{{ScheduleName: t.Schedule + "-applied", WorkflowName: "ClientStepsScheduled", Schedule: "0 0 0 1 1 *"}}))
+			},
+		},
+		"pauseSchedule": {
+			steps: []string{"DBOSClient.pauseSchedule"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(PauseSchedule(remote, t.Schedule))
+			},
+		},
+		"resumeSchedule": {
+			steps: []string{"DBOSClient.resumeSchedule"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(ResumeSchedule(remote, t.Schedule))
+			},
+		},
+		"deleteSchedule": {
+			steps: []string{"DBOSClient.deleteSchedule"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(DeleteSchedule(remote, t.Schedule))
+			},
+		},
+		"getSchedule": {
+			steps: []string{"DBOSClient.getSchedule"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				s, err := GetSchedule(remote, t.Schedule)
+				return s.ScheduleName + ":" + s.WorkflowName, err
+			},
+		},
+		"listSchedules": {
+			steps: []string{"DBOSClient.listSchedules"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				schedules, err := ListSchedules(remote, WithScheduleNames(t.Schedule))
+				return fmt.Sprint(len(schedules)), err
+			},
+		},
+		"application versions": {
+			steps: []string{"DBOSClient.listApplicationVersions", "DBOSClient.getLatestApplicationVersion", "DBOSClient.setLatestApplicationVersion"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				versions, err := ListApplicationVersions(remote)
+				if err != nil {
+					return "", err
+				}
+				latest, err := GetLatestApplicationVersion(remote)
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("%t|%s", len(versions) > 0, latest.Name), SetLatestApplicationVersion(remote, latest.Name)
+			},
+		},
+		"renameApplication": {
+			steps: []string{"DBOSClient.renameApplication"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return asResult(RenameApplication(remote, RenameApplicationInput{OldName: "client-steps-old-app", NewName: "client-steps-app"}))
+			},
+		},
 	}
 
 	for name, c := range cases {
@@ -705,6 +769,22 @@ func TestClientSteps(t *testing.T) {
 		call    func(remote Client, t clientStepTargets) error
 		inStep  bool // Run it in a step too, where it is allowed
 	}{
+		"backfillSchedule": {
+			message: "DBOSClient.backfillSchedule cannot be called from a workflow; call it from a step",
+			call: func(remote Client, t clientStepTargets) error {
+				_, err := BackfillSchedule(remote, t.Schedule, time.Now().Add(-time.Hour), time.Now())
+				return err
+			},
+			inStep: true,
+		},
+		"triggerSchedule": {
+			message: "DBOSClient.triggerSchedule cannot be called from a workflow; call it from a step",
+			call: func(remote Client, t clientStepTargets) error {
+				_, err := TriggerSchedule[string](remote, t.Schedule)
+				return err
+			},
+			inStep: true,
+		},
 		"enqueueInTransaction": {
 			message: "DBOSClient.enqueueInTransaction cannot be called from a workflow; call it from a step",
 			call: func(remote Client, t clientStepTargets) error {
@@ -945,6 +1025,74 @@ func TestClientSteps(t *testing.T) {
 		assert.Equal(t, []string{"DBOSClient.listWorkflows", "aStep"}, stepNames(steps))
 		assert.Equal(t, []int{0, 1}, stepIDs(steps))
 		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+	})
+
+	// fromCases rebuild a client with From in a workflow body and list workflows through it.
+	fromCases := map[string]struct {
+		rebuild func(ctx Context, remote Client) (Client, context.CancelFunc)
+		steps   []string
+	}{
+		"FromAnUnrelatedContextIsAPlainClient": {
+			rebuild: func(_ Context, remote Client) (Client, context.CancelFunc) {
+				return From(remote.(Context), context.Background()), func() {}
+			},
+			steps: []string{"aStep"},
+		},
+		"FromAnUnboundClientOnABodyContextIsBound": {
+			rebuild: func(ctx Context, _ Client) (Client, context.CancelFunc) {
+				derived, cancel := context.WithTimeout(ctx, time.Minute)
+				return From(client.(Context), derived), cancel
+			},
+			steps: []string{"DBOSClient.listWorkflows", "aStep"},
+		},
+		"FromAnUnboundClientOnACopyContextIsBound": {
+			rebuild: func(_ Context, remote Client) (Client, context.CancelFunc) {
+				derived, cancel := context.WithTimeout(remote, time.Minute)
+				return From(client.(Context), derived), cancel
+			},
+			steps: []string{"DBOSClient.listWorkflows", "aStep"},
+		},
+		"FromACopyDerivedContextStaysBound": {
+			rebuild: func(_ Context, remote Client) (Client, context.CancelFunc) {
+				derived, cancel := context.WithTimeout(remote, time.Minute)
+				return From(remote.(Context), derived), cancel
+			},
+			steps: []string{"DBOSClient.listWorkflows", "aStep"},
+		},
+	}
+	for name, fc := range fromCases {
+		t.Run(name, func(t *testing.T) {
+			targets := newTargets(t)
+			call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+				rebuilt, cancel := fc.rebuild(ctx, remote)
+				defer cancel()
+				listed, err := ListWorkflows(rebuilt, WithFilterWorkflowIDs(t.WorkflowID))
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprint(len(listed)), aStep(ctx)
+			}
+			result, steps, workflowID := runCalling(t, targets)
+			assert.Equal(t, "1", result)
+			assert.Equal(t, fc.steps, stepNames(steps))
+			assert.Equal(t, rangeIDs(len(fc.steps)), stepIDs(steps))
+			assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+		})
+	}
+
+	t.Run("FromAStepContextFollowsTheStepRules", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			return RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+				inStep := From(remote.(Context), stepCtx)
+				_, backfillErr := BackfillSchedule(inStep, t.Schedule, time.Now().Add(-time.Hour), time.Now())
+				_, triggerErr := TriggerSchedule[string](inStep, t.Schedule)
+				return fmt.Sprintf("%v|%v", backfillErr, triggerErr), nil
+			}, WithStepName("inStep"))
+		}
+		result, steps, _ := runCalling(t, targets)
+		assert.Equal(t, "DBOS.BackfillSchedule cannot be called from within a workflow|DBOS.TriggerSchedule cannot be called from within a workflow", result)
+		assert.Equal(t, []string{"inStep"}, stepNames(steps))
 	})
 
 	t.Run("RecordedOnTheWorkflowDatabaseRunOnTheClients", func(t *testing.T) {
