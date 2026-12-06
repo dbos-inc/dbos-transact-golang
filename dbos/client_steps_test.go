@@ -2,6 +2,7 @@ package dbos
 
 import (
 	"context"
+	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -658,6 +659,39 @@ func TestClientSteps(t *testing.T) {
 		assert.Equal(t, []string{"DBOSClient.getEvent", "DBOSClient.getEvent", "DBOSClient.readStream"}, names[len(names)-3:])
 		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
 		assert.Equal(t, result, replayAll[string](t, serverCtx, workflowID))
+	})
+
+	t.Run("GetEventRecordsUnderAGobHost", func(t *testing.T) {
+		url := secondDatabaseURL(t)
+		gobCtx, err := NewContext(context.Background(), Config{DatabaseURL: url, AppName: "test-app", Serializer: NewGobSerializer()})
+		require.NoError(t, err)
+		t.Cleanup(func() { Shutdown(gobCtx, 30*time.Second) })
+		gobClient, err := NewClient(context.Background(), ClientConfig{DatabaseURL: url, AppName: "test-app"})
+		require.NoError(t, err)
+		t.Cleanup(func() { gobClient.Shutdown(gobClient, 30*time.Second) })
+		readsOwnEvent := func(ctx Context, _ string) (string, error) {
+			self, err := GetWorkflowID(ctx)
+			if err != nil {
+				return "", err
+			}
+			if err := SetEvent(ctx, "key", "value", WithPortableSetEvent()); err != nil {
+				return "", err
+			}
+			return GetEvent[string](BindWorkflowContext(gobClient, ctx), self, "key", time.Second)
+		}
+		RegisterWorkflow(gobCtx, readsOwnEvent, WithWorkflowName("ClientStepsGobHost"))
+		require.NoError(t, Launch(gobCtx))
+
+		handle, err := RunWorkflow(gobCtx, readsOwnEvent, "")
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, "value", result)
+		steps, err := GetWorkflowSteps(gobCtx, handle.GetWorkflowID())
+		require.NoError(t, err)
+		require.NotEmpty(t, steps)
+		assert.Equal(t, "DBOSClient.getEvent", steps[len(steps)-1].StepName)
+		assert.Equal(t, result, rerunInPlace[string](t, gobCtx, handle.GetWorkflowID()))
 	})
 
 	t.Run("EnqueueRecordsAChildAndAReplayDoesNotEnqueueAgain", func(t *testing.T) {
@@ -1329,4 +1363,205 @@ func TestClientSteps(t *testing.T) {
 		assert.Equal(t, []string{"DBOSClient.listWorkflows", "aStep"}, stepNames(steps))
 		assert.Equal(t, listed, replayAll[int](t, serverCtx, handle.GetWorkflowID()))
 	})
+}
+
+// TestGobHostRecordsTheSDKsSteps runs each step the SDK records with its own types in a workflow
+// that uses the gob serializer, and reruns it in place.
+func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
+	serverCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true, serializer: NewGobSerializer()})
+	serverURL := backendDatabaseURL(t)
+	queue, err := RegisterQueue(serverCtx, "gob-host-queue")
+	require.NoError(t, err)
+
+	// Portable, so the JSON client decodes its values; a struct output lists as a map.
+	target := func(ctx Context, in string) (clientStepsPayload, error) {
+		if err := SetEvent(ctx, "key", "event:"+in); err != nil {
+			return clientStepsPayload{}, err
+		}
+		if err := WriteStream(ctx, "stream", "stream:"+in); err != nil {
+			return clientStepsPayload{}, err
+		}
+		return clientStepsPayload{Name: in, Count: 1}, CloseStream(ctx, "stream")
+	}
+	RegisterWorkflow(serverCtx, target, WithWorkflowName("GobHostTarget"), WithWorkflowPortable())
+	gob.Register(clientStepsPayload{}) // An application registers its own types, here for GetResult
+	failing := func(ctx Context, _ string) (string, error) {
+		_, err := RunAsStep(ctx, func(context.Context) (string, error) { return "", errors.New("step failed") }, WithStepName("failingStep"))
+		return "", err
+	}
+	RegisterWorkflow(serverCtx, failing, WithWorkflowName("GobHostFailing"))
+	RegisterWorkflow(serverCtx, func(ctx Context, _ string) (string, error) { return "", nil }, WithWorkflowName("GobHostScheduled"))
+
+	type gobHostTargets struct{ target, failed, queue, schedule string }
+	var client Client
+	var targets gobHostTargets
+	var call func(ctx Context, remote Client) (string, error)
+	calling := func(ctx Context, _ string) (string, error) {
+		result, err := call(ctx, BindWorkflowContext(client, ctx))
+		if err != nil {
+			return "error: " + err.Error(), nil
+		}
+		return result, nil
+	}
+	RegisterWorkflow(serverCtx, calling, WithWorkflowName("GobHostCalling"))
+	require.NoError(t, Launch(serverCtx))
+
+	client, err = NewClient(context.Background(), ClientConfig{DatabaseURL: serverURL, AppName: "test-app"})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+
+	targetHandle, err := RunWorkflow(serverCtx, target, "t", WithWorkflowAttributes(map[string]any{"team": "a", "tags": []any{"x"}}))
+	require.NoError(t, err)
+	_, err = targetHandle.GetResult()
+	require.NoError(t, err)
+	failedHandle, err := RunWorkflow(serverCtx, failing, "")
+	require.NoError(t, err)
+	_, err = failedHandle.GetResult()
+	require.Error(t, err)
+	targets = gobHostTargets{target: targetHandle.GetWorkflowID(), failed: failedHandle.GetWorkflowID(), queue: queue.GetName(), schedule: "gob-host-schedule"}
+	require.NoError(t, CreateSchedule(client, ScheduleSpec{ScheduleName: targets.schedule, WorkflowName: "GobHostScheduled", Schedule: "0 0 0 1 1 *"}))
+
+	statuses := func(listed []WorkflowStatus, err error) (string, error) {
+		result := ""
+		for _, w := range listed {
+			result += fmt.Sprintf("%s:%v:%T:%v:%T:%v;", w.Status, w.Output, w.Output, w.Error, w.Error, w.Attributes)
+		}
+		return result, err
+	}
+	steps := func(listed []StepInfo, err error) (string, error) {
+		result := ""
+		for _, s := range listed {
+			result += fmt.Sprintf("%d:%s:%v:%T:%v:%T;", s.StepID, s.StepName, s.Output, s.Output, s.Error, s.Error)
+		}
+		return result, err
+	}
+	asJSON := func(v any, err error) (string, error) {
+		if err != nil {
+			return "", err
+		}
+		encoded, err := json.Marshal(v)
+		return string(encoded), err
+	}
+	cases := map[string]func(ctx Context, remote Client) (string, error){
+		"client enqueue and getResult": func(_ Context, remote Client) (string, error) {
+			handle, err := Enqueue[clientStepsPayload](remote, targets.queue, "GobHostTarget", "in", WithEnqueuePortableWorkflow())
+			if err != nil {
+				return "", err
+			}
+			result, err := handle.GetResult()
+			return fmt.Sprintf("%+v", result), err
+		},
+		"client getStatus": func(_ Context, remote Client) (string, error) {
+			handle, err := RetrieveWorkflow[clientStepsPayload](remote, targets.target)
+			if err != nil {
+				return "", err
+			}
+			status, err := handle.GetStatus()
+			return statuses([]WorkflowStatus{status}, err)
+		},
+		"client send": func(_ Context, remote Client) (string, error) {
+			return "sent", Send(remote, targets.target, "hello", "topic")
+		},
+		"client getEvent": func(_ Context, remote Client) (string, error) {
+			return GetEvent[string](remote, targets.target, "key", 10*time.Second)
+		},
+		"client getEvent that times out": func(_ Context, remote Client) (string, error) {
+			return GetEvent[string](remote, targets.target, "no-such-key", 10*time.Millisecond)
+		},
+		"client readStream": func(_ Context, remote Client) (string, error) {
+			values, closed, err := ReadStream[string](remote, targets.target, "stream")
+			return fmt.Sprintf("%v|%t", values, closed), err
+		},
+		"client listWorkflows": func(_ Context, remote Client) (string, error) {
+			return statuses(ListWorkflows(remote, WithFilterWorkflowIDs(targets.target, targets.failed), WithFilterSortDesc(), WithFilterLoadOutput(true)))
+		},
+		"client getWorkflowAggregates": func(_ Context, remote Client) (string, error) {
+			return asJSON(GetWorkflowAggregates(remote, GetWorkflowAggregatesInput{GroupByName: true, SelectCount: true, WorkflowIDs: []string{targets.target}}))
+		},
+		"client getStepAggregates": func(_ Context, remote Client) (string, error) {
+			return asJSON(GetStepAggregates(remote, GetStepAggregatesInput{GroupByFunctionName: true, SelectCount: true, WorkflowIDPrefix: []string{targets.target}}))
+		},
+		"client cancelWorkflow": func(_ Context, remote Client) (string, error) {
+			return "cancelled", CancelWorkflow(remote, targets.failed)
+		},
+		"client forkWorkflows": func(_ Context, remote Client) (string, error) {
+			handles, err := ForkWorkflows[clientStepsPayload](remote, ForkWorkflowsInput{Workflows: []ForkWorkflowSpec{{OriginalWorkflowID: targets.target, StartStep: 1}}})
+			return fmt.Sprint(len(handles)), err
+		},
+		"client registerQueue": func(_ Context, remote Client) (string, error) {
+			q, err := RegisterQueue(remote, targets.queue+"-registered", WithGlobalConcurrency(3))
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("%s:%d", q.GetName(), *q.GetGlobalConcurrency()), nil
+		},
+		"client retrieveQueue": func(_ Context, remote Client) (string, error) {
+			q, err := RetrieveQueue(remote, targets.queue)
+			if err != nil {
+				return "", err
+			}
+			return q.GetName(), nil
+		},
+		"client listQueues": func(_ Context, remote Client) (string, error) {
+			queues, err := ListQueues(remote)
+			return fmt.Sprint(len(queues) > 0), err
+		},
+		"client listSchedules": func(_ Context, remote Client) (string, error) {
+			schedules, err := ListSchedules(remote, WithScheduleNames(targets.schedule))
+			return fmt.Sprint(len(schedules)), err
+		},
+		"client application versions": func(_ Context, remote Client) (string, error) {
+			versions, err := ListApplicationVersions(remote)
+			if err != nil {
+				return "", err
+			}
+			latest, err := GetLatestApplicationVersion(remote)
+			return fmt.Sprintf("%t|%s", len(versions) > 0, latest.Name), err
+		},
+		"client renameApplication": func(_ Context, remote Client) (string, error) {
+			return asJSON(RenameApplication(remote, RenameApplicationInput{OldName: "gob-host-old-app", NewName: "gob-host-app"}))
+		},
+		"listWorkflows": func(ctx Context, _ Client) (string, error) {
+			return statuses(ListWorkflows(ctx, WithFilterWorkflowIDs(targets.target, targets.failed), WithFilterSortDesc()))
+		},
+		"getWorkflowSteps": func(ctx Context, _ Client) (string, error) {
+			return steps(GetWorkflowSteps(ctx, targets.target))
+		},
+		"getWorkflowSteps with a failed step": func(ctx Context, _ Client) (string, error) {
+			return steps(GetWorkflowSteps(ctx, targets.failed))
+		},
+		"getStatus": func(ctx Context, _ Client) (string, error) {
+			handle, err := RetrieveWorkflow[clientStepsPayload](ctx, targets.target)
+			if err != nil {
+				return "", err
+			}
+			status, err := handle.GetStatus()
+			return statuses([]WorkflowStatus{status}, err)
+		},
+		"getWorkflowAggregates": func(ctx Context, _ Client) (string, error) {
+			return asJSON(GetWorkflowAggregates(ctx, GetWorkflowAggregatesInput{GroupByName: true, SelectCount: true, WorkflowIDs: []string{targets.target}}))
+		},
+		"getStepAggregates": func(ctx Context, _ Client) (string, error) {
+			return asJSON(GetStepAggregates(ctx, GetStepAggregatesInput{GroupByFunctionName: true, SelectCount: true, WorkflowIDPrefix: []string{targets.target}}))
+		},
+		"listSchedules": func(ctx Context, _ Client) (string, error) {
+			schedules, err := ListSchedules(ctx, WithScheduleNames(targets.schedule))
+			return fmt.Sprint(len(schedules)), err
+		},
+	}
+	for name, run := range cases {
+		t.Run(name, func(t *testing.T) {
+			call = run
+			handle, err := RunWorkflow(serverCtx, calling, name)
+			require.NoError(t, err)
+			result, err := handle.GetResult()
+			require.NoError(t, err)
+			if strings.HasSuffix(name, "times out") {
+				assert.Contains(t, result, "no-such-key")
+			} else {
+				assert.NotContains(t, result, "error:")
+			}
+			assert.Equal(t, result, rerunInPlace[string](t, serverCtx, handle.GetWorkflowID()))
+		})
+	}
 }

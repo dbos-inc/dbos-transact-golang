@@ -4552,6 +4552,11 @@ func (r *getEventResult) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// GobEncode and GobDecode reuse the JSON form, so a host with the gob serializer can record the value.
+func (r *getEventResult) GobEncode() ([]byte, error) { return r.MarshalJSON() }
+
+func (r *getEventResult) GobDecode(b []byte) error { return r.UnmarshalJSON(b) }
+
 func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout time.Duration) (any, error) {
 	if host, client := c.boundWorkflow(); host != nil {
 		result, err := clientStep(host, "getEvent", func() (*getEventResult, error) {
@@ -5033,6 +5038,11 @@ type streamEntryWithSerialization struct {
 func (e streamEntryWithSerialization) MarshalJSON() ([]byte, error) {
 	return json.Marshal(storedValueJSON{Value: &e.value, Serialization: e.serialization})
 }
+
+// GobEncode and GobDecode reuse the JSON form, so a host with the gob serializer can record the value.
+func (e streamEntryWithSerialization) GobEncode() ([]byte, error) { return e.MarshalJSON() }
+
+func (e *streamEntryWithSerialization) GobDecode(b []byte) error { return e.UnmarshalJSON(b) }
 
 func (e *streamEntryWithSerialization) UnmarshalJSON(b []byte) error {
 	var stored storedValueJSON

@@ -4592,6 +4592,11 @@ func (r StepRow) MarshalJSON() ([]byte, error) {
 	}{alias: alias(r), Error: stored})
 }
 
+// GobEncode and GobDecode reuse the JSON form, which carries Error as its stored string.
+func (r StepRow) GobEncode() ([]byte, error) { return r.MarshalJSON() }
+
+func (r *StepRow) GobDecode(b []byte) error { return r.UnmarshalJSON(b) }
+
 // UnmarshalJSON decodes the shape produced by MarshalJSON.
 func (r *StepRow) UnmarshalJSON(b []byte) error {
 	type alias StepRow

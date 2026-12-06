@@ -24,6 +24,7 @@ TestFork
 TestGlobalConcurrency
 TestGoToGoErrorTypePreservation
 TestGobDebounceInsideWorkflow
+TestGobHostRecordsTheSDKsSteps
 TestLaunchFailureCleansUpStartedComponents
 TestListWorkflows
 TestLogger
