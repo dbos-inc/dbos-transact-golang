@@ -1592,6 +1592,32 @@ func TestGetWorkflowSteps(t *testing.T) {
 	}
 	RegisterWorkflow(serverCtx, testWorkflow, WithWorkflowName("TestWorkflow"))
 
+	// A workflow with a step that has an output and a step that failed
+	listedFailure := &Error{Message: "listed failure", Code: ErrorCodeQueueNotFound}
+	failingTarget := func(ctx Context, _ string) (string, error) {
+		if _, err := RunAsStep(ctx, func(context.Context) (string, error) { return "abc", nil }, WithStepName("OutputStep")); err != nil {
+			return "", err
+		}
+		_, err := RunAsStep(ctx, func(context.Context) (string, error) { return "", listedFailure }, WithStepName("FailingStep"))
+		return "", err
+	}
+	RegisterWorkflow(serverCtx, failingTarget, WithWorkflowName("ListedFailingTarget"))
+
+	// A workflow that lists another's steps from its body, keeping each run's listing
+	var listingMu sync.Mutex
+	var listings [][]StepInfo
+	listingWorkflow := func(ctx Context, targetID string) (string, error) {
+		steps, err := GetWorkflowSteps(ctx, targetID)
+		if err != nil {
+			return "", err
+		}
+		listingMu.Lock()
+		listings = append(listings, steps)
+		listingMu.Unlock()
+		return fmt.Sprint(len(steps)), nil
+	}
+	RegisterWorkflow(serverCtx, listingWorkflow, WithWorkflowName("StepsListingWorkflow"))
+
 	// Launch server
 	err = Launch(serverCtx)
 	require.NoError(t, err)
@@ -1640,6 +1666,65 @@ func TestGetWorkflowSteps(t *testing.T) {
 
 	// Verify all queue entries are cleaned up
 	require.True(t, queueEntriesAreCleanedUp(serverCtx), "expected queue entries to be cleaned up after get workflow steps test")
+
+	t.Run("AListingInAWorkflowReplays", func(t *testing.T) {
+		target, err := RunWorkflow(serverCtx, failingTarget, "")
+		require.NoError(t, err)
+		_, err = target.GetResult()
+		require.Error(t, err)
+		handle, err := RunWorkflow(serverCtx, listingWorkflow, target.GetWorkflowID())
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, "2", result)
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, handle.GetWorkflowID()))
+
+		listingMu.Lock()
+		defer listingMu.Unlock()
+		require.Len(t, listings, 2, "the first run and the replay")
+		first, replayed := listings[0], listings[1]
+		for _, steps := range listings {
+			assert.Equal(t, []string{"OutputStep", "FailingStep"}, stepNames(steps))
+			assert.Equal(t, []int{0, 1}, stepIDs(steps))
+		}
+		for i := range first {
+			assert.Equal(t, first[i].Output, replayed[i].Output)
+			assert.Equal(t, fmt.Sprintf("%T", first[i].Output), fmt.Sprintf("%T", replayed[i].Output))
+			assert.Equal(t, first[i].Error, replayed[i].Error)
+		}
+		require.Error(t, first[1].Error)
+		require.Error(t, replayed[1].Error)
+		assert.Equal(t, first[1].Error.Error(), replayed[1].Error.Error())
+		assert.Contains(t, replayed[1].Error.Error(), "listed failure")
+		var firstAs, replayedAs *Error
+		require.True(t, errors.As(first[1].Error, &firstAs))
+		require.True(t, errors.As(replayed[1].Error, &replayedAs))
+		assert.Equal(t, firstAs, replayedAs)
+		sameCode := &Error{Code: ErrorCodeQueueNotFound}
+		assert.True(t, errors.Is(first[1].Error, sameCode))
+		assert.True(t, errors.Is(replayed[1].Error, sameCode))
+	})
+
+	t.Run("AnEarlierRecordWithoutErrorsDecodes", func(t *testing.T) {
+		// A DBOS.getWorkflowSteps output as recorded before StepRow had JSON methods
+		old := `[{"function_id":0,"function_name":"OutputStep","output":"\"abc\"","started_at":"2026-12-01T10:00:00Z","completed_at":"2026-12-01T10:00:01Z","serialization":"DBOS_JSON"},` +
+			`{"function_id":1,"function_name":"ChildStep","child_workflow_id":"child-1","started_at":"2026-12-01T10:00:00Z","completed_at":"2026-12-01T10:00:01Z"}]`
+		started := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		output := `"abc"`
+		want := []sysdb.StepRow{
+			{StepID: 0, StepName: "OutputStep", Output: &output, StartedAt: started, CompletedAt: started.Add(time.Second), Serialization: "DBOS_JSON"},
+			{StepID: 1, StepName: "ChildStep", ChildWorkflowID: "child-1", StartedAt: started, CompletedAt: started.Add(time.Second)},
+		}
+		// Native JSON records are base64; a portable workflow's are the JSON itself
+		stored := map[string]string{"DBOS_JSON": base64.StdEncoding.EncodeToString([]byte(old)), PortableSerializerName: old}
+		for serialization, record := range stored {
+			decoder, err := resolveDecoder[[]sysdb.StepRow](serialization, nil)
+			require.NoError(t, err)
+			rows, err := decoder.Decode(&record)
+			require.NoError(t, err, serialization)
+			assert.Equal(t, want, rows, serialization)
+		}
+	})
 }
 
 // clientReadStreamFunc is a function type that reads from a stream using a client and returns values, closed status, and error

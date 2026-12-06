@@ -6960,7 +6960,9 @@ func WithStepsOffset(offset int) GetWorkflowStepsOption {
 
 func (c *dbosContext) GetWorkflowSteps(_ Client, workflowID string, opts ...GetWorkflowStepsOption) ([]StepInfo, error) {
 	if host, client := c.boundWorkflow(); host != nil {
-		return getWorkflowStepsAsStep(host, client, workflowID, opts)
+		return clientStep(host, "listWorkflowSteps", func() ([]StepInfo, error) {
+			return client.GetWorkflowSteps(client, workflowID, opts...)
+		})
 	}
 	options := models.GetWorkflowStepsInput{}
 	for _, opt := range opts {

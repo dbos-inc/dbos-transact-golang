@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 )
 
@@ -457,6 +458,8 @@ func init() {
 	// Register the bounce step's checkpointed output: it is an internal type users
 	// cannot register, and Debounce inside a workflow records it as a step result.
 	gob.Register(&sysdb.DebounceResult{})
+	models.StepErrorCodec.Encode = func(err error) string { return serializeWorkflowError(nil, err, "") }
+	models.StepErrorCodec.Decode = func(stored string) error { return deserializeWorkflowError(&stored) }
 }
 
 // portableFromDBOSError projects a DBOS *Error into the cross-language envelope,

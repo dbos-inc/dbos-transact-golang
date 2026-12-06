@@ -146,7 +146,9 @@ func TestClientSteps(t *testing.T) {
 	RegisterWorkflow(serverCtx, targetWorkflow, WithWorkflowName("ClientStepsTarget"))
 
 	failedWorkflow := func(ctx Context, _ string) (string, error) {
-		_, err := RunAsStep(ctx, func(context.Context) (string, error) { return "", errors.New("step failed") }, WithStepName("failingStep"))
+		_, err := RunAsStep(ctx, func(context.Context) (string, error) {
+			return "", &Error{Message: "step failed", Code: ErrorCodeQueueNotFound}
+		}, WithStepName("failingStep"))
 		return "", err
 	}
 	RegisterWorkflow(serverCtx, failedWorkflow, WithWorkflowName("ClientStepsFailed"))
@@ -459,7 +461,9 @@ func TestClientSteps(t *testing.T) {
 				}
 				result := ""
 				for _, s := range steps {
-					result += fmt.Sprintf("%d:%s:%v;", s.StepID, s.StepName, s.Error)
+					var dbosErr *Error
+					isCode := errors.Is(s.Error, &Error{Code: ErrorCodeQueueNotFound})
+					result += fmt.Sprintf("%d:%s:%v:%T:%v:%v;", s.StepID, s.StepName, s.Error, s.Error, errors.As(s.Error, &dbosErr), isCode)
 				}
 				return result, nil
 			},

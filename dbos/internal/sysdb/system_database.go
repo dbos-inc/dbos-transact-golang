@@ -4578,6 +4578,37 @@ type StepRow struct {
 	Serialization   string    `json:"serialization,omitempty"`     // The serialization format used for this step
 }
 
+// MarshalJSON records Error as its stored string: encoding/json cannot decode into the Error interface field.
+func (r StepRow) MarshalJSON() ([]byte, error) {
+	type alias StepRow
+	var stored *string
+	if r.Error != nil {
+		s := r.Error.Error()
+		stored = &s
+	}
+	return json.Marshal(struct {
+		alias
+		Error *string `json:"error,omitempty"`
+	}{alias: alias(r), Error: stored})
+}
+
+// UnmarshalJSON decodes the shape produced by MarshalJSON.
+func (r *StepRow) UnmarshalJSON(b []byte) error {
+	type alias StepRow
+	aux := struct {
+		*alias
+		Error *string `json:"error"`
+	}{alias: (*alias)(r)}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	r.Error = nil
+	if aux.Error != nil {
+		r.Error = errors.New(*aux.Error)
+	}
+	return nil
+}
+
 type GetWorkflowStepsInput struct {
 	WorkflowID string
 	LoadOutput bool
