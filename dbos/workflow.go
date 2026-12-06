@@ -5606,6 +5606,11 @@ func WithCancelChildren() CancelWorkflowOption {
 }
 
 func (c *dbosContext) CancelWorkflow(_ Client, workflowID string, opts ...CancelWorkflowOption) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "cancelWorkflow", func() error {
+			return client.CancelWorkflow(client, workflowID, opts...)
+		})
+	}
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && workflowState != nil
 	var found []string
@@ -5674,6 +5679,11 @@ func WithMergeAttributes() SetWorkflowAttributesOption {
 }
 
 func (c *dbosContext) SetWorkflowAttributes(_ Client, workflowID string, attributes map[string]any, opts ...SetWorkflowAttributesOption) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "updateWorkflowAttributes", func() error {
+			return client.SetWorkflowAttributes(client, workflowID, attributes, opts...)
+		})
+	}
 	params := models.SetWorkflowAttributesInput{}
 	for _, opt := range opts {
 		opt(&params)
@@ -5731,6 +5741,11 @@ func SetWorkflowAttributes(ctx Client, workflowID string, attributes map[string]
 }
 
 func (c *dbosContext) CancelWorkflows(_ Client, workflowIDs []string, opts ...CancelWorkflowOption) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "cancelWorkflows", func() error {
+			return client.CancelWorkflows(client, workflowIDs, opts...)
+		})
+	}
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && workflowState != nil
 	cwo := models.CancelWorkflowInput{}
@@ -5811,6 +5826,11 @@ func resolveDelayUntil(opts []SetWorkflowDelayOption) (time.Time, error) {
 }
 
 func (c *dbosContext) SetWorkflowDelay(_ Client, workflowID string, opts ...SetWorkflowDelayOption) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "setWorkflowDelay", func() error {
+			return client.SetWorkflowDelay(client, workflowID, opts...)
+		})
+	}
 	delayUntil, err := resolveDelayUntil(opts)
 	if err != nil {
 		return err
@@ -5847,6 +5867,11 @@ func SetWorkflowDelay(ctx Client, workflowID string, opts ...SetWorkflowDelayOpt
 }
 
 func (c *dbosContext) DeleteWorkflows(_ Client, workflowIDs []string, opts ...DeleteWorkflowOption) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "deleteWorkflows", func() error {
+			return client.DeleteWorkflows(client, workflowIDs, opts...)
+		})
+	}
 	// Process options
 	params := &deleteWorkflowOptions{}
 	for _, opt := range opts {
@@ -5927,6 +5952,11 @@ func WithResumeQueue(queueName string) ResumeWorkflowOption {
 }
 
 func (c *dbosContext) ResumeWorkflow(_ Client, workflowID string, opts ...ResumeWorkflowOption) (WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.clientHandleStep(host, "resumeWorkflow", func() (WorkflowHandle[any], error) {
+			return client.ResumeWorkflow(client, workflowID, opts...)
+		})
+	}
 	handles, err := c.ResumeWorkflows(c, []string{workflowID}, opts...)
 	if err != nil {
 		return nil, err
@@ -5938,6 +5968,11 @@ func (c *dbosContext) ResumeWorkflow(_ Client, workflowID string, opts ...Resume
 }
 
 func (c *dbosContext) ResumeWorkflows(_ Client, workflowIDs []string, opts ...ResumeWorkflowOption) ([]WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.clientHandlesStep(host, "resumeWorkflows", func() ([]WorkflowHandle[any], error) {
+			return client.ResumeWorkflows(client, workflowIDs, opts...)
+		})
+	}
 	params := &models.ResumeWorkflowInput{}
 	for _, opt := range opts {
 		opt(params)
@@ -6092,6 +6127,11 @@ func WithRewindStartStep(startStep uint) RewindWorkflowOption {
 }
 
 func (c *dbosContext) RewindWorkflow(_ Client, workflowID string, opts ...RewindWorkflowOption) (WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.clientHandleStep(host, "rewindWorkflow", func() (WorkflowHandle[any], error) {
+			return client.RewindWorkflow(client, workflowID, opts...)
+		})
+	}
 	if workflowID == "" {
 		return nil, models.NewInvalidOptionError("workflowID is required")
 	}
@@ -6259,6 +6299,11 @@ type ForkWorkflowsInput struct {
 }
 
 func (c *dbosContext) ForkWorkflow(_ Client, input ForkWorkflowInput) (WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.clientHandleStep(host, "forkWorkflow", func() (WorkflowHandle[any], error) {
+			return client.ForkWorkflow(client, input)
+		})
+	}
 	handles, err := c.ForkWorkflows(c, ForkWorkflowsInput{
 		Workflows: []ForkWorkflowSpec{{
 			OriginalWorkflowID: input.OriginalWorkflowID,
@@ -6278,6 +6323,11 @@ func (c *dbosContext) ForkWorkflow(_ Client, input ForkWorkflowInput) (WorkflowH
 }
 
 func (c *dbosContext) ForkWorkflows(_ Client, input ForkWorkflowsInput) ([]WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.clientHandlesStep(host, "forkWorkflows", func() ([]WorkflowHandle[any], error) {
+			return client.ForkWorkflows(client, input)
+		})
+	}
 	if len(input.Workflows) == 0 {
 		return nil, models.NewInvalidOptionError("at least one workflow to fork is required")
 	}
@@ -6692,6 +6742,11 @@ func WithFilterApplicationName(applicationName ...string) ListWorkflowsOption {
 }
 
 func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]WorkflowStatus, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "listWorkflows", func() ([]WorkflowStatus, error) {
+			return client.ListWorkflows(client, opts...)
+		})
+	}
 	// Initialize parameters with defaults
 	loadInput := true
 	loadOutput := true
@@ -6904,6 +6959,9 @@ func WithStepsOffset(offset int) GetWorkflowStepsOption {
 }
 
 func (c *dbosContext) GetWorkflowSteps(_ Client, workflowID string, opts ...GetWorkflowStepsOption) ([]StepInfo, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return getWorkflowStepsAsStep(host, client, workflowID, opts)
+	}
 	options := models.GetWorkflowStepsInput{}
 	for _, opt := range opts {
 		opt(&options)
@@ -6996,6 +7054,11 @@ func GetWorkflowSteps(ctx Client, workflowID string, opts ...GetWorkflowStepsOpt
 }
 
 func (c *dbosContext) GetWorkflowAggregates(_ Client, input GetWorkflowAggregatesInput) ([]WorkflowAggregateRow, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "getWorkflowAggregates", func() ([]WorkflowAggregateRow, error) {
+			return client.GetWorkflowAggregates(client, input)
+		})
+	}
 	if input.TimeBucketSize < 0 {
 		return nil, errors.New("TimeBucketSize must be >= 0")
 	}
@@ -7086,6 +7149,11 @@ func GetWorkflowAggregates(ctx Client, input GetWorkflowAggregatesInput) ([]Work
 }
 
 func (c *dbosContext) GetStepAggregates(_ Client, input GetStepAggregatesInput) ([]StepAggregateRow, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "getStepAggregates", func() ([]StepAggregateRow, error) {
+			return client.GetStepAggregates(client, input)
+		})
+	}
 	if input.TimeBucketSize < 0 {
 		return nil, errors.New("TimeBucketSize must be >= 0")
 	}

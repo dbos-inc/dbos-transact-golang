@@ -344,6 +344,138 @@ func TestClientSteps(t *testing.T) {
 				return fmt.Sprintf("%v|%t", values, closed), err
 			},
 		},
+		"cancelWorkflow": {
+			steps: []string{"DBOSClient.cancelWorkflow"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(CancelWorkflow(remote, t.WorkflowID))
+			},
+		},
+		"cancelWorkflow of a missing workflow": {
+			steps: []string{"DBOSClient.cancelWorkflow"},
+			err:   "client-steps-no-such-workflow",
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(CancelWorkflow(remote, "client-steps-no-such-workflow"))
+			},
+		},
+		"cancelWorkflows": {
+			steps: []string{"DBOSClient.cancelWorkflows"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(CancelWorkflows(remote, []string{t.WorkflowID}))
+			},
+		},
+		"deleteWorkflows": {
+			steps: []string{"DBOSClient.deleteWorkflows"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(DeleteWorkflows(remote, []string{t.WorkflowID}))
+			},
+		},
+		"resumeWorkflow": {
+			steps: []string{"DBOSClient.resumeWorkflow", "DBOSClient.getResult"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				handle, err := ResumeWorkflow[string](remote, t.WorkflowID)
+				if err != nil {
+					return "", err
+				}
+				result, err := handle.GetResult()
+				return handle.GetWorkflowID() + "|" + result, err
+			},
+		},
+		"resumeWorkflows": {
+			steps: []string{"DBOSClient.resumeWorkflows"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				handles, err := ResumeWorkflows[string](remote, []string{t.WorkflowID})
+				if err != nil || len(handles) != 1 {
+					return "", err
+				}
+				return handles[0].GetWorkflowID(), nil
+			},
+		},
+		"rewindWorkflow": {
+			steps: []string{"DBOSClient.rewindWorkflow"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return handleID(RewindWorkflow[string](remote, t.WorkflowID))
+			},
+		},
+		"forkWorkflow": {
+			steps: []string{"DBOSClient.forkWorkflow", "DBOSClient.getResult"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				handle, err := ForkWorkflow[string](remote, ForkWorkflowInput{OriginalWorkflowID: t.WorkflowID, StartStep: 1})
+				if err != nil {
+					return "", err
+				}
+				result, err := handle.GetResult()
+				return handle.GetWorkflowID() + "|" + result, err
+			},
+		},
+		"forkWorkflows": {
+			steps: []string{"DBOSClient.forkWorkflows"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				handles, err := ForkWorkflows[string](remote, ForkWorkflowsInput{Workflows: []ForkWorkflowSpec{{OriginalWorkflowID: t.WorkflowID, StartStep: 1}}})
+				if err != nil || len(handles) != 1 {
+					return "", err
+				}
+				return handles[0].GetWorkflowID(), nil
+			},
+		},
+		"updateWorkflowAttributes": {
+			steps: []string{"DBOSClient.updateWorkflowAttributes"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(SetWorkflowAttributes(remote, t.WorkflowID, map[string]any{"seen": true}))
+			},
+		},
+		"setWorkflowDelay": {
+			steps: []string{"DBOSClient.setWorkflowDelay"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(SetWorkflowDelay(remote, t.WorkflowID, WithDelayDuration(time.Second)))
+			},
+		},
+		"listWorkflows": {
+			steps: []string{"DBOSClient.listWorkflows"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				listed, err := ListWorkflows(remote, WithFilterWorkflowIDs(t.WorkflowID, t.FailedID), WithFilterSortDesc())
+				if err != nil {
+					return "", err
+				}
+				result := ""
+				for _, w := range listed {
+					result += fmt.Sprintf("%s:%s:%v;", w.ID, w.Status, w.Error)
+				}
+				return result, nil
+			},
+		},
+		"listWorkflows through the method": {
+			steps: []string{"DBOSClient.listWorkflows"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				listed, err := remote.ListWorkflows(remote, WithFilterWorkflowIDs(t.WorkflowID))
+				return fmt.Sprint(len(listed)), err
+			},
+		},
+		"listWorkflowSteps": {
+			steps: []string{"DBOSClient.listWorkflowSteps"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				steps, err := GetWorkflowSteps(remote, t.FailedID)
+				if err != nil {
+					return "", err
+				}
+				result := ""
+				for _, s := range steps {
+					result += fmt.Sprintf("%d:%s:%v;", s.StepID, s.StepName, s.Error)
+				}
+				return result, nil
+			},
+		},
+		"getWorkflowAggregates": {
+			steps: []string{"DBOSClient.getWorkflowAggregates"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return asResult(GetWorkflowAggregates(remote, GetWorkflowAggregatesInput{GroupByName: true, SelectCount: true, WorkflowIDs: []string{t.WorkflowID}}))
+			},
+		},
+		"getStepAggregates": {
+			steps: []string{"DBOSClient.getStepAggregates"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return asResult(GetStepAggregates(remote, GetStepAggregatesInput{GroupByFunctionName: true, SelectCount: true, WorkflowIDPrefix: []string{t.WorkflowID}}))
+			},
+		},
 	}
 
 	for name, c := range cases {
@@ -451,6 +583,22 @@ func TestClientSteps(t *testing.T) {
 		_, err = Enqueue[string](client, targets.Queue, "ClientStepsTarget", "rerun",
 			WithEnqueueWorkflowID(childID), WithEnqueueWorkflowIDReusePolicy(WorkflowIDReusePolicyReject))
 		assert.ErrorIs(t, err, ErrWorkflowIDInUse)
+	})
+
+	t.Run("AReplayMakesNoCall", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			listed, err := ListWorkflows(remote, WithFilterName("ClientStepsTarget"))
+			return fmt.Sprint(len(listed)), err
+		}
+		result, steps, workflowID := runCalling(t, targets)
+		assert.Equal(t, []string{"DBOSClient.listWorkflows"}, stepNames(steps))
+
+		// Another workflow now matches, but a replay returns the recorded listing.
+		_, err := RunWorkflow(serverCtx, targetWorkflow, "another")
+		require.NoError(t, err)
+		assert.Equal(t, result, replayAll[string](t, serverCtx, workflowID))
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
 	})
 
 	t.Run("NotAStepOutsideAWorkflowBody", func(t *testing.T) {

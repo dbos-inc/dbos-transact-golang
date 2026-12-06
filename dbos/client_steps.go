@@ -240,6 +240,37 @@ func getEventAsStep(host *dbosContext, client Client, targetWorkflowID, key stri
 	}
 }
 
+// clientStepInfoRecord records a StepInfo's error in its stored encoding: JSON cannot decode an error interface.
+type clientStepInfoRecord struct {
+	StepInfo
+	Error string `json:"error,omitempty"`
+}
+
+// getWorkflowStepsAsStep lists a workflow's steps through client as a step of host.
+func getWorkflowStepsAsStep(host *dbosContext, client Client, workflowID string, opts []GetWorkflowStepsOption) ([]StepInfo, error) {
+	records, err := clientStep(host, "listWorkflowSteps", func() ([]clientStepInfoRecord, error) {
+		steps, err := client.GetWorkflowSteps(client, workflowID, opts...)
+		if err != nil || steps == nil {
+			return nil, err
+		}
+		records := make([]clientStepInfoRecord, len(steps))
+		for i, step := range steps {
+			records[i] = clientStepInfoRecord{StepInfo: step, Error: serializeWorkflowError(nil, step.Error, "")}
+			records[i].StepInfo.Error = nil
+		}
+		return records, nil
+	})
+	if err != nil || records == nil {
+		return nil, err
+	}
+	steps := make([]StepInfo, len(records))
+	for i, record := range records {
+		steps[i] = record.StepInfo
+		steps[i].Error = deserializeWorkflowError(&record.Error)
+	}
+	return steps, nil
+}
+
 // clientStreamRecord is what a client step records of a stream read.
 type clientStreamRecord struct {
 	Values []clientStreamEntry `json:"values"`
