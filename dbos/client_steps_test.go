@@ -45,14 +45,6 @@ func mapKeys(m map[string]any) []string {
 	return keys
 }
 
-func rangeIDs(n int) []int {
-	ids := make([]int, n)
-	for i := range ids {
-		ids[i] = i
-	}
-	return ids
-}
-
 // replayAll forks a workflow past its last step, so the fork replays every recorded step.
 func replayAll[R any](t *testing.T, ctx Context, workflowID string) R {
 	t.Helper()
@@ -297,10 +289,10 @@ func TestClientSteps(t *testing.T) {
 	}
 	RegisterWorkflow(serverCtx, listingWorkflow, WithWorkflowName("ClientStepsListing"))
 
-	// borrowingWorkflow lists workflowID through borrowed, a copy bound to another workflow, rebuilt on its own body.
+	// borrowingWorkflow lists workflowID through borrowed, a copy bound to another workflow, bound again to its own body.
 	var borrowed Client
 	borrowingWorkflow := func(ctx Context, workflowID string) (string, error) {
-		listed, err := ListWorkflows(From(borrowed.(Context), ctx), WithFilterWorkflowIDs(workflowID))
+		listed, err := ListWorkflows(BindWorkflowContext(borrowed, ctx), WithFilterWorkflowIDs(workflowID))
 		if err != nil {
 			return "", err
 		}
@@ -1188,7 +1180,7 @@ func TestClientSteps(t *testing.T) {
 		targets := newTargets(t)
 		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
 			read, err := RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
-				// A copy bound in the body, rebuilt on the step's context, runs in the step.
+				// A copy bound in the body, rebuilt on the step's context, is a plain client.
 				listed, err := ListWorkflows(From(remote.(Context), stepCtx), WithFilterWorkflowIDs(t.WorkflowID))
 				if err != nil {
 					return "", err
@@ -1306,12 +1298,12 @@ func TestClientSteps(t *testing.T) {
 		assert.Zero(t, debounced[0].Timeout)
 	})
 
-	t.Run("FromABodyDerivedContextIsOneStep", func(t *testing.T) {
+	t.Run("ACopyWithATimeoutIsOneStep", func(t *testing.T) {
 		targets := newTargets(t)
 		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
-			derived, cancel := context.WithTimeout(ctx, time.Minute)
+			timed, cancel := WithTimeout(remote.(Context), time.Minute)
 			defer cancel()
-			listed, err := ListWorkflows(From(remote.(Context), derived), WithFilterWorkflowIDs(t.WorkflowID))
+			listed, err := ListWorkflows(timed, WithFilterWorkflowIDs(t.WorkflowID))
 			if err != nil {
 				return "", err
 			}
@@ -1324,44 +1316,33 @@ func TestClientSteps(t *testing.T) {
 		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
 	})
 
-	// fromCases rebuild a client with From in a workflow body and list workflows through it.
-	fromCases := map[string]struct {
-		rebuild func(ctx Context, remote Client) (Client, context.CancelFunc)
-		steps   []string
-	}{
-		"FromAnUnrelatedContextIsAPlainClient": {
-			rebuild: func(_ Context, remote Client) (Client, context.CancelFunc) {
-				return From(remote.(Context), context.Background()), func() {}
-			},
-			steps: []string{"aStep"},
+	// fromCases rebuild a client with From in a workflow body: each is a plain client, which records nothing.
+	fromCases := map[string]func(ctx Context, remote Client) (Client, context.CancelFunc){
+		"ACopyOnAnUnrelatedContext": func(_ Context, remote Client) (Client, context.CancelFunc) {
+			return From(remote.(Context), context.Background()), func() {}
 		},
-		"FromAnUnboundClientOnABodyContextIsBound": {
-			rebuild: func(ctx Context, _ Client) (Client, context.CancelFunc) {
-				derived, cancel := context.WithTimeout(ctx, time.Minute)
-				return From(client.(Context), derived), cancel
-			},
-			steps: []string{"DBOSClient.listWorkflows", "aStep"},
+		"ACopyOnABodyContext": func(ctx Context, remote Client) (Client, context.CancelFunc) {
+			derived, cancel := context.WithTimeout(ctx, time.Minute)
+			return From(remote.(Context), derived), cancel
 		},
-		"FromAnUnboundClientOnACopyContextIsBound": {
-			rebuild: func(_ Context, remote Client) (Client, context.CancelFunc) {
-				derived, cancel := context.WithTimeout(remote, time.Minute)
-				return From(client.(Context), derived), cancel
-			},
-			steps: []string{"DBOSClient.listWorkflows", "aStep"},
+		"ACopyOnACopyContext": func(_ Context, remote Client) (Client, context.CancelFunc) {
+			derived, cancel := context.WithTimeout(remote, time.Minute)
+			return From(remote.(Context), derived), cancel
 		},
-		"FromACopyDerivedContextStaysBound": {
-			rebuild: func(_ Context, remote Client) (Client, context.CancelFunc) {
-				derived, cancel := context.WithTimeout(remote, time.Minute)
-				return From(remote.(Context), derived), cancel
-			},
-			steps: []string{"DBOSClient.listWorkflows", "aStep"},
+		"AClientOnABodyContext": func(ctx Context, _ Client) (Client, context.CancelFunc) {
+			derived, cancel := context.WithTimeout(ctx, time.Minute)
+			return From(client.(Context), derived), cancel
+		},
+		"AClientOnACopyContext": func(_ Context, remote Client) (Client, context.CancelFunc) {
+			derived, cancel := context.WithTimeout(remote, time.Minute)
+			return From(client.(Context), derived), cancel
 		},
 	}
-	for name, fc := range fromCases {
-		t.Run(name, func(t *testing.T) {
+	for name, rebuild := range fromCases {
+		t.Run("FromIsAPlainClient/"+name, func(t *testing.T) {
 			targets := newTargets(t)
 			call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
-				rebuilt, cancel := fc.rebuild(ctx, remote)
+				rebuilt, cancel := rebuild(ctx, remote)
 				defer cancel()
 				listed, err := ListWorkflows(rebuilt, WithFilterWorkflowIDs(t.WorkflowID))
 				if err != nil {
@@ -1371,16 +1352,17 @@ func TestClientSteps(t *testing.T) {
 			}
 			result, steps, workflowID := runCalling(t, targets)
 			assert.Equal(t, "1", result)
-			assert.Equal(t, fc.steps, stepNames(steps))
-			assert.Equal(t, rangeIDs(len(fc.steps)), stepIDs(steps))
+			assert.Equal(t, []string{"aStep"}, stepNames(steps))
+			assert.Equal(t, []int{0}, stepIDs(steps))
 			assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
 		})
 	}
 
-	t.Run("FromAStepContextFollowsTheStepRules", func(t *testing.T) {
+	t.Run("FromAStepContextIsAPlainClient", func(t *testing.T) {
 		targets := newTargets(t)
 		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
 			return RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+				// A workflow's Context refuses both in a step; a client does not.
 				inStep := From(remote.(Context), stepCtx)
 				_, backfillErr := BackfillSchedule(inStep, t.Schedule, time.Now().Add(-time.Hour), time.Now())
 				_, triggerErr := TriggerSchedule[string](inStep, t.Schedule)
@@ -1388,7 +1370,7 @@ func TestClientSteps(t *testing.T) {
 			}, WithStepName("inStep"))
 		}
 		result, steps, _ := runCalling(t, targets)
-		assert.Equal(t, "DBOS.BackfillSchedule cannot be called from within a workflow|DBOS.TriggerSchedule cannot be called from within a workflow", result)
+		assert.Equal(t, "<nil>|<nil>", result)
 		assert.Equal(t, []string{"inStep"}, stepNames(steps))
 	})
 
@@ -1408,10 +1390,10 @@ func TestClientSteps(t *testing.T) {
 			if err != nil {
 				return "", err
 			}
-			// A copy rebuilt on a context derived from the body's is still bound to the body.
-			derived, cancel := context.WithTimeout(ctx, time.Minute)
+			// A copy with a timeout is still bound to the body.
+			timed, cancel := WithTimeout(remote.(Context), time.Minute)
 			defer cancel()
-			if err := Send(From(remote.(Context), derived), childID, "hello", "topic"); err != nil {
+			if err := Send(timed, childID, "hello", "topic"); err != nil {
 				return "", err
 			}
 			return childID, aStep(ctx)
@@ -1446,7 +1428,7 @@ func TestClientSteps(t *testing.T) {
 		assert.Equal(t, 1, messages)
 	})
 
-	t.Run("FromAClientRecordsOnTheWorkflowDatabase", func(t *testing.T) {
+	t.Run("FromAClientOfAnotherDatabaseIsAPlainClient", func(t *testing.T) {
 		otherClient, err := NewClient(context.Background(), ClientConfig{DatabaseURL: secondDatabaseURL(t), AppName: "test-app"})
 		require.NoError(t, err)
 		t.Cleanup(func() { otherClient.Shutdown(otherClient, 30*time.Second) })
@@ -1469,18 +1451,19 @@ func TestClientSteps(t *testing.T) {
 			return fmt.Sprintf("%s:%d", childID, len(listed)), aStep(ctx)
 		}
 		result, steps, workflowID := runCalling(t, clientStepTargets{Queue: otherQueue})
-		childID := workflowID + "-0"
-		assert.Equal(t, childID+":1", result)
-		assert.Equal(t, []string{"DBOSClient.enqueue", "DBOSClient.listWorkflows", "aStep"}, stepNames(steps))
-		assert.Equal(t, []int{0, 1, 2}, stepIDs(steps))
+		childID, listed, _ := strings.Cut(result, ":")
+		assert.Equal(t, "1", listed)
+		assert.NotContains(t, childID, workflowID)
+		assert.Equal(t, []string{"aStep"}, stepNames(steps))
+		assert.Equal(t, []int{0}, stepIDs(steps))
 
+		// The client's database holds the enqueued workflow, with no parent, and no step of the calling workflow.
 		var clientSteps int
 		querySystemDB(t, otherClient, "SELECT COUNT(*) FROM %soperation_outputs WHERE workflow_uuid = $1", []any{workflowID}, &clientSteps)
 		assert.Zero(t, clientSteps)
 		var parentID string
-		querySystemDB(t, otherClient, "SELECT parent_workflow_id FROM %sworkflow_status WHERE workflow_uuid = $1", []any{childID}, &parentID)
-		assert.Equal(t, workflowID, parentID)
-		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+		querySystemDB(t, otherClient, "SELECT COALESCE(parent_workflow_id, '') FROM %sworkflow_status WHERE workflow_uuid = $1", []any{childID}, &parentID)
+		assert.Empty(t, parentID)
 	})
 
 	t.Run("NewClientOnABoundCopyRecordsNothing", func(t *testing.T) {

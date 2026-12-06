@@ -13,7 +13,7 @@ import (
 // as are GetResult and GetStatus on the handles it returns. The copy belongs to that body
 // and execution: do not use it in a step or after the body returns. It returns client
 // unchanged outside a workflow body or when client was not created with NewClient.
-// A copy or a client rebuilt with dbos.From on a context is bound to the workflow that context belongs to, and plain on an unrelated context.
+// A client rebuilt with dbos.From is a plain client again.
 // ReadStreamAsync is not recorded; BackfillSchedule, TriggerSchedule, WithEnqueueTransaction,
 // WithSendTransaction, and WithHandleSuspend are refused.
 //

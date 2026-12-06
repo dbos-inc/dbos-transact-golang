@@ -503,6 +503,9 @@ func (c *dbosContext) From(_ Context, ctx context.Context) Context {
 	if ctx == nil {
 		return nil
 	}
+	if c.config != nil && c.config.isClient {
+		ctx = context.WithValue(ctx, workflowStateKey, nil) // Only BindWorkflowContext binds a client to a workflow
+	}
 	return c.clone(ctx)
 }
 
@@ -513,7 +516,8 @@ func (c *dbosContext) From(_ Context, ctx context.Context) Context {
 // database, registries, configuration, logger). ctx must descend from a
 // context.Context provided by DBOS (e.g., the first argument of RunWorkflow or
 // RunAsStep), because DBOS metadata such as the current workflow state travels
-// in context values.
+// in context values. A client rebuilt with From is a plain client, whatever
+// workflow ctx belongs to: only BindWorkflowContext binds a client to a workflow.
 //
 // From returns nil if dbosCtx or ctx is nil.
 func From(dbosCtx Context, ctx context.Context) Context {
