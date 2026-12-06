@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -113,6 +114,80 @@ type clientStepsPayload struct {
 	Count int    `json:"count"`
 }
 
+// portableStepError is a stored portable error with structured data, as another language writes it.
+const portableStepError = `{"name":"TypeError","message":"from another language","code":42,"data":{"k":"v"}}`
+
+// registerStepsOfEveryKind registers a workflow whose steps hold an output, a DBOS error, a plain
+// error and a portable error, and returns a function that runs it and returns its ID.
+func registerStepsOfEveryKind(ctx Context, name string) func(t *testing.T) string {
+	failures := []struct {
+		name string
+		err  error
+	}{
+		{"DBOSErrorStep", &Error{Message: "listed failure", Code: ErrorCodeQueueNotFound}},
+		{"PlainErrorStep", errors.New("plain failure")},
+		{"PortableErrorStep", errors.New("replaced by a portable error")},
+	}
+	workflow := func(ctx Context, _ string) (string, error) {
+		if _, err := RunAsStep(ctx, func(context.Context) (clientStepsPayload, error) {
+			return clientStepsPayload{Name: "out", Count: 1}, nil
+		}, WithStepName("OutputStep")); err != nil {
+			return "", err
+		}
+		for _, f := range failures {
+			if _, err := RunAsStep(ctx, func(context.Context) (string, error) { return "", f.err }, WithStepName(f.name)); err == nil {
+				return "", errors.New(f.name + " did not fail")
+			}
+		}
+		return "done", nil
+	}
+	RegisterWorkflow(ctx, workflow, WithWorkflowName(name))
+	return func(t *testing.T) string {
+		t.Helper()
+		handle, err := RunWorkflow(ctx, workflow, "")
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		rawExec(t, ctx, `UPDATE %soperation_outputs SET error = $1 WHERE workflow_uuid = $2 AND function_id = 3`, portableStepError, handle.GetWorkflowID())
+		return handle.GetWorkflowID()
+	}
+}
+
+// assertSameSteps checks two listings of registerStepsOfEveryKind's workflow hold the same outputs and errors.
+func assertSameSteps(t *testing.T, want, got []StepInfo) {
+	t.Helper()
+	wantNames := []string{"OutputStep", "DBOSErrorStep", "PlainErrorStep", "PortableErrorStep"}
+	require.Equal(t, wantNames, stepNames(want))
+	require.Equal(t, wantNames, stepNames(got))
+	assert.Equal(t, stepIDs(want), stepIDs(got))
+	for i := range want {
+		assert.Equal(t, want[i].Output, got[i].Output, want[i].StepName)
+		assert.Equal(t, fmt.Sprintf("%T", want[i].Output), fmt.Sprintf("%T", got[i].Output), want[i].StepName)
+		assert.Equal(t, fmt.Sprintf("%T", want[i].Error), fmt.Sprintf("%T", got[i].Error), want[i].StepName)
+		assert.Equal(t, fmt.Sprint(want[i].Error), fmt.Sprint(got[i].Error), want[i].StepName)
+		assert.Equal(t, errors.Is(want[i].Error, ErrQueueNotFound), errors.Is(got[i].Error, ErrQueueNotFound), want[i].StepName)
+	}
+	assert.NoError(t, got[0].Error)
+
+	var wantDBOS, gotDBOS *Error
+	require.ErrorAs(t, want[1].Error, &wantDBOS)
+	require.ErrorAs(t, got[1].Error, &gotDBOS)
+	assert.Equal(t, wantDBOS, gotDBOS)
+	assert.ErrorIs(t, got[1].Error, ErrQueueNotFound)
+
+	require.Error(t, got[2].Error)
+	assert.Equal(t, "plain failure", got[2].Error.Error())
+
+	var wantPortable, gotPortable *PortableWorkflowError
+	require.ErrorAs(t, want[3].Error, &wantPortable)
+	require.ErrorAs(t, got[3].Error, &gotPortable)
+	assert.Equal(t, wantPortable, gotPortable)
+	assert.Equal(t, "TypeError", gotPortable.Name)
+	assert.Equal(t, "from another language", gotPortable.Message)
+	assert.Equal(t, float64(42), gotPortable.Code)
+	assert.Equal(t, map[string]any{"k": "v"}, gotPortable.Data)
+}
+
 type clientStepTargets struct {
 	WorkflowID string // A finished workflow that set an event and wrote a closed stream
 	FailedID   string // A finished workflow with a failed step that ended in an error
@@ -152,12 +227,11 @@ func TestClientSteps(t *testing.T) {
 	RegisterWorkflow(serverCtx, targetWorkflow, WithWorkflowName("ClientStepsTarget"))
 
 	failedWorkflow := func(ctx Context, _ string) (string, error) {
-		_, err := RunAsStep(ctx, func(context.Context) (string, error) {
-			return "", &Error{Message: "step failed", Code: ErrorCodeQueueNotFound}
-		}, WithStepName("failingStep"))
+		_, err := RunAsStep(ctx, func(context.Context) (string, error) { return "", errors.New("step failed") }, WithStepName("failingStep"))
 		return "", err
 	}
 	RegisterWorkflow(serverCtx, failedWorkflow, WithWorkflowName("ClientStepsFailed"))
+	runStepsOfEveryKind := registerStepsOfEveryKind(serverCtx, "ClientStepsEveryKind")
 
 	RegisterWorkflow(serverCtx, func(ctx Context, _ string) (string, error) { return "", nil }, WithWorkflowName("ClientStepsScheduled"))
 
@@ -467,9 +541,7 @@ func TestClientSteps(t *testing.T) {
 				}
 				result := ""
 				for _, s := range steps {
-					var dbosErr *Error
-					isCode := errors.Is(s.Error, &Error{Code: ErrorCodeQueueNotFound})
-					result += fmt.Sprintf("%d:%s:%v:%T:%v:%v;", s.StepID, s.StepName, s.Error, s.Error, errors.As(s.Error, &dbosErr), isCode)
+					result += fmt.Sprintf("%d:%s:%v;", s.StepID, s.StepName, s.Error)
 				}
 				return result, nil
 			},
@@ -622,6 +694,66 @@ func TestClientSteps(t *testing.T) {
 		result, steps, _ := runCalling(t, targets)
 		assert.Equal(t, targets.Queue, result)
 		assert.Empty(t, steps)
+	})
+
+	// listStepsOn lists targetID's steps on the client bound to the calling workflow, keeping each run's listing.
+	listStepsOn := func(remote func(ctx Context, bound Client) Client, targetID string, opts ...GetWorkflowStepsOption) func() [][]StepInfo {
+		var mu sync.Mutex
+		var listings [][]StepInfo
+		call = func(ctx Context, bound Client, _ clientStepTargets) (string, error) {
+			steps, err := GetWorkflowSteps(remote(ctx, bound), targetID, opts...)
+			if err != nil {
+				return "", err
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			listings = append(listings, steps)
+			return fmt.Sprint(len(steps)), nil
+		}
+		return func() [][]StepInfo {
+			mu.Lock()
+			defer mu.Unlock()
+			return listings
+		}
+	}
+
+	t.Run("AListingOfEveryStepKindReplays", func(t *testing.T) {
+		targetID := runStepsOfEveryKind(t)
+		bound := func(_ Context, bound Client) Client { return bound }
+		for _, opts := range [][]GetWorkflowStepsOption{nil, {WithStepsLoadOutput(true)}} {
+			listings := listStepsOn(bound, targetID, opts...)
+			result, steps, workflowID := runCalling(t, newTargets(t))
+			assert.Equal(t, "4", result)
+			assert.Equal(t, []string{"DBOSClient.listWorkflowSteps"}, stepNames(steps))
+			assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+			require.Len(t, listings(), 2, "the first run and the replay")
+			assertSameSteps(t, listings()[0], listings()[1])
+
+			// The bound listing is what the client lists outside a workflow.
+			direct, err := GetWorkflowSteps(client, targetID, opts...)
+			require.NoError(t, err)
+			assertSameSteps(t, direct, listings()[0])
+		}
+	})
+
+	t.Run("AClientOnAnotherSerializerListsTheSameTypesOnReplay", func(t *testing.T) {
+		gob.Register(clientStepsPayload{})
+		gobClient, err := NewClient(context.Background(), ClientConfig{DatabaseURL: serverURL, AppName: "test-app", Serializer: NewGobSerializer()})
+		require.NoError(t, err)
+		t.Cleanup(func() { gobClient.Shutdown(gobClient, 30*time.Second) })
+		targetID := runStepsOfEveryKind(t)
+		encoded, err := NewGobSerializer().Encode(clientStepsPayload{Name: "gob", Count: 2})
+		require.NoError(t, err)
+		rawExec(t, serverCtx, `UPDATE %soperation_outputs SET output = $1, serialization = $2 WHERE workflow_uuid = $3 AND function_id = 0`, *encoded, "DBOS_GOB", targetID)
+
+		listings := listStepsOn(func(ctx Context, _ Client) Client { return BindWorkflowContext(gobClient, ctx) }, targetID, WithStepsLoadOutput(true))
+		result, steps, workflowID := runCalling(t, newTargets(t))
+		assert.Equal(t, "4", result)
+		assert.Equal(t, []string{"DBOSClient.listWorkflowSteps"}, stepNames(steps))
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+		require.Len(t, listings(), 2, "the first run and the replay")
+		assert.Equal(t, clientStepsPayload{Name: "gob", Count: 2}, listings()[0][0].Output)
+		assertSameSteps(t, listings()[0], listings()[1])
 	})
 
 	t.Run("EventsAndStreamsOfAStructInTwoSerializationsReplay", func(t *testing.T) {
@@ -1502,6 +1634,12 @@ func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
 		"client listQueues": func(_ Context, remote Client) (string, error) {
 			queues, err := ListQueues(remote)
 			return fmt.Sprint(len(queues) > 0), err
+		},
+		"client listWorkflowSteps": func(_ Context, remote Client) (string, error) {
+			return steps(GetWorkflowSteps(remote, targets.target))
+		},
+		"client listWorkflowSteps with a failed step": func(_ Context, remote Client) (string, error) {
+			return steps(GetWorkflowSteps(remote, targets.failed))
 		},
 		"client listSchedules": func(_ Context, remote Client) (string, error) {
 			schedules, err := ListSchedules(remote, WithScheduleNames(targets.schedule))

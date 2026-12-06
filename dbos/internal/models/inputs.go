@@ -1,7 +1,6 @@
 package models
 
 import (
-	"encoding/json"
 	"time"
 )
 
@@ -168,43 +167,6 @@ type StepInfo struct {
 	ChildShardKey   string    `json:"child_shard_key,omitempty"`   // That child workflow's shard key; empty on an unsharded system database
 	StartedAt       time.Time `json:"started_at,omitzero"`         // When the step execution started
 	CompletedAt     time.Time `json:"completed_at,omitzero"`       // When the step execution completed
-}
-
-// StepErrorCodec converts a StepInfo's Error to and from its stored encoding; the dbos package sets it.
-var StepErrorCodec struct {
-	Encode func(error) string
-	Decode func(string) error
-}
-
-// MarshalJSON adds encoded_error, the stored encoding of Error, so UnmarshalJSON restores its concrete type.
-func (s StepInfo) MarshalJSON() ([]byte, error) {
-	type alias StepInfo
-	var encoded string
-	if s.Error != nil && StepErrorCodec.Encode != nil {
-		encoded = StepErrorCodec.Encode(s.Error)
-	}
-	return json.Marshal(struct {
-		alias
-		EncodedError string `json:"encoded_error,omitempty"`
-	}{alias: alias(s), EncodedError: encoded})
-}
-
-// UnmarshalJSON decodes the shape produced by MarshalJSON; Error is restored from encoded_error.
-func (s *StepInfo) UnmarshalJSON(b []byte) error {
-	type alias StepInfo
-	aux := struct {
-		*alias
-		Error        json.RawMessage `json:"error"`
-		EncodedError string          `json:"encoded_error"`
-	}{alias: (*alias)(s)}
-	if err := json.Unmarshal(b, &aux); err != nil {
-		return err
-	}
-	s.Error = nil
-	if aux.EncodedError != "" && StepErrorCodec.Decode != nil {
-		s.Error = StepErrorCodec.Decode(aux.EncodedError)
-	}
-	return nil
 }
 
 // AlertHandler is a function that handles alerts received from DBOS Conductor.

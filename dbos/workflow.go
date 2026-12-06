@@ -7040,11 +7040,6 @@ func WithStepsOffset(offset int) GetWorkflowStepsOption {
 }
 
 func (c *dbosContext) GetWorkflowSteps(_ Client, workflowID string, opts ...GetWorkflowStepsOption) ([]StepInfo, error) {
-	if host, client := c.boundWorkflow(); host != nil {
-		return clientStep(host, "listWorkflowSteps", func() ([]StepInfo, error) {
-			return client.GetWorkflowSteps(client, workflowID, opts...)
-		})
-	}
 	options := models.GetWorkflowStepsInput{}
 	for _, opt := range opts {
 		opt(&options)
@@ -7060,30 +7055,47 @@ func (c *dbosContext) GetWorkflowSteps(_ Client, workflowID string, opts ...GetW
 		Offset:     options.Offset,
 	}
 
+	if host, client := c.boundWorkflow(); host != nil {
+		// Record the stored rows; decode them as a direct call on the client does.
+		steps, err := clientStep(host, "listWorkflowSteps", func() ([]sysdb.StepRow, error) {
+			return client.fetchWorkflowSteps(client, getWorkflowStepsInput)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return c.decodeWorkflowSteps(steps, workflowID, loadOutput), nil
+	}
+
 	var steps []sysdb.StepRow
 	var err error
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && workflowState != nil
 	if isWithinWorkflow {
 		steps, err = RunAsStep(c, func(ctx context.Context) ([]sysdb.StepRow, error) {
-			return sysdb.RetryWithResult(ctx, func() ([]sysdb.StepRow, error) {
-				return c.systemDB.GetWorkflowSteps(ctx, getWorkflowStepsInput)
-			}, sysdb.WithRetrierLogger(c.logger))
+			return c.fetchWorkflowSteps(ctx, getWorkflowStepsInput)
 		}, WithStepName("DBOS.getWorkflowSteps"))
 	} else {
-		steps, err = sysdb.RetryWithResult(c, func() ([]sysdb.StepRow, error) {
-			return c.systemDB.GetWorkflowSteps(c, getWorkflowStepsInput)
-		}, sysdb.WithRetrierLogger(c.logger))
+		steps, err = c.fetchWorkflowSteps(c, getWorkflowStepsInput)
 	}
 	if err != nil {
 		return nil, err
 	}
+	return c.decodeWorkflowSteps(steps, workflowID, loadOutput), nil
+}
+
+func (c *dbosContext) fetchWorkflowSteps(ctx context.Context, input sysdb.GetWorkflowStepsInput) ([]sysdb.StepRow, error) {
+	return sysdb.RetryWithResult(ctx, func() ([]sysdb.StepRow, error) {
+		return c.systemDB.GetWorkflowSteps(ctx, input)
+	}, sysdb.WithRetrierLogger(c.logger))
+}
+
+// decodeWorkflowSteps decodes stored step rows with c's serializer.
+func (c *dbosContext) decodeWorkflowSteps(steps []sysdb.StepRow, workflowID string, loadOutput bool) []StepInfo {
 	stepInfos := make([]StepInfo, len(steps))
 	for i, step := range steps {
 		var stepErr error
 		if step.Error != nil {
-			s := step.Error.Error()
-			stepErr = deserializeWorkflowError(&s)
+			stepErr = deserializeWorkflowError(step.Error)
 		}
 		stepInfos[i] = StepInfo{
 			StepID:          step.StepID,
@@ -7106,8 +7118,7 @@ func (c *dbosContext) GetWorkflowSteps(_ Client, workflowID string, opts ...GetW
 			stepInfos[i].Output = decoded
 		}
 	}
-
-	return stepInfos, nil
+	return stepInfos
 }
 
 // GetWorkflowSteps retrieves the execution steps of a workflow.

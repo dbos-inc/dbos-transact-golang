@@ -12,7 +12,6 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 )
 
@@ -480,8 +479,6 @@ func init() {
 	// Values the SDK decodes from JSON into listings (portable inputs and outputs, attributes).
 	gob.RegisterName("map[string]interface {}", map[string]any{})
 	gob.RegisterName("[]interface {}", []any{})
-	models.StepErrorCodec.Encode = func(err error) string { return serializeWorkflowError(nil, err, "") }
-	models.StepErrorCodec.Decode = func(stored string) error { return deserializeWorkflowError(&stored) }
 }
 
 // portableFromDBOSError projects a DBOS *Error into the cross-language envelope,

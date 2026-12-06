@@ -4565,53 +4565,17 @@ func (s *SysDB) CheckOperationExecution(ctx context.Context, input CheckOperatio
 	return result, nil
 }
 
-// StepInfo contains information about a workflow step execution.
+// StepRow is a workflow step as stored in operation_outputs.
 type StepRow struct {
 	StepID          int       `json:"function_id"`                 // The sequential ID of the step within the workflow
 	StepName        string    `json:"function_name"`               // The name of the step function
 	Output          *string   `json:"output,omitempty"`            // The output returned by the step (if any)
-	Error           error     `json:"error,omitempty"`             // The error returned by the step (if any)
 	ChildWorkflowID string    `json:"child_workflow_id,omitempty"` // The ID of a child workflow spawned by this step (if applicable)
 	ChildShardKey   string    `json:"child_shard_key,omitempty"`   // That child workflow's shard key; empty on an unsharded system database
 	StartedAt       time.Time `json:"started_at,omitzero"`         // When the step execution started
 	CompletedAt     time.Time `json:"completed_at,omitzero"`       // When the step execution completed
 	Serialization   string    `json:"serialization,omitempty"`     // The serialization format used for this step
-}
-
-// MarshalJSON records Error as its stored string: encoding/json cannot decode into the Error interface field.
-func (r StepRow) MarshalJSON() ([]byte, error) {
-	type alias StepRow
-	var stored *string
-	if r.Error != nil {
-		s := r.Error.Error()
-		stored = &s
-	}
-	return json.Marshal(struct {
-		alias
-		Error *string `json:"error,omitempty"`
-	}{alias: alias(r), Error: stored})
-}
-
-// GobEncode and GobDecode reuse the JSON form, which carries Error as its stored string.
-func (r StepRow) GobEncode() ([]byte, error) { return r.MarshalJSON() }
-
-func (r *StepRow) GobDecode(b []byte) error { return r.UnmarshalJSON(b) }
-
-// UnmarshalJSON decodes the shape produced by MarshalJSON.
-func (r *StepRow) UnmarshalJSON(b []byte) error {
-	type alias StepRow
-	aux := struct {
-		*alias
-		Error *string `json:"error"`
-	}{alias: (*alias)(r)}
-	if err := json.Unmarshal(b, &aux); err != nil {
-		return err
-	}
-	r.Error = nil
-	if aux.Error != nil {
-		r.Error = errors.New(*aux.Error)
-	}
-	return nil
+	Error           *string   `json:"error,omitempty"`             // The stored, still-encoded error (if any)
 }
 
 type GetWorkflowStepsInput struct {
@@ -4696,7 +4660,7 @@ func (s *SysDB) GetWorkflowSteps(ctx context.Context, input GetWorkflowStepsInpu
 		step.Serialization = storedSerialization
 		// Convert error string to error if present
 		if errorString != nil && *errorString != "" {
-			step.Error = errors.New(*errorString)
+			step.Error = errorString
 		}
 
 		// Set child workflow ID if present

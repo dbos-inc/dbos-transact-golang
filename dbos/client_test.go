@@ -1592,16 +1592,7 @@ func TestGetWorkflowSteps(t *testing.T) {
 	}
 	RegisterWorkflow(serverCtx, testWorkflow, WithWorkflowName("TestWorkflow"))
 
-	// A workflow with a step that has an output and a step that failed
-	listedFailure := &Error{Message: "listed failure", Code: ErrorCodeQueueNotFound}
-	failingTarget := func(ctx Context, _ string) (string, error) {
-		if _, err := RunAsStep(ctx, func(context.Context) (string, error) { return "abc", nil }, WithStepName("OutputStep")); err != nil {
-			return "", err
-		}
-		_, err := RunAsStep(ctx, func(context.Context) (string, error) { return "", listedFailure }, WithStepName("FailingStep"))
-		return "", err
-	}
-	RegisterWorkflow(serverCtx, failingTarget, WithWorkflowName("ListedFailingTarget"))
+	runStepsOfEveryKind := registerStepsOfEveryKind(serverCtx, "ListedStepsOfEveryKind")
 
 	// A workflow that lists another's steps from its body, keeping each run's listing
 	var listingMu sync.Mutex
@@ -1668,41 +1659,21 @@ func TestGetWorkflowSteps(t *testing.T) {
 	require.True(t, queueEntriesAreCleanedUp(serverCtx), "expected queue entries to be cleaned up after get workflow steps test")
 
 	t.Run("AListingInAWorkflowReplays", func(t *testing.T) {
-		target, err := RunWorkflow(serverCtx, failingTarget, "")
-		require.NoError(t, err)
-		_, err = target.GetResult()
-		require.Error(t, err)
-		handle, err := RunWorkflow(serverCtx, listingWorkflow, target.GetWorkflowID())
+		targetID := runStepsOfEveryKind(t)
+		handle, err := RunWorkflow(serverCtx, listingWorkflow, targetID)
 		require.NoError(t, err)
 		result, err := handle.GetResult()
 		require.NoError(t, err)
-		assert.Equal(t, "2", result)
+		assert.Equal(t, "4", result)
+		steps, err := GetWorkflowSteps(serverCtx, handle.GetWorkflowID())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"DBOS.getWorkflowSteps"}, stepNames(steps))
 		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, handle.GetWorkflowID()))
 
 		listingMu.Lock()
 		defer listingMu.Unlock()
 		require.Len(t, listings, 2, "the first run and the replay")
-		first, replayed := listings[0], listings[1]
-		for _, steps := range listings {
-			assert.Equal(t, []string{"OutputStep", "FailingStep"}, stepNames(steps))
-			assert.Equal(t, []int{0, 1}, stepIDs(steps))
-		}
-		for i := range first {
-			assert.Equal(t, first[i].Output, replayed[i].Output)
-			assert.Equal(t, fmt.Sprintf("%T", first[i].Output), fmt.Sprintf("%T", replayed[i].Output))
-			assert.Equal(t, first[i].Error, replayed[i].Error)
-		}
-		require.Error(t, first[1].Error)
-		require.Error(t, replayed[1].Error)
-		assert.Equal(t, first[1].Error.Error(), replayed[1].Error.Error())
-		assert.Contains(t, replayed[1].Error.Error(), "listed failure")
-		var firstAs, replayedAs *Error
-		require.True(t, errors.As(first[1].Error, &firstAs))
-		require.True(t, errors.As(replayed[1].Error, &replayedAs))
-		assert.Equal(t, firstAs, replayedAs)
-		sameCode := &Error{Code: ErrorCodeQueueNotFound}
-		assert.True(t, errors.Is(first[1].Error, sameCode))
-		assert.True(t, errors.Is(replayed[1].Error, sameCode))
+		assertSameSteps(t, listings[0], listings[1])
 	})
 
 	t.Run("AnEarlierRecordWithoutErrorsDecodes", func(t *testing.T) {
