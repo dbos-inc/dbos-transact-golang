@@ -221,6 +221,9 @@ type AlertHandler = models.AlertHandler
 // Create a standalone Client with NewClient. Use the
 // package-level functions (dbos.Enqueue, dbos.ListWorkflows, ...) to get
 // compile-time type checking.
+//
+// To call a Client from a workflow, bind it with BindWorkflowContext: its operations
+// are then durable steps of the workflow.
 type Client interface {
 	context.Context
 
