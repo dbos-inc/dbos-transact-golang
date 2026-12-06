@@ -2,6 +2,7 @@ package dbos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -210,4 +211,69 @@ func (c *dbosContext) clientHandlesStep(host *dbosContext, name string, fn func(
 // refusedInWorkflowBody is the error of a client operation that belongs in a step.
 func refusedInWorkflowBody(operation string) error {
 	return models.NewInvalidOptionError(fmt.Sprintf("DBOSClient.%s cannot be called from a workflow; call it from a step", operation))
+}
+
+// getEventAsStep records the event value as the client's database encoded it, for GetEvent to decode.
+func getEventAsStep(host *dbosContext, client Client, targetWorkflowID, key string, timeout time.Duration) (any, error) {
+	out, err := host.RunAsStep(host, func(context.Context) (any, error) {
+		value, err := client.GetEvent(client, targetWorkflowID, key, timeout)
+		result, ok := value.(*getEventResult)
+		if !ok || result == nil {
+			return nil, err
+		}
+		return rawStepOutput{value: result.value, serialization: result.serialization}, err
+	}, WithStepName("DBOSClient.getEvent"))
+	if err != nil {
+		return nil, err
+	}
+	switch v := out.(type) {
+	case rawStepOutput: // executed now
+		return &getEventResult{value: v.value, serialization: v.serialization}, nil
+	case stepCheckpointedOutcome: // replayed
+		value, ok := v.value.(*string)
+		if !ok {
+			return nil, errors.New("getEvent checkpoint value is not *string")
+		}
+		return &getEventResult{value: value, serialization: v.serialization}, nil
+	default:
+		return nil, nil
+	}
+}
+
+// clientStreamRecord is what a client step records of a stream read.
+type clientStreamRecord struct {
+	Values []clientStreamEntry `json:"values"`
+	Closed bool                `json:"closed"`
+}
+
+type clientStreamEntry struct {
+	Value         string `json:"value"`
+	Serialization string `json:"serialization"`
+}
+
+// readStreamAsStep records each value as the client's database encoded it, for ReadStream to decode.
+func readStreamAsStep(host *dbosContext, client Client, workflowID, key string, opts []ReadStreamOption) ([]any, bool, error) {
+	record, err := clientStep(host, "readStream", func() (clientStreamRecord, error) {
+		values, closed, err := client.ReadStream(client, workflowID, key, opts...)
+		if err != nil {
+			return clientStreamRecord{}, err
+		}
+		record := clientStreamRecord{Values: make([]clientStreamEntry, len(values)), Closed: closed}
+		for i, value := range values {
+			entry, ok := value.(streamEntryWithSerialization)
+			if !ok {
+				return clientStreamRecord{}, fmt.Errorf("stream value is not streamEntryWithSerialization, got %T", value)
+			}
+			record.Values[i] = clientStreamEntry{Value: entry.value, Serialization: entry.serialization}
+		}
+		return record, nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	values := make([]any, len(record.Values))
+	for i, entry := range record.Values {
+		values[i] = streamEntryWithSerialization{value: entry.Value, serialization: entry.Serialization}
+	}
+	return values, record.Closed, nil
 }

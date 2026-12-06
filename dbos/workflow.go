@@ -4016,6 +4016,14 @@ func (c *dbosContext) Send(_ Client, destinationID string, message any, topic st
 	for _, opt := range opts {
 		opt(options)
 	}
+	if host, client := c.boundWorkflow(); host != nil {
+		if options.txSet {
+			return refusedInWorkflowBody("sendInTransaction")
+		}
+		return clientStepErr(host, "send", func() error {
+			return client.Send(client, destinationID, message, topic, opts...)
+		})
+	}
 	var shardKey string
 	if options.shardKey != nil {
 		if *options.shardKey == "" {
@@ -4036,6 +4044,14 @@ func (c *dbosContext) SendBulk(_ Client, messages []SendMessage, opts ...SendOpt
 	options := &sendOptions{}
 	for _, opt := range opts {
 		opt(options)
+	}
+	if host, client := c.boundWorkflow(); host != nil {
+		if options.txSet {
+			return refusedInWorkflowBody("sendBulkInTransaction")
+		}
+		return clientStepErr(host, "sendBulk", func() error {
+			return client.SendBulk(client, messages, opts...)
+		})
 	}
 	if options.idempotencyKey != "" {
 		return models.NewInvalidOptionError("WithIdempotencyKey is per-message; set SendMessage.IdempotencyKey when using SendBulk")
@@ -4518,6 +4534,9 @@ type getEventResult struct {
 }
 
 func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout time.Duration) (any, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return getEventAsStep(host, client, targetWorkflowID, key, timeout)
+	}
 	// GetEvent may run inside or outside a workflow. When inside, it is checkpointed.
 	var wfState *workflowState
 	if v := c.Value(workflowStateKey); v != nil {
@@ -4979,6 +4998,9 @@ type streamEntryWithSerialization struct {
 }
 
 func (c *dbosContext) ReadStream(_ Client, workflowID string, key string, opts ...ReadStreamOption) ([]any, bool, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return readStreamAsStep(host, client, workflowID, key, opts)
+	}
 	var o readStreamOptions
 	for _, opt := range opts {
 		opt(&o)
