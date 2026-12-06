@@ -3492,3 +3492,40 @@ func TestWorkflowPortableScheduled(t *testing.T) {
 		requirePortableRun(t, ids[0], tick)
 	})
 }
+
+// TestAPlainErrorReadBackIsStoredAsItsMessage checks an error read back from the database is stored again as its message.
+func TestAPlainErrorReadBackIsStoredAsItsMessage(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	child := func(_ Context, _ string) (string, error) { return "", errors.New("child failed") }
+	RegisterWorkflow(dbosCtx, child, WithWorkflowName("PlainErrorChild"))
+	// parent re-raises the child's error, read back from the database, in a step and returns it.
+	parent := func(ctx Context, childID string) (string, error) {
+		handle, err := RetrieveWorkflow[string](ctx, childID)
+		if err != nil {
+			return "", err
+		}
+		_, childErr := handle.GetResult()
+		return RunAsStep(ctx, func(context.Context) (string, error) { return "", childErr }, WithStepName("ReRaiseStep"))
+	}
+	RegisterWorkflow(dbosCtx, parent, WithWorkflowName("PlainErrorParent"))
+	require.NoError(t, Launch(dbosCtx))
+
+	childHandle, err := RunWorkflow(dbosCtx, child, "")
+	require.NoError(t, err)
+	_, err = childHandle.GetResult()
+	require.Error(t, err)
+	parentHandle, err := RunWorkflow(dbosCtx, parent, childHandle.GetWorkflowID())
+	require.NoError(t, err)
+	_, err = parentHandle.GetResult()
+	require.EqualError(t, err, "child failed")
+
+	var workflowError, stepError *string
+	querySystemDB(t, dbosCtx, `SELECT COALESCE(o.error, s.error) FROM %[1]sworkflow_status s LEFT JOIN %[1]sworkflow_output o USING (workflow_uuid) WHERE s.workflow_uuid = $1`,
+		[]any{parentHandle.GetWorkflowID()}, &workflowError)
+	querySystemDB(t, dbosCtx, `SELECT error FROM %soperation_outputs WHERE workflow_uuid = $1 AND function_name = 'ReRaiseStep'`,
+		[]any{parentHandle.GetWorkflowID()}, &stepError)
+	require.NotNil(t, workflowError)
+	require.NotNil(t, stepError)
+	assert.Equal(t, "child failed", *workflowError)
+	assert.Equal(t, "child failed", *stepError)
+}

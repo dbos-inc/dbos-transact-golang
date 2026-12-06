@@ -2,6 +2,7 @@ package dbos
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/gob"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,14 @@ func stepIDs(steps []StepInfo) []int {
 		ids[i] = step.StepID
 	}
 	return ids
+}
+
+func mapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 func rangeIDs(n int) []int {
@@ -754,6 +763,74 @@ func TestClientSteps(t *testing.T) {
 		require.Len(t, listings(), 2, "the first run and the replay")
 		assert.Equal(t, clientStepsPayload{Name: "gob", Count: 2}, listings()[0][0].Output)
 		assertSameSteps(t, listings()[0], listings()[1])
+	})
+
+	t.Run("AClientWithACustomSerializerDecodesTheListing", func(t *testing.T) {
+		spyClient, err := NewClient(context.Background(), ClientConfig{DatabaseURL: serverURL, AppName: "test-app", Serializer: &listingSpySerializer{}})
+		require.NoError(t, err)
+		t.Cleanup(func() { spyClient.Shutdown(spyClient, 30*time.Second) })
+		targetID := runStepsOfEveryKind(t)
+		rawExec(t, serverCtx, `UPDATE %soperation_outputs SET output = $1, serialization = $2 WHERE workflow_uuid = $3 AND function_id = 0`, "stored", "listing-spy", targetID)
+
+		listings := listStepsOn(func(ctx Context, _ Client) Client { return BindWorkflowContext(spyClient, ctx) }, targetID, WithStepsLoadOutput(true))
+		result, steps, workflowID := runCalling(t, newTargets(t))
+		assert.Equal(t, "4", result)
+		assert.Equal(t, []string{"DBOSClient.listWorkflowSteps"}, stepNames(steps))
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+		require.Len(t, listings(), 2, "the first run and the replay")
+		assert.Equal(t, "spy:stored", listings()[0][0].Output)
+		assertSameSteps(t, listings()[0], listings()[1])
+	})
+
+	t.Run("EventAndStreamRecordsKeepTheirKeys", func(t *testing.T) {
+		call = func(_ Context, remote Client, t clientStepTargets) (string, error) {
+			event, err := GetEvent[string](remote, t.WorkflowID, "key", 10*time.Second)
+			if err != nil {
+				return "", err
+			}
+			values, closed, err := ReadStream[string](remote, t.WorkflowID, "stream")
+			return fmt.Sprintf("%s|%v|%t", event, values, closed), err
+		}
+		result, steps, workflowID := runCalling(t, newTargets(t))
+		assert.Equal(t, "event:t|[stream:t]|true", result)
+		require.Equal(t, []string{"DBOSClient.getEvent", "DBOSClient.readStream"}, stepNames(steps))
+
+		// The JSON host stores each record as base64 JSON.
+		stored := func(stepName string) map[string]any {
+			var output string
+			querySystemDB(t, serverCtx, `SELECT output FROM %soperation_outputs WHERE workflow_uuid = $1 AND function_name = $2`, []any{workflowID, stepName}, &output)
+			decoded, err := base64.StdEncoding.DecodeString(output)
+			require.NoError(t, err)
+			var record map[string]any
+			require.NoError(t, json.Unmarshal(decoded, &record), string(decoded))
+			return record
+		}
+		assertEntry := func(entry any) {
+			fields, ok := entry.(map[string]any)
+			require.True(t, ok, "%T", entry)
+			assert.ElementsMatch(t, []string{"value", "serialization"}, mapKeys(fields))
+			assert.NotEmpty(t, fields["value"])
+			assert.Equal(t, "DBOS_JSON", fields["serialization"])
+		}
+		assertEntry(stored("DBOSClient.getEvent"))
+		stream := stored("DBOSClient.readStream")
+		assert.ElementsMatch(t, []string{"values", "closed"}, mapKeys(stream))
+		assert.Equal(t, true, stream["closed"])
+		entries, ok := stream["values"].([]any)
+		require.True(t, ok, "%T", stream["values"])
+		require.Len(t, entries, 1)
+		assertEntry(entries[0])
+	})
+
+	t.Run("ATimedOutGetEventIsAnUntypedNil", func(t *testing.T) {
+		call = func(_ Context, remote Client, t clientStepTargets) (string, error) {
+			raw, err := remote.GetEvent(remote, t.WorkflowID, "no-such-key", 10*time.Millisecond)
+			return fmt.Sprintf("%t|%t", raw == nil, errors.Is(err, ErrTimeout)), nil
+		}
+		result, steps, workflowID := runCalling(t, newTargets(t))
+		assert.Equal(t, "true|true", result)
+		assert.Equal(t, []string{"DBOSClient.getEvent"}, stepNames(steps))
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
 	})
 
 	t.Run("EventsAndStreamsOfAStructInTwoSerializationsReplay", func(t *testing.T) {

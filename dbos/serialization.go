@@ -523,6 +523,8 @@ func portableFromDBOSError(e *Error) PortableWorkflowError {
 	return pe
 }
 
+var errPlainErrorStoredAsMessage = errors.New("a plain error is stored as its message")
+
 // serializeWorkflowError encodes an error for DB storage.
 //   - Portable workflows use the cross-language JSON envelope
 //     ({"name":..., "message":..., ...}), readable by every DBOS language.
@@ -536,7 +538,13 @@ func serializeWorkflowError(logger *slog.Logger, err error, serialization string
 	if serialization != PortableSerializerName {
 		// Go <-> Go: gob-encode so the concrete error type (e.g. *Error) is preserved.
 		// Types that cannot be gob-encoded (e.g. errors.New/fmt.Errorf) fall back to their string.
-		if encoded, gobErr := NewGobSerializer().Encode(err); gobErr == nil && encoded != nil {
+		// A *plainError is stored as its message: it is gob-registered only for records that hold one.
+		var encoded *string
+		gobErr := errPlainErrorStoredAsMessage
+		if _, isPlain := err.(*plainError); !isPlain {
+			encoded, gobErr = NewGobSerializer().Encode(err)
+		}
+		if gobErr == nil && encoded != nil {
 			return *encoded
 		} else if logger != nil {
 			logger.Warn("workflow error type cannot be gob-encoded; persisting its message only: errors.Is/errors.As will not match this error when read back from the database",

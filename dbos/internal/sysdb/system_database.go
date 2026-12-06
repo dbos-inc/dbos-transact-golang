@@ -4658,7 +4658,7 @@ func (s *SysDB) GetWorkflowSteps(ctx context.Context, input GetWorkflowStepsInpu
 			storedSerialization = *serialization
 		}
 		step.Serialization = storedSerialization
-		// Convert error string to error if present
+		// Keep the stored error, if any, still encoded
 		if errorString != nil && *errorString != "" {
 			step.Error = errorString
 		}

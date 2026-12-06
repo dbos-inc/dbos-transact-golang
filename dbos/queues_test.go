@@ -3652,6 +3652,17 @@ func TestQueueOperationsInAWorkflow(t *testing.T) {
 	RegisterWorkflow(dbosCtx, workflow, WithWorkflowName("QueueOperationsWorkflow"))
 	target := func(_ Context, in string) (string, error) { return in, nil }
 	RegisterWorkflow(dbosCtx, target, WithWorkflowName("QueueOperationsTarget"))
+	// staleWorkflow waits for staleRelease, then runs staleOperation and reports its error.
+	var staleOperation func(ctx Context, name string) error
+	var staleRelease chan struct{}
+	staleErrs := make(chan error, 1)
+	staleWorkflow := func(ctx Context, name string) (string, error) {
+		<-staleRelease
+		err := staleOperation(ctx, name)
+		staleErrs <- err
+		return "", err
+	}
+	RegisterWorkflow(dbosCtx, staleWorkflow, WithWorkflowName("QueueOperationsStale"))
 	require.NoError(t, Launch(dbosCtx))
 
 	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: databaseURL, AppName: "test-app"})
@@ -3789,6 +3800,48 @@ func TestQueueOperationsInAWorkflow(t *testing.T) {
 		assert.ErrorIs(t, got, &Error{Code: ErrorCodeConflictingRegistration})
 		var dbosErr *Error
 		assert.ErrorAs(t, got, &dbosErr)
+	})
+
+	t.Run("AWriteCommitsWithItsStepRecord", func(t *testing.T) {
+		sysDB, ok := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+		require.True(t, ok)
+		cases := []struct {
+			name      string
+			existing  bool
+			operation func(ctx Context, name string) error
+		}{
+			{"register", false, func(ctx Context, name string) error {
+				_, err := RegisterQueue(ctx, name)
+				return err
+			}},
+			{"delete", true, func(ctx Context, name string) error { return DeleteQueue(ctx, name) }},
+		}
+		for _, c := range cases {
+			name := "refused-record-" + c.name
+			if c.existing {
+				_, err := RegisterQueue(dbosCtx, name)
+				require.NoError(t, err)
+			}
+			staleOperation, staleRelease = c.operation, make(chan struct{})
+			handle, err := RunWorkflow(dbosCtx, staleWorkflow, name)
+			require.NoError(t, err)
+			// Another execution takes the workflow over, so this one's step record is refused.
+			setWorkflowOwner(t, sysDB, handle.GetWorkflowID())
+			close(staleRelease)
+			select {
+			case err := <-staleErrs:
+				require.ErrorIs(t, err, ErrConflictingWorkflowID, c.name)
+			case <-time.After(20 * time.Second):
+				t.Fatalf("%s did not return: its write waits on the step's transaction", c.name)
+			}
+			// The write rolled back with the refused record.
+			_, err = RetrieveQueue(dbosCtx, name)
+			if c.existing {
+				assert.NoError(t, err, c.name)
+			} else {
+				assert.ErrorIs(t, err, ErrQueueNotFound, c.name)
+			}
+		}
 	})
 
 	t.Run("InAStepNoStepOfItsOwn", func(t *testing.T) {

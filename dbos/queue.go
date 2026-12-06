@@ -541,20 +541,17 @@ func (c *dbosContext) RegisterQueue(_ Client, name string, options ...QueueOptio
 	}
 	q.PartitionQueue = q.PartitionQueue || q.hasPartitionLimits()
 
-	var inserted bool
-	upsert := func(ctx context.Context, tx Tx) (queueCheckpoint, error) {
-		persisted, ins, err := c.upsertQueueRow(ctx, tx, q)
-		inserted = ins
-		return persisted, err
-	}
 	var persisted queueCheckpoint
+	var inserted bool
 	var err error
 	if st, ok := c.Value(workflowStateKey).(*workflowState); ok && st != nil && !st.isWithinStep {
-		persisted, err = runAsTxnOrStep(c, c.systemDB.Sharded(), upsert, WithStepName("DBOS.registerQueue"))
+		persisted, err = runAsTxnOrStep(c, c.systemDB.Sharded(), func(ctx context.Context, tx Tx) (queueCheckpoint, error) {
+			checkpoint, ins, upsertErr := c.upsertQueueRow(ctx, tx, q, false)
+			inserted = ins
+			return checkpoint, upsertErr
+		}, WithStepName("DBOS.registerQueue"))
 	} else {
-		persisted, err = sysdb.RetryWithResult(c, func() (queueCheckpoint, error) {
-			return upsert(c, nil)
-		}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction))
+		persisted, inserted, err = c.upsertQueueRow(c, nil, q, true)
 	}
 	if err != nil {
 		return nil, err
@@ -566,7 +563,8 @@ func (c *dbosContext) RegisterQueue(_ Client, name string, options ...QueueOptio
 }
 
 // upsertQueueRow writes q's row under its conflict policy and reads it back, in tx when not nil.
-func (c *dbosContext) upsertQueueRow(ctx context.Context, tx Tx, q workflowQueue) (queueCheckpoint, bool, error) {
+// With retried, each statement is retried on its own.
+func (c *dbosContext) upsertQueueRow(ctx context.Context, tx Tx, q workflowQueue, retried bool) (queueCheckpoint, bool, error) {
 	var updateExisting bool
 	switch q.onConflict {
 	case QueueConflictAlwaysUpdate:
@@ -574,7 +572,9 @@ func (c *dbosContext) upsertQueueRow(ctx context.Context, tx Tx, q workflowQueue
 	case QueueConflictNeverUpdate:
 		updateExisting = false
 	default: // QueueConflictUpdateIfLatestVersion
-		latest, err := c.systemDB.GetLatestApplicationVersion(ctx, tx, "")
+		latest, err := retryIf(ctx, retried, func() (*VersionInfo, error) {
+			return c.systemDB.GetLatestApplicationVersion(ctx, tx, "")
+		}, sysdb.WithRetrierLogger(c.logger))
 		switch {
 		case errors.Is(err, ErrNoApplicationVersions):
 			// No registered versions yet: this process is the first, hence the latest.
@@ -588,11 +588,15 @@ func (c *dbosContext) upsertQueueRow(ctx context.Context, tx Tx, q workflowQueue
 		}
 	}
 
-	inserted, err := c.systemDB.UpsertQueue(ctx, sysdb.UpsertQueueDBInput{Queue: q.toConfig(), UpdateExisting: updateExisting, ApplicationName: c.requestedOwner(q.ApplicationName), Tx: tx})
+	inserted, err := retryIf(ctx, retried, func() (bool, error) {
+		return c.systemDB.UpsertQueue(ctx, sysdb.UpsertQueueDBInput{Queue: q.toConfig(), UpdateExisting: updateExisting, ApplicationName: c.requestedOwner(q.ApplicationName), Tx: tx})
+	}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction))
 	if err != nil {
 		return queueCheckpoint{}, false, err
 	}
-	persistedCfg, err := c.systemDB.GetQueue(ctx, tx, q.Name)
+	persistedCfg, err := retryIf(ctx, retried, func() (*models.QueueConfig, error) {
+		return c.systemDB.GetQueue(ctx, tx, q.Name)
+	}, sysdb.WithRetrierLogger(c.logger))
 	if err != nil {
 		return queueCheckpoint{}, false, err
 	}
@@ -601,6 +605,14 @@ func (c *dbosContext) upsertQueueRow(ctx context.Context, tx Tx, q workflowQueue
 	}
 	persisted := queueFromConfig(*persistedCfg)
 	return checkpointOf(&persisted), inserted, nil
+}
+
+// retryIf runs fn with retries when retried is set, and once otherwise.
+func retryIf[R any](ctx context.Context, retried bool, fn func() (R, error), opts ...sysdb.RetryOption) (R, error) {
+	if !retried {
+		return fn()
+	}
+	return sysdb.RetryWithResult(ctx, fn, opts...)
 }
 
 // RetrieveQueue returns the queue with the given name. If no such queue
