@@ -207,41 +207,14 @@ func (c *dbosContext) clientHandlesStep(host *dbosContext, name string, fn func(
 	return handles, nil
 }
 
-// clientQueueRecord records a queue's configuration, with the fields QueueConfig keeps out of its JSON.
-type clientQueueRecord struct {
-	Config              QueueConfig   `json:"config"`
-	BasePollingInterval time.Duration `json:"base_polling_interval"`
-	MaxPollingInterval  time.Duration `json:"max_polling_interval"`
-	DatabaseBacked      bool          `json:"database_backed"`
-}
-
-func queueRecord(q Queue) clientQueueRecord {
-	cfg := q.Config()
-	return clientQueueRecord{
-		Config:              cfg,
-		BasePollingInterval: cfg.BasePollingInterval,
-		MaxPollingInterval:  cfg.MaxPollingInterval,
-		DatabaseBacked:      cfg.DatabaseBacked,
-	}
-}
-
-func (r clientQueueRecord) queue() Queue {
-	cfg := r.Config
-	cfg.BasePollingInterval = r.BasePollingInterval
-	cfg.MaxPollingInterval = r.MaxPollingInterval
-	cfg.DatabaseBacked = r.DatabaseBacked
-	q := queueFromConfig(cfg)
-	return &q
-}
-
 // clientQueueStep runs fn as a step of host that records the queue's configuration.
 func clientQueueStep(host *dbosContext, name string, fn func() (Queue, error)) (Queue, error) {
-	record, err := clientStep(host, name, func() (clientQueueRecord, error) {
+	record, err := clientStep(host, name, func() (queueCheckpoint, error) {
 		q, err := fn()
 		if err != nil {
-			return clientQueueRecord{}, err
+			return queueCheckpoint{}, err
 		}
-		return queueRecord(q), nil
+		return checkpointOf(q), nil
 	})
 	if err != nil {
 		return nil, err
@@ -251,14 +224,14 @@ func clientQueueStep(host *dbosContext, name string, fn func() (Queue, error)) (
 
 // clientQueuesStep is clientQueueStep for an operation returning several queues.
 func clientQueuesStep(host *dbosContext, name string, fn func() ([]Queue, error)) ([]Queue, error) {
-	records, err := clientStep(host, name, func() ([]clientQueueRecord, error) {
+	records, err := clientStep(host, name, func() ([]queueCheckpoint, error) {
 		queues, err := fn()
 		if err != nil {
 			return nil, err
 		}
-		records := make([]clientQueueRecord, len(queues))
+		records := make([]queueCheckpoint, len(queues))
 		for i, q := range queues {
-			records[i] = queueRecord(q)
+			records[i] = checkpointOf(q)
 		}
 		return records, nil
 	})

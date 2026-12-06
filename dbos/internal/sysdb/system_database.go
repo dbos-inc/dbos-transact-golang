@@ -128,11 +128,11 @@ type SystemDatabase interface {
 	GetQueuePartitions(ctx context.Context, queueName string) ([]string, error)
 
 	// Database-backed queue registry (the queues table)
-	GetQueue(ctx context.Context, name string) (*models.QueueConfig, error) // returns nil if the queue does not exist
+	GetQueue(ctx context.Context, tx Tx, name string) (*models.QueueConfig, error) // returns nil if the queue does not exist
 	ListQueues(ctx context.Context, applicationNames []string) ([]models.QueueConfig, error)
 	UpsertQueue(ctx context.Context, input UpsertQueueDBInput) (bool, error)
 	UpdateQueueConfig(ctx context.Context, name string, mutate func(*models.QueueConfig) error) (*models.QueueConfig, error)
-	DeleteQueue(ctx context.Context, name string) error
+	DeleteQueue(ctx context.Context, tx Tx, name string) error
 
 	// Schedules
 	CreateSchedule(ctx context.Context, input CreateScheduleDBInput) error
@@ -7075,6 +7075,7 @@ type UpsertQueueDBInput struct {
 	Queue           models.QueueConfig
 	UpdateExisting  bool
 	ApplicationName *string
+	Tx              Tx // Run in this transaction instead of a new one
 }
 
 // scanQueueRow builds a database-backed models.QueueConfig from a row selecting
@@ -7141,8 +7142,11 @@ func rateLimitToColumns(rl *models.RateLimiter) (*int, *float64) {
 }
 
 // GetQueue returns the database-backed queue with the given name, or nil (with a
-// nil error) when no such queue exists.
-func (s *SysDB) GetQueue(ctx context.Context, name string) (*models.QueueConfig, error) {
+// nil error) when no such queue exists. It reads in tx when tx is not nil.
+func (s *SysDB) GetQueue(ctx context.Context, tx Tx, name string) (*models.QueueConfig, error) {
+	if tx != nil {
+		return s.getQueueRow(ctx, tx, name)
+	}
 	return s.getQueueRow(ctx, s.pool, name)
 }
 
@@ -7194,11 +7198,15 @@ func (s *SysDB) ListQueues(ctx context.Context, applicationNames []string) ([]mo
 }
 
 // DeleteQueue removes a database-backed queue's row, if it exists. Workflows
-// still enqueued on it become unrecoverable.
-func (s *SysDB) DeleteQueue(ctx context.Context, name string) error {
+// still enqueued on it become unrecoverable. It deletes in tx when tx is not nil.
+func (s *SysDB) DeleteQueue(ctx context.Context, tx Tx, name string) error {
 	args := []any{name}
 	query := s.RenderSQL(`DELETE FROM %squeues WHERE name = $1`+andKey(s.globalKey(), &args), s.dialect.SchemaPrefix(s.schema))
-	if _, err := s.pool.Exec(ctx, s.dialect.RewriteQuery(query), args...); err != nil {
+	var db Querier = s.pool
+	if tx != nil {
+		db = tx
+	}
+	if _, err := db.Exec(ctx, s.dialect.RewriteQuery(query), args...); err != nil {
 		return fmt.Errorf("failed to delete queue %s: %w", name, err)
 	}
 	return nil
@@ -7216,11 +7224,15 @@ func (s *SysDB) UpsertQueue(ctx context.Context, input UpsertQueueDBInput) (bool
 	}
 	schemaPrefix := s.dialect.SchemaPrefix(s.schema)
 
-	tx, err := s.pool.BeginTx(ctx, TxOptions{})
-	if err != nil {
-		return false, fmt.Errorf("failed to begin transaction: %w", err)
+	tx := input.Tx
+	if tx == nil {
+		var err error
+		tx, err = s.pool.BeginTx(ctx, TxOptions{})
+		if err != nil {
+			return false, fmt.Errorf("failed to begin transaction: %w", err)
+		}
+		defer tx.Rollback(ctx)
 	}
-	defer tx.Rollback(ctx)
 
 	owner, err := s.resolveRowOwner(ctx, tx, "queues", "name", q.Name, input.ApplicationName, "Queue")
 	if err != nil {
@@ -7271,8 +7283,10 @@ func (s *SysDB) UpsertQueue(ctx context.Context, input UpsertQueueDBInput) (bool
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("failed to commit transaction: %w", err)
+	if input.Tx == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return false, fmt.Errorf("failed to commit transaction: %w", err)
+		}
 	}
 	return inserted, nil
 }

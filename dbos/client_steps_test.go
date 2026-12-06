@@ -496,16 +496,6 @@ func TestClientSteps(t *testing.T) {
 				return fmt.Sprintf("%s:%d:%s", q.GetName(), *q.GetGlobalConcurrency(), q.GetPollingInterval()), nil
 			},
 		},
-		"retrieveQueue": {
-			steps: []string{"DBOSClient.retrieveQueue"},
-			call: func(remote Client, t clientStepTargets) (string, error) {
-				q, err := RetrieveQueue(remote, t.Queue)
-				if err != nil {
-					return "", err
-				}
-				return q.GetName(), nil
-			},
-		},
 		"listQueues": {
 			steps: []string{"DBOSClient.listQueues"},
 			call: func(remote Client, t clientStepTargets) (string, error) {
@@ -619,6 +609,20 @@ func TestClientSteps(t *testing.T) {
 			assert.Equal(t, result, replayAll[string](t, serverCtx, workflowID))
 		})
 	}
+
+	t.Run("retrieveQueue", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(_ Context, remote Client, t clientStepTargets) (string, error) {
+			q, err := RetrieveQueue(remote, t.Queue)
+			if err != nil {
+				return "", err
+			}
+			return q.GetName(), nil
+		}
+		result, steps, _ := runCalling(t, targets)
+		assert.Equal(t, targets.Queue, result)
+		assert.Empty(t, steps)
+	})
 
 	t.Run("EventsAndStreamsOfAStructInTwoSerializationsReplay", func(t *testing.T) {
 		targets := newTargets(t)
@@ -1495,13 +1499,6 @@ func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
 			}
 			return fmt.Sprintf("%s:%d", q.GetName(), *q.GetGlobalConcurrency()), nil
 		},
-		"client retrieveQueue": func(_ Context, remote Client) (string, error) {
-			q, err := RetrieveQueue(remote, targets.queue)
-			if err != nil {
-				return "", err
-			}
-			return q.GetName(), nil
-		},
 		"client listQueues": func(_ Context, remote Client) (string, error) {
 			queues, err := ListQueues(remote)
 			return fmt.Sprint(len(queues) > 0), err
@@ -1509,6 +1506,10 @@ func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
 		"client listSchedules": func(_ Context, remote Client) (string, error) {
 			schedules, err := ListSchedules(remote, WithScheduleNames(targets.schedule))
 			return fmt.Sprint(len(schedules)), err
+		},
+		"client getSchedule": func(_ Context, remote Client) (string, error) {
+			schedule, err := GetSchedule(remote, targets.schedule)
+			return schedule.ScheduleName, err
 		},
 		"client application versions": func(_ Context, remote Client) (string, error) {
 			versions, err := ListApplicationVersions(remote)
@@ -1547,6 +1548,24 @@ func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
 		"listSchedules": func(ctx Context, _ Client) (string, error) {
 			schedules, err := ListSchedules(ctx, WithScheduleNames(targets.schedule))
 			return fmt.Sprint(len(schedules)), err
+		},
+		"getSchedule": func(ctx Context, _ Client) (string, error) {
+			schedule, err := GetSchedule(ctx, targets.schedule)
+			return schedule.ScheduleName, err
+		},
+		"registerQueue": func(ctx Context, _ Client) (string, error) {
+			q, err := RegisterQueue(ctx, targets.queue+"-ordinary", WithGlobalConcurrency(3))
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("%s:%d", q.GetName(), *q.GetGlobalConcurrency()), nil
+		},
+		"listQueues": func(ctx Context, _ Client) (string, error) {
+			queues, err := ListQueues(ctx)
+			return fmt.Sprint(len(queues) > 0), err
+		},
+		"deleteQueue": func(ctx Context, _ Client) (string, error) {
+			return "deleted", DeleteQueue(ctx, targets.queue+"-deleted")
 		},
 	}
 	for name, run := range cases {

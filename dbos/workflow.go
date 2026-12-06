@@ -7702,9 +7702,17 @@ func DeleteSchedule(ctx Client, scheduleName string) error {
 
 func (c *dbosContext) GetSchedule(_ Client, scheduleName string) (WorkflowSchedule, error) {
 	if host, client := c.boundWorkflow(); host != nil {
-		return clientStep(host, "getSchedule", func() (WorkflowSchedule, error) {
-			return client.GetSchedule(client, scheduleName)
+		schedule, err := clientStep(host, "getSchedule", func() (*WorkflowSchedule, error) {
+			schedule, err := client.GetSchedule(client, scheduleName)
+			if err != nil {
+				return nil, err
+			}
+			return &schedule, nil
 		})
+		if err != nil || schedule == nil {
+			return WorkflowSchedule{}, err
+		}
+		return *schedule, nil
 	}
 	if scheduleName == "" {
 		return WorkflowSchedule{}, errors.New("schedule_name is required")
