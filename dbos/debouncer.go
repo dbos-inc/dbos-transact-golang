@@ -179,6 +179,16 @@ func classifyBounce(result *sysdb.DebounceResult, workflowName string, appName s
 
 // debounce implements Debouncer.Debounce and DebouncerClient.Debounce.
 func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, delay time.Duration, input P, opts ...WorkflowOption) (WorkflowHandle[R], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		// A bound copy debounces unrecorded and untimed by the host, as the other SDKs do; its handle's reads are steps
+		deadline, ok := c.clientDeadline(host)
+		client = client.clone(deadlineCtx{Context: client.ctx, deadline: deadline, ok: ok})
+		handle, err := debounce[R](client, params, key, delay, input, opts...)
+		if err != nil {
+			return nil, err
+		}
+		return newWorkflowPollingHandle[R](c, handle.GetWorkflowID(), handleShardKey(handle)), nil
+	}
 	if delay < 0 {
 		return nil, models.NewInvalidOptionError("debounce delay cannot be negative")
 	}

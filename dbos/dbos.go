@@ -465,6 +465,9 @@ func (c *dbosContext) Err() error {
 }
 
 func (c *dbosContext) Value(key any) any {
+	if _, isHostKey := key.(hostKey); isHostKey && (c.config == nil || !c.config.isClient) {
+		return c // A workflow's context answers as a host; a client's never does
+	}
 	return c.ctx.Value(key)
 }
 
@@ -885,6 +888,8 @@ type ClientConfig struct {
 //	    log.Fatal(err)
 //	}
 func NewClient(ctx context.Context, config ClientConfig) (Client, error) {
+	// Drop the workflow state and any binding: a client created with a workflow's Context or a bound copy is not part of that workflow
+	ctx = detachedCtx{ctx}
 	appName := config.AppName
 	if appName == "" {
 		appName = "dbos-client" // Connection label only

@@ -1,0 +1,538 @@
+package dbos
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func stepNames(steps []StepInfo) []string {
+	names := make([]string, len(steps))
+	for i, step := range steps {
+		names[i] = step.StepName
+	}
+	return names
+}
+
+func stepIDs(steps []StepInfo) []int {
+	ids := make([]int, len(steps))
+	for i, step := range steps {
+		ids[i] = step.StepID
+	}
+	return ids
+}
+
+func rangeIDs(n int) []int {
+	ids := make([]int, n)
+	for i := range ids {
+		ids[i] = i
+	}
+	return ids
+}
+
+// replayAll forks a workflow past its last step, so the fork replays every recorded step.
+func replayAll[R any](t *testing.T, ctx Context, workflowID string) R {
+	t.Helper()
+	steps, err := GetWorkflowSteps(ctx, workflowID)
+	require.NoError(t, err)
+	require.NotEmpty(t, steps)
+	forked, err := ForkWorkflow[R](ctx, ForkWorkflowInput{
+		OriginalWorkflowID: workflowID,
+		StartStep:          uint(steps[len(steps)-1].StepID + 1),
+	})
+	require.NoError(t, err)
+	result, err := forked.GetResult()
+	require.NoError(t, err)
+	forkedSteps, err := GetWorkflowSteps(ctx, forked.GetWorkflowID())
+	require.NoError(t, err)
+	assert.Equal(t, stepNames(steps), stepNames(forkedSteps), "a replay records no step of its own")
+	return result
+}
+
+// rerunInPlace re-runs a finished workflow under its own ID, as recovery does, and returns its result.
+func rerunInPlace[R any](t *testing.T, ctx Context, workflowID string) R {
+	t.Helper()
+	setWorkflowStatusPending(t, ctx, workflowID)
+	handles, err := recoverPendingWorkflows(ctx.(*dbosContext), []string{"local"})
+	require.NoError(t, err)
+	for _, handle := range handles {
+		if handle.GetWorkflowID() == workflowID {
+			result, err := handle.GetResult()
+			require.NoError(t, err)
+			typed, ok := result.(R)
+			require.True(t, ok, "unexpected result type %T", result)
+			return typed
+		}
+	}
+	require.FailNow(t, "workflow not recovered", workflowID)
+	return *new(R)
+}
+
+// querySystemDB runs a single-row query on ctx's system database.
+func querySystemDB(t *testing.T, ctx Client, query string, args []any, dest ...any) {
+	t.Helper()
+	sysDB := ctx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	query = sysDB.Dialect().RewriteQuery(fmt.Sprintf(query, sysDB.Dialect().SchemaPrefix(sysDB.Schema())))
+	require.NoError(t, sysDB.Pool().QueryRow(context.Background(), query, args...).Scan(dest...))
+}
+
+// secondDatabaseURL is a system database apart from backendDatabaseURL's, migrated and empty.
+func secondDatabaseURL(t *testing.T) string {
+	t.Helper()
+	var databaseURL string
+	if useSqliteBackend() {
+		databaseURL = "sqlite:" + filepath.Join(t.TempDir(), "client.db")
+	} else {
+		u, err := url.Parse(getDatabaseURL())
+		require.NoError(t, err)
+		u.Path += "_client"
+		databaseURL = u.String()
+		resetTestDatabase(t, databaseURL)
+	}
+	migrated, err := NewContext(context.Background(), Config{DatabaseURL: databaseURL, AppName: "test-app"})
+	require.NoError(t, err)
+	Shutdown(migrated, 30*time.Second)
+	return databaseURL
+}
+
+type clientStepTargets struct {
+	WorkflowID string // A finished workflow that set an event and wrote a closed stream
+	FailedID   string // A finished workflow with a failed step that ended in an error
+	Queue      string
+	Schedule   string
+}
+
+type clientStepCase struct {
+	steps []string
+	call  func(remote Client, t clientStepTargets) (string, error)
+	err   string // Part of the error the call returns, recorded as its last step's error
+}
+
+func TestClientSteps(t *testing.T) {
+	serverCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	serverURL := backendDatabaseURL(t) // The server's system database; a subtest's t would give a new one on SQLite
+
+	queue, err := RegisterQueue(serverCtx, "client-steps-queue")
+	require.NoError(t, err)
+
+	// Set once the server is launched; the workflows below bind it to themselves.
+	var client Client
+
+	var targetRuns atomic.Int32 // Runs with the input "in", which only one subtest enqueues
+	targetWorkflow := func(ctx Context, input string) (string, error) {
+		if input == "in" {
+			targetRuns.Add(1)
+		}
+		if err := SetEvent(ctx, "key", "event:"+input); err != nil {
+			return "", err
+		}
+		if err := WriteStream(ctx, "stream", "stream:"+input); err != nil {
+			return "", err
+		}
+		return "target:" + input, CloseStream(ctx, "stream")
+	}
+	RegisterWorkflow(serverCtx, targetWorkflow, WithWorkflowName("ClientStepsTarget"))
+
+	failedWorkflow := func(ctx Context, _ string) (string, error) {
+		_, err := RunAsStep(ctx, func(context.Context) (string, error) { return "", errors.New("step failed") }, WithStepName("failingStep"))
+		return "", err
+	}
+	RegisterWorkflow(serverCtx, failedWorkflow, WithWorkflowName("ClientStepsFailed"))
+
+	RegisterWorkflow(serverCtx, func(ctx Context, _ string) (string, error) { return "", nil }, WithWorkflowName("ClientStepsScheduled"))
+
+	aStep := func(ctx Context) error {
+		_, err := RunAsStep(ctx, func(context.Context) (string, error) { return "stepped", nil }, WithStepName("aStep"))
+		return err
+	}
+
+	// call runs in the body of callingWorkflow, on the client bound to it.
+	var call func(ctx Context, remote Client, t clientStepTargets) (string, error)
+	callingWorkflow := func(ctx Context, t clientStepTargets) (string, error) {
+		result, err := call(ctx, BindWorkflowContext(client, ctx), t)
+		if err != nil {
+			return "error: " + err.Error(), nil
+		}
+		return result, nil
+	}
+	RegisterWorkflow(serverCtx, callingWorkflow, WithWorkflowName("ClientStepsCalling"))
+
+	// stepCall runs in a step of steppingWorkflow, on the client bound to the step's context.
+	var stepCall func(remote Client, t clientStepTargets) (string, error)
+	steppingWorkflow := func(ctx Context, t clientStepTargets) (string, error) {
+		return RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+			return stepCall(BindWorkflowContext(client, stepCtx.(Context)), t)
+		}, WithStepName("callingStep"))
+	}
+	RegisterWorkflow(serverCtx, steppingWorkflow, WithWorkflowName("ClientStepsStepping"))
+
+	// A client created inside the workflow, from its Context, records steps once bound.
+	ownClientWorkflow := func(ctx Context, _ string) (int, error) {
+		own, err := NewClient(ctx, ClientConfig{DatabaseURL: serverURL, AppName: "test-app"})
+		if err != nil {
+			return 0, err
+		}
+		defer own.Shutdown(own, 30*time.Second)
+		if _, err := ListWorkflows(own); err != nil {
+			return 0, err
+		}
+		listed, err := ListWorkflows(BindWorkflowContext(own, ctx), WithFilterName("ClientStepsOwnClient"))
+		if err != nil {
+			return 0, err
+		}
+		return len(listed), aStep(ctx)
+	}
+	RegisterWorkflow(serverCtx, ownClientWorkflow, WithWorkflowName("ClientStepsOwnClient"))
+
+	// listingWorkflow lists workflowID through its own Context.
+	listingWorkflow := func(ctx Context, workflowID string) (string, error) {
+		listed, err := ListWorkflows(ctx, WithFilterWorkflowIDs(workflowID))
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprint(len(listed)), aStep(ctx)
+	}
+	RegisterWorkflow(serverCtx, listingWorkflow, WithWorkflowName("ClientStepsListing"))
+
+	// borrowingWorkflow lists workflowID through borrowed, a copy bound to another workflow, rebuilt on its own body.
+	var borrowed Client
+	borrowingWorkflow := func(ctx Context, workflowID string) (string, error) {
+		listed, err := ListWorkflows(From(borrowed.(Context), ctx), WithFilterWorkflowIDs(workflowID))
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprint(len(listed)), aStep(ctx)
+	}
+	RegisterWorkflow(serverCtx, borrowingWorkflow, WithWorkflowName("ClientStepsBorrowing"))
+
+	require.NoError(t, Launch(serverCtx))
+
+	client, err = NewClient(context.Background(), ClientConfig{DatabaseURL: serverURL, AppName: "test-app"})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		client.Shutdown(client, 30*time.Second)
+	})
+
+	newTargets := func(t *testing.T) clientStepTargets {
+		t.Helper()
+		target, err := RunWorkflow(serverCtx, targetWorkflow, "t")
+		require.NoError(t, err)
+		_, err = target.GetResult()
+		require.NoError(t, err)
+		failed, err := RunWorkflow(serverCtx, failedWorkflow, "")
+		require.NoError(t, err)
+		_, err = failed.GetResult()
+		require.Error(t, err)
+		targets := clientStepTargets{
+			WorkflowID: target.GetWorkflowID(),
+			FailedID:   failed.GetWorkflowID(),
+			Queue:      "client-steps-" + uuid.NewString(),
+			Schedule:   "client-steps-" + uuid.NewString(),
+		}
+		_, err = RegisterQueue(client, targets.Queue)
+		require.NoError(t, err)
+		require.NoError(t, CreateSchedule(client, ScheduleSpec{ScheduleName: targets.Schedule, WorkflowName: "ClientStepsScheduled", Schedule: "0 0 0 1 1 *"}))
+		return targets
+	}
+
+	runCalling := func(t *testing.T, targets clientStepTargets) (string, []StepInfo, string) {
+		t.Helper()
+		handle, err := RunWorkflow(serverCtx, callingWorkflow, targets)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		steps, err := GetWorkflowSteps(serverCtx, handle.GetWorkflowID())
+		require.NoError(t, err)
+		return result, steps, handle.GetWorkflowID()
+	}
+
+	asResult := func(v any, err error) (string, error) {
+		if err != nil {
+			return "", err
+		}
+		encoded, err := json.Marshal(v)
+		return string(encoded), err
+	}
+	none := func(err error) (string, error) { return "", err }
+	handleID := func(h interface{ GetWorkflowID() string }, err error) (string, error) {
+		if err != nil {
+			return "", err
+		}
+		return h.GetWorkflowID(), nil
+	}
+
+	cases := map[string]clientStepCase{
+	}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			targets := newTargets(t)
+			call = func(_ Context, remote Client, t clientStepTargets) (string, error) { return c.call(remote, t) }
+			result, steps, workflowID := runCalling(t, targets)
+
+			assert.Equal(t, c.steps, stepNames(steps))
+			wantIDs := make([]int, len(c.steps))
+			for i := range wantIDs {
+				wantIDs[i] = i
+			}
+			assert.Equal(t, wantIDs, stepIDs(steps))
+			for i, step := range steps {
+				if c.err != "" && i == len(steps)-1 {
+					assert.Contains(t, result, c.err)
+					require.Error(t, step.Error)
+					assert.Contains(t, step.Error.Error(), c.err)
+				} else {
+					assert.NoError(t, step.Error, step.StepName)
+				}
+			}
+			if c.err == "" {
+				assert.NotContains(t, result, "error:")
+			}
+
+			// A replay returns what the steps recorded.
+			assert.Equal(t, result, replayAll[string](t, serverCtx, workflowID))
+		})
+	}
+
+	t.Run("NotAStepOutsideAWorkflowBody", func(t *testing.T) {
+		// Bound to a Context that runs no workflow, the client is unchanged.
+		assert.Same(t, client, BindWorkflowContext(client, serverCtx))
+		assert.Same(t, client, BindWorkflowContext(client, nil))
+		assert.Same(t, client, BindWorkflowContext(client, (*dbosContext)(nil)))
+
+		targets := newTargets(t)
+		var bodyCtx Context
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			bodyCtx = ctx
+			// Unbound, the client records nothing, and a Context that is not a client is not bound.
+			if _, err := ListWorkflows(client, WithFilterWorkflowIDs(t.WorkflowID)); err != nil {
+				return "", err
+			}
+			if BindWorkflowContext(serverCtx, ctx) != serverCtx {
+				return "", errors.New("a Context that is not a client was bound")
+			}
+			return "", nil
+		}
+		_, steps, _ := runCalling(t, targets)
+		assert.Empty(t, steps)
+		require.NotNil(t, bodyCtx)
+
+		// Inside a step, the client records no step of its own, bound or not.
+		stepCall = func(remote Client, t clientStepTargets) (string, error) {
+			if remote != client {
+				return "", errors.New("the client was bound inside a step")
+			}
+			listed, err := ListWorkflows(remote, WithFilterWorkflowIDs(t.WorkflowID))
+			return fmt.Sprint(len(listed)), err
+		}
+		handle, err := RunWorkflow(serverCtx, steppingWorkflow, targets)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, "1", result)
+		steps, err = GetWorkflowSteps(serverCtx, handle.GetWorkflowID())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"callingStep"}, stepNames(steps))
+	})
+
+	refused := map[string]struct {
+		message string
+		call    func(remote Client, t clientStepTargets) error
+		inStep  bool // Run it in a step too, where it is allowed
+	}{
+	}
+	for name, r := range refused {
+		t.Run("Refused/"+name, func(t *testing.T) {
+			targets := newTargets(t)
+			// The next step takes the step ID the refused call would have taken.
+			call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+				err := r.call(remote, t)
+				if stepErr := aStep(ctx); stepErr != nil {
+					return "", stepErr
+				}
+				if err == nil {
+					return "", errors.New("not refused")
+				}
+				return err.Error(), nil
+			}
+			result, steps, _ := runCalling(t, targets)
+			assert.Contains(t, result, r.message)
+			assert.Equal(t, []string{"aStep"}, stepNames(steps))
+			assert.Equal(t, []int{0}, stepIDs(steps))
+
+			if r.inStep {
+				stepCall = func(remote Client, t clientStepTargets) (string, error) {
+					return "allowed", r.call(remote, t)
+				}
+				handle, err := RunWorkflow(serverCtx, steppingWorkflow, targets)
+				require.NoError(t, err)
+				result, err := handle.GetResult()
+				require.NoError(t, err)
+				assert.Equal(t, "allowed", result)
+			}
+		})
+	}
+
+	t.Run("ADebouncerOnABoundCopyRecordsNothing", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			debouncer := NewDebouncerClient[string, string]("ClientStepsTarget", remote)
+			first, err := debouncer.Debounce(t.Queue, time.Hour, "first")
+			if err != nil {
+				return "", err
+			}
+			second, err := debouncer.Debounce(t.Queue, time.Hour, "second")
+			if err != nil {
+				return "", err
+			}
+			return first.GetWorkflowID() + "|" + second.GetWorkflowID(), aStep(ctx)
+		}
+		result, steps, workflowID := runCalling(t, targets)
+		assert.NotContains(t, result, "error:")
+		assert.Equal(t, []string{"aStep"}, stepNames(steps))
+		assert.Equal(t, []int{0}, stepIDs(steps))
+
+		// Run again in place, the first call now bounces, and the step IDs still line up.
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+		steps, err := GetWorkflowSteps(serverCtx, workflowID)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"aStep"}, stepNames(steps))
+	})
+
+	t.Run("InAStepNothingIsRecorded", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			read, err := RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+				// A copy bound in the body, rebuilt on the step's context, runs in the step.
+				listed, err := ListWorkflows(From(remote.(Context), stepCtx), WithFilterWorkflowIDs(t.WorkflowID))
+				if err != nil {
+					return "", err
+				}
+				values, closed, err := ReadStream[string](client, t.WorkflowID, "stream")
+				if err != nil {
+					return "", err
+				}
+				event, err := GetEvent[string](client, t.WorkflowID, "key", time.Second)
+				return fmt.Sprintf("%d|%v|%t|%s", len(listed), values, closed, event), err
+			}, WithStepName("inStep"))
+			if err != nil {
+				return "", err
+			}
+			return read, aStep(ctx)
+		}
+		result, steps, workflowID := runCalling(t, targets)
+		assert.Equal(t, "1|[stream:t]|true|event:t", result)
+		assert.Equal(t, []string{"inStep", "aStep"}, stepNames(steps))
+		assert.Equal(t, []int{0, 1}, stepIDs(steps))
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+	})
+
+	t.Run("ADebouncerOnABoundCopyIgnoresTheHostTimeout", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			plain, err := NewDebouncerClient[string, string]("ClientStepsTarget", remote).Debounce(t.Queue+"-plain", time.Hour, "plain")
+			if err != nil {
+				return "", err
+			}
+			// A deadline set on the copy itself still times the debounced workflow.
+			timed, cancel := WithTimeout(remote.(Context), 5*time.Minute)
+			defer cancel()
+			own, err := NewDebouncerClient[string, string]("ClientStepsTarget", timed).Debounce(t.Queue+"-timed", time.Hour, "timed")
+			if err != nil {
+				return "", err
+			}
+			return plain.GetWorkflowID() + "|" + own.GetWorkflowID(), nil
+		}
+		hostCtx, cancel := WithTimeout(serverCtx, 10*time.Minute)
+		defer cancel()
+		handle, err := RunWorkflow(hostCtx, callingWorkflow, targets)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		ids := strings.Split(result, "|")
+		require.Len(t, ids, 2, result)
+
+		debounced, err := ListWorkflows(serverCtx, WithFilterWorkflowIDs(ids[0]))
+		require.NoError(t, err)
+		require.Len(t, debounced, 1)
+		assert.Zero(t, debounced[0].Timeout)
+		timed, err := ListWorkflows(serverCtx, WithFilterWorkflowIDs(ids[1]))
+		require.NoError(t, err)
+		require.Len(t, timed, 1)
+		assert.Greater(t, timed[0].Timeout, 4*time.Minute)
+		assert.LessOrEqual(t, timed[0].Timeout, 5*time.Minute)
+	})
+
+	t.Run("ACopyBoundTwiceIsBoundOnce", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			twice := BindWorkflowContext(remote, ctx)
+			debounced, err := NewDebouncerClient[string, string]("ClientStepsTarget", twice).Debounce(t.Queue, time.Hour, "twice")
+			if err != nil {
+				return "", err
+			}
+			if _, err := ListWorkflows(twice, WithFilterWorkflowIDs(t.WorkflowID)); err != nil {
+				return "", err
+			}
+			return debounced.GetWorkflowID(), nil
+		}
+		hostCtx, cancel := WithTimeout(serverCtx, 10*time.Minute)
+		defer cancel()
+		handle, err := RunWorkflow(hostCtx, callingWorkflow, targets)
+		require.NoError(t, err)
+		debouncedID, err := handle.GetResult()
+		require.NoError(t, err)
+
+		steps, err := GetWorkflowSteps(serverCtx, handle.GetWorkflowID())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"DBOSClient.listWorkflows"}, stepNames(steps))
+		assert.Equal(t, []int{0}, stepIDs(steps))
+		debounced, err := ListWorkflows(serverCtx, WithFilterWorkflowIDs(debouncedID))
+		require.NoError(t, err)
+		require.Len(t, debounced, 1)
+		assert.Zero(t, debounced[0].Timeout)
+	})
+
+	t.Run("FromABodyDerivedContextIsOneStep", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			derived, cancel := context.WithTimeout(ctx, time.Minute)
+			defer cancel()
+			listed, err := ListWorkflows(From(remote.(Context), derived), WithFilterWorkflowIDs(t.WorkflowID))
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprint(len(listed)), aStep(ctx)
+		}
+		result, steps, workflowID := runCalling(t, targets)
+		assert.Equal(t, "1", result)
+		assert.Equal(t, []string{"DBOSClient.listWorkflows", "aStep"}, stepNames(steps))
+		assert.Equal(t, []int{0, 1}, stepIDs(steps))
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+	})
+
+	t.Run("ClientCreatedInAWorkflow", func(t *testing.T) {
+		handle, err := RunWorkflow(serverCtx, ownClientWorkflow, "")
+		require.NoError(t, err)
+		listed, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, 1, listed)
+
+		steps, err := GetWorkflowSteps(serverCtx, handle.GetWorkflowID())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"DBOSClient.listWorkflows", "aStep"}, stepNames(steps))
+		assert.Equal(t, listed, replayAll[int](t, serverCtx, handle.GetWorkflowID()))
+	})
+}
