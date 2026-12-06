@@ -476,6 +476,44 @@ func TestClientSteps(t *testing.T) {
 				return asResult(GetStepAggregates(remote, GetStepAggregatesInput{GroupByFunctionName: true, SelectCount: true, WorkflowIDPrefix: []string{t.WorkflowID}}))
 			},
 		},
+		"registerQueue": {
+			steps: []string{"DBOSClient.registerQueue"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				q, err := RegisterQueue(remote, t.Queue+"-registered", WithGlobalConcurrency(3), WithQueueBasePollingInterval(250*time.Millisecond))
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("%s:%d:%s", q.GetName(), *q.GetGlobalConcurrency(), q.GetPollingInterval()), nil
+			},
+		},
+		"retrieveQueue": {
+			steps: []string{"DBOSClient.retrieveQueue"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				q, err := RetrieveQueue(remote, t.Queue)
+				if err != nil {
+					return "", err
+				}
+				return q.GetName(), nil
+			},
+		},
+		"listQueues": {
+			steps: []string{"DBOSClient.listQueues"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				queues, err := ListQueues(remote)
+				for _, q := range queues {
+					if q.GetName() == t.Queue {
+						return q.GetName(), err
+					}
+				}
+				return "missing", err
+			},
+		},
+		"deleteQueue": {
+			steps: []string{"DBOSClient.deleteQueue"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(DeleteQueue(remote, t.Queue))
+			},
+		},
 	}
 
 	for name, c := range cases {
@@ -599,6 +637,26 @@ func TestClientSteps(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, result, replayAll[string](t, serverCtx, workflowID))
 		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+	})
+
+	t.Run("RegisterQueueIsRebuiltFromItsStep", func(t *testing.T) {
+		targets := newTargets(t)
+		name := targets.Queue + "-recorded"
+		call = func(_ Context, remote Client, _ clientStepTargets) (string, error) {
+			q, err := RegisterQueue(remote, name, WithGlobalConcurrency(3))
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("%s:%d", q.GetName(), *q.GetGlobalConcurrency()), nil
+		}
+		result, _, workflowID := runCalling(t, targets)
+		assert.Equal(t, name+":3", result)
+
+		// The queue is gone: a replay reads it back from the step.
+		require.NoError(t, DeleteQueue(client, name))
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+		_, err := RetrieveQueue(client, name)
+		assert.ErrorIs(t, err, ErrQueueNotFound)
 	})
 
 	t.Run("NotAStepOutsideAWorkflowBody", func(t *testing.T) {
