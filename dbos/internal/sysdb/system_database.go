@@ -3174,14 +3174,16 @@ func (s *SysDB) shardedWorkflowChildren(ctx context.Context, workflowID string) 
 }
 
 type ResumeWorkflowsDBInput struct {
-	WorkflowIDs []string
-	QueueName   string
-	Tx          Tx
+	WorkflowIDs       []string
+	QueueName         string
+	QueuePartitionKey string
+	Tx                Tx
 }
 
-// ResumeWorkflows re-enqueues the given workflows onto the specified queue (or the internal
-// queue if unset). It returns the subset of IDs that existed in workflow_status; IDs in
-// terminal states are considered existing even though they are not updated.
+// ResumeWorkflows re-enqueues the given workflows onto the specified queue and partition key,
+// each keeping its own where unset (the internal queue if it has none). It returns the subset
+// of IDs that existed in workflow_status; IDs in terminal states are considered existing even
+// though they are not updated.
 func (s *SysDB) ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInput) ([]string, error) {
 	if len(input.WorkflowIDs) == 0 {
 		return nil, nil
@@ -3195,9 +3197,13 @@ func (s *SysDB) ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInpu
 	anyClause := dialectAnyClause(s.dialect, "workflow_uuid", 4)
 	nowMs := s.dialect.NowMsSQL()
 
+	// Unset, the queue and partition key stay the row's own.
 	queueName := input.QueueName
+	queueSet := "queue_name = $2"
 	if queueName == "" {
 		queueName = models.InternalQueueName
+		// NULLIF: legacy rows stored not-enqueued as '' rather than NULL
+		queueSet = "queue_name = COALESCE(NULLIF(queue_name, ''), $2)"
 	}
 
 	encodedIDs, err := encodeArrayParam(s.dialect, input.WorkflowIDs)
@@ -3213,6 +3219,10 @@ func (s *SysDB) ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInpu
 		models.WorkflowStatusSuccess,
 		models.WorkflowStatusError,
 	}
+	if input.QueuePartitionKey != "" {
+		args = append(args, input.QueuePartitionKey)
+		queueSet += fmt.Sprintf(", queue_partition_key = $%d", len(args))
+	}
 	anyClause += andKey(key, &args)
 
 	// Dialects without data-modifying CTEs (sqlite) split the pg
@@ -3220,10 +3230,10 @@ func (s *SysDB) ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInpu
 	// Needs repeatable read. Reuse the caller's tx when supplied.
 	if !s.dialect.SupportsDataModifyingCTE() {
 		updateQuery := s.RenderSQL(`UPDATE %sworkflow_status
-			SET status = $1, queue_name = $2, recovery_attempts = $3,
+			SET status = $1, %s, recovery_attempts = $3,
 			    workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL,
 			    started_at_epoch_ms = NULL, updated_at = %s, completed_at = NULL
-			WHERE %s AND status NOT IN ($5, $6)`, schemaPrefix, nowMs, anyClause)
+			WHERE %s AND status NOT IN ($5, $6)`, schemaPrefix, queueSet, nowMs, anyClause)
 		selectAnyClause := dialectAnyClause(s.dialect, "workflow_uuid", 1)
 		selectQuery := s.RenderSQL(`SELECT workflow_uuid FROM %sworkflow_status WHERE %s`, schemaPrefix, selectAnyClause)
 
@@ -3278,13 +3288,13 @@ func (s *SysDB) ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInpu
 			SELECT workflow_uuid FROM %sworkflow_status WHERE %s
 		), updated AS (
 			UPDATE %sworkflow_status
-			SET status = $1, queue_name = $2, recovery_attempts = $3,
+			SET status = $1, %s, recovery_attempts = $3,
 			    workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL,
 			    started_at_epoch_ms = NULL, updated_at = %s, completed_at = NULL
 			WHERE %s AND status NOT IN ($5, $6)
 			RETURNING workflow_uuid
 		)
-		SELECT workflow_uuid FROM existing`, schemaPrefix, anyClause, schemaPrefix, nowMs, anyClause)
+		SELECT workflow_uuid FROM existing`, schemaPrefix, anyClause, schemaPrefix, queueSet, nowMs, anyClause)
 
 	var rows Rows
 	if input.Tx != nil {

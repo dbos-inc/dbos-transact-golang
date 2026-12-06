@@ -63,7 +63,8 @@ type GetWorkflowStepsInput struct {
 type GetWorkflowStepsOption func(*GetWorkflowStepsInput)
 
 type ResumeWorkflowInput struct {
-	QueueName string
+	QueueName         string
+	QueuePartitionKey string
 }
 
 type ResumeWorkflowOption func(*ResumeWorkflowInput)

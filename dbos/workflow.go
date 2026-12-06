@@ -5980,10 +5980,19 @@ func DeleteWorkflows(ctx Client, workflowIDs []string, opts ...DeleteWorkflowOpt
 	return ctx.DeleteWorkflows(ctx, workflowIDs, opts...)
 }
 
-// WithResumeQueue re-enqueues the resumed workflow(s) on the specified queue instead of the internal queue.
+// WithResumeQueue re-enqueues the resumed workflow(s) on the specified queue instead of
+// their own queue (the internal queue for a workflow that has none).
 func WithResumeQueue(queueName string) ResumeWorkflowOption {
 	return func(o *models.ResumeWorkflowInput) {
 		o.QueueName = queueName
+	}
+}
+
+// WithResumeQueuePartitionKey re-enqueues the resumed workflow(s) under the given
+// partition key instead of their own.
+func WithResumeQueuePartitionKey(partitionKey string) ResumeWorkflowOption {
+	return func(o *models.ResumeWorkflowInput) {
+		o.QueuePartitionKey = partitionKey
 	}
 }
 
@@ -6021,16 +6030,18 @@ func (c *dbosContext) ResumeWorkflows(_ Client, workflowIDs []string, opts ...Re
 	if isWithinWorkflow {
 		foundIDs, err = runAsTxnOrStep(c, c.systemDB.Sharded(), func(ctx context.Context, tx Tx) ([]string, error) {
 			return c.systemDB.ResumeWorkflows(ctx, sysdb.ResumeWorkflowsDBInput{
-				WorkflowIDs: workflowIDs,
-				QueueName:   params.QueueName,
-				Tx:          tx,
+				WorkflowIDs:       workflowIDs,
+				QueueName:         params.QueueName,
+				QueuePartitionKey: params.QueuePartitionKey,
+				Tx:                tx,
 			})
 		}, WithStepName("DBOS.resumeWorkflow"))
 	} else {
 		foundIDs, err = sysdb.RetryWithResult(c, func() ([]string, error) {
 			return c.systemDB.ResumeWorkflows(c, sysdb.ResumeWorkflowsDBInput{
-				WorkflowIDs: workflowIDs,
-				QueueName:   params.QueueName,
+				WorkflowIDs:       workflowIDs,
+				QueueName:         params.QueueName,
+				QueuePartitionKey: params.QueuePartitionKey,
 			})
 		}, sysdb.WithRetrierLogger(c.logger))
 	}
@@ -6049,13 +6060,18 @@ func (c *dbosContext) ResumeWorkflows(_ Client, workflowIDs []string, opts ...Re
 // ResumeWorkflow resumes a workflow by starting it from its last completed step.
 // You can use this to resume workflows that are cancelled or have exceeded their maximum
 // recovery attempts. You can also use this to start an enqueued workflow immediately,
-// bypassing its queue.
+// bypassing its queue, by resuming it onto the internal queue ("_dbos_internal_queue")
+// with WithResumeQueue.
 // If the workflow is already completed, this is a no-op.
 // Returns a handle that can be used to wait for completion and retrieve results.
 // Returns an error if the workflow does not exist or if the operation fails.
 //
+// The workflow goes back on its own queue (the internal queue if it has none) under its own
+// partition key, unless an option names another.
+//
 // Options:
-//   - WithResumeQueue: re-enqueue the workflow on a named queue instead of the internal queue.
+//   - WithResumeQueue: re-enqueue the workflow on a named queue.
+//   - WithResumeQueuePartitionKey: re-enqueue the workflow under a partition key.
 //
 // Example:
 //
@@ -6090,7 +6106,8 @@ func ResumeWorkflow[R any](ctx Client, workflowID string, opts ...ResumeWorkflow
 // when some IDs are missing.
 //
 // Options:
-//   - WithResumeQueue: re-enqueue the workflows on a named queue instead of the internal queue.
+//   - WithResumeQueue: re-enqueue the workflows on a named queue instead of their own.
+//   - WithResumeQueuePartitionKey: re-enqueue the workflows under a partition key instead of their own.
 //
 // Example:
 //
