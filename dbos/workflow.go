@@ -4529,33 +4529,9 @@ func SetEvent[P any](ctx Context, key string, message P, opts ...SetEventOption)
 
 // getEventResult carries the event value along with its serialization format from the workflow_events table.
 type getEventResult struct {
-	value         *string
-	serialization string
+	Value         *string `json:"value"`         // The stored, still-encoded value; nil when there is none
+	Serialization string  `json:"serialization"` // The serialization the value was stored with
 }
-
-// storedValueJSON is the JSON form of getEventResult and streamEntryWithSerialization.
-type storedValueJSON struct {
-	Value         *string `json:"value"`
-	Serialization string  `json:"serialization"`
-}
-
-func (r *getEventResult) MarshalJSON() ([]byte, error) {
-	return json.Marshal(storedValueJSON{Value: r.value, Serialization: r.serialization})
-}
-
-func (r *getEventResult) UnmarshalJSON(b []byte) error {
-	var stored storedValueJSON
-	if err := json.Unmarshal(b, &stored); err != nil {
-		return err
-	}
-	r.value, r.serialization = stored.Value, stored.Serialization
-	return nil
-}
-
-// GobEncode and GobDecode reuse the JSON form, so a host with the gob serializer can record the value.
-func (r *getEventResult) GobEncode() ([]byte, error) { return r.MarshalJSON() }
-
-func (r *getEventResult) GobDecode(b []byte) error { return r.UnmarshalJSON(b) }
 
 func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout time.Duration) (any, error) {
 	if host, client := c.boundWorkflow(); host != nil {
@@ -4607,7 +4583,7 @@ func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout t
 			return nil, err
 		}
 		if recorded != nil {
-			return &getEventResult{value: recorded.Output, serialization: recorded.Serialization}, deserializeWorkflowError(recorded.ErrStr)
+			return &getEventResult{Value: recorded.Output, Serialization: recorded.Serialization}, deserializeWorkflowError(recorded.ErrStr)
 		}
 	}
 
@@ -4660,7 +4636,7 @@ func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout t
 		if value == nil && timeoutOccurred {
 			return nil, models.NewTimeoutError("", "DBOS.getEvent", fmt.Sprintf("no event found for key '%s' within %v", key, timeout), context.DeadlineExceeded)
 		}
-		return &getEventResult{value: value, serialization: serialization}, nil
+		return &getEventResult{Value: value, Serialization: serialization}, nil
 	}
 
 	// Read the event value and checkpoint the getEvent result in a single transaction.
@@ -4683,7 +4659,7 @@ func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout t
 
 	switch v := out.(type) {
 	case rawStepOutput: // executed now
-		return &getEventResult{value: v.value, serialization: v.serialization}, err
+		return &getEventResult{Value: v.value, Serialization: v.serialization}, err
 	case stepCheckpointedOutcome: // replayed from a recorded checkpoint -- might have been written by a newer execution
 		if err := c.checkpointStillOwned(wfState, "DBOS.getEvent"); err != nil {
 			return nil, err
@@ -4692,7 +4668,7 @@ func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout t
 		if !ok {
 			return nil, models.NewWorkflowExecutionError(workflowID, fmt.Errorf("getEvent checkpoint value is not *string, got %T", v.value))
 		}
-		return &getEventResult{value: value, serialization: v.serialization}, err
+		return &getEventResult{Value: value, Serialization: v.serialization}, err
 	case nil:
 		return nil, err
 	default:
@@ -4737,15 +4713,15 @@ func GetEvent[R any](ctx Client, targetWorkflowID, key string, timeout time.Dura
 			}
 			return *new(R), models.NewWorkflowUnexpectedResultType(workflowID, "*getEventResult", fmt.Sprintf("%T", value))
 		}
-		if result.value == nil {
+		if result.Value == nil {
 			return *new(R), nil
 		}
-		evtDecoder, resolveErr := resolveDecoder[R](result.serialization, getCustomSerializerFromCtx(ctx))
+		evtDecoder, resolveErr := resolveDecoder[R](result.Serialization, getCustomSerializerFromCtx(ctx))
 		if resolveErr != nil {
 			return *new(R), resolveErr
 		}
 		var decodeErr error
-		typedValue, decodeErr = evtDecoder.Decode(result.value)
+		typedValue, decodeErr = evtDecoder.Decode(result.Value)
 		if decodeErr != nil {
 			return *new(R), fmt.Errorf("decoding event value to type %T: %w", *new(R), decodeErr)
 		}
@@ -4950,7 +4926,7 @@ func (c *dbosContext) readStream(workflowID string, key string, snapshot bool, f
 
 			// Send each entry value to the channel
 			for _, entry := range entries {
-				if !send(StreamValue[any]{Value: streamEntryWithSerialization{value: entry.Value, serialization: entry.Serialization}}) {
+				if !send(StreamValue[any]{Value: streamEntryWithSerialization{Value: entry.Value, Serialization: entry.Serialization}}) {
 					return
 				}
 				currentOffset = entry.Offset + 1 // Next offset to read from
@@ -5031,29 +5007,8 @@ func (c *dbosContext) readStream(workflowID string, key string, snapshot bool, f
 
 // streamEntryWithSerialization wraps a stream value with its stored serialization format.
 type streamEntryWithSerialization struct {
-	value         string
-	serialization string
-}
-
-func (e streamEntryWithSerialization) MarshalJSON() ([]byte, error) {
-	return json.Marshal(storedValueJSON{Value: &e.value, Serialization: e.serialization})
-}
-
-// GobEncode and GobDecode reuse the JSON form, so a host with the gob serializer can record the value.
-func (e streamEntryWithSerialization) GobEncode() ([]byte, error) { return e.MarshalJSON() }
-
-func (e *streamEntryWithSerialization) GobDecode(b []byte) error { return e.UnmarshalJSON(b) }
-
-func (e *streamEntryWithSerialization) UnmarshalJSON(b []byte) error {
-	var stored storedValueJSON
-	if err := json.Unmarshal(b, &stored); err != nil {
-		return err
-	}
-	if stored.Value == nil {
-		return errors.New("stream value is null")
-	}
-	e.value, e.serialization = *stored.Value, stored.Serialization
-	return nil
+	Value         string `json:"value"`         // The stored, still-encoded value
+	Serialization string `json:"serialization"` // The serialization the value was stored with
 }
 
 func (c *dbosContext) ReadStream(_ Client, workflowID string, key string, opts ...ReadStreamOption) ([]any, bool, error) {
@@ -5142,11 +5097,11 @@ func ReadStream[R any](ctx Client, workflowID string, key string, opts ...ReadSt
 			if !ok {
 				return nil, false, fmt.Errorf("stream value is not streamEntryWithSerialization, got %T", val)
 			}
-			decoder, resolveErr := resolveDecoder[R](entry.serialization, customSer)
+			decoder, resolveErr := resolveDecoder[R](entry.Serialization, customSer)
 			if resolveErr != nil {
 				return nil, false, resolveErr
 			}
-			decodedValue, decodeErr := decoder.Decode(&entry.value)
+			decodedValue, decodeErr := decoder.Decode(&entry.Value)
 			if decodeErr != nil {
 				return nil, false, fmt.Errorf("decoding stream value to type %T: %w", *new(R), decodeErr)
 			}
@@ -5242,13 +5197,13 @@ func ReadStreamAsync[R any](ctx Client, workflowID string, key string) (<-chan S
 					return
 				}
 
-				asyncDecoder, resolveErr := resolveDecoder[R](entry.serialization, customSer)
+				asyncDecoder, resolveErr := resolveDecoder[R](entry.Serialization, customSer)
 				if resolveErr != nil {
 					send(StreamValue[R]{Err: resolveErr})
 					return
 				}
 
-				decodedValue, decodeErr := asyncDecoder.Decode(&entry.value)
+				decodedValue, decodeErr := asyncDecoder.Decode(&entry.Value)
 				if decodeErr != nil {
 					send(StreamValue[R]{Err: fmt.Errorf("decoding stream value to type %T: %w", *new(R), decodeErr)})
 					return
