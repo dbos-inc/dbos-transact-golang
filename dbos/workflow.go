@@ -4533,9 +4533,42 @@ type getEventResult struct {
 	serialization string
 }
 
+// storedValueJSON is the JSON form of getEventResult and streamEntryWithSerialization.
+type storedValueJSON struct {
+	Value         *string `json:"value"`
+	Serialization string  `json:"serialization"`
+}
+
+func (r *getEventResult) MarshalJSON() ([]byte, error) {
+	return json.Marshal(storedValueJSON{Value: r.value, Serialization: r.serialization})
+}
+
+func (r *getEventResult) UnmarshalJSON(b []byte) error {
+	var stored storedValueJSON
+	if err := json.Unmarshal(b, &stored); err != nil {
+		return err
+	}
+	r.value, r.serialization = stored.Value, stored.Serialization
+	return nil
+}
+
 func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout time.Duration) (any, error) {
 	if host, client := c.boundWorkflow(); host != nil {
-		return getEventAsStep(host, client, targetWorkflowID, key, timeout)
+		result, err := clientStep(host, "getEvent", func() (*getEventResult, error) {
+			value, err := client.GetEvent(client, targetWorkflowID, key, timeout)
+			if err != nil || value == nil {
+				return nil, err
+			}
+			result, ok := value.(*getEventResult)
+			if !ok {
+				return nil, fmt.Errorf("event value is not *getEventResult, got %T", value)
+			}
+			return result, nil
+		})
+		if result == nil {
+			return nil, err // An untyped nil, as the other paths return
+		}
+		return result, err
 	}
 	// GetEvent may run inside or outside a workflow. When inside, it is checkpointed.
 	var wfState *workflowState
@@ -4997,9 +5030,47 @@ type streamEntryWithSerialization struct {
 	serialization string
 }
 
+func (e streamEntryWithSerialization) MarshalJSON() ([]byte, error) {
+	return json.Marshal(storedValueJSON{Value: &e.value, Serialization: e.serialization})
+}
+
+func (e *streamEntryWithSerialization) UnmarshalJSON(b []byte) error {
+	var stored storedValueJSON
+	if err := json.Unmarshal(b, &stored); err != nil {
+		return err
+	}
+	if stored.Value == nil {
+		return errors.New("stream value is null")
+	}
+	e.value, e.serialization = *stored.Value, stored.Serialization
+	return nil
+}
+
 func (c *dbosContext) ReadStream(_ Client, workflowID string, key string, opts ...ReadStreamOption) ([]any, bool, error) {
 	if host, client := c.boundWorkflow(); host != nil {
-		return readStreamAsStep(host, client, workflowID, key, opts)
+		record, err := clientStep(host, "readStream", func() (clientStreamRecord, error) {
+			values, closed, err := client.ReadStream(client, workflowID, key, opts...)
+			if err != nil {
+				return clientStreamRecord{}, err
+			}
+			record := clientStreamRecord{Values: make([]streamEntryWithSerialization, len(values)), Closed: closed}
+			for i, value := range values {
+				entry, ok := value.(streamEntryWithSerialization)
+				if !ok {
+					return clientStreamRecord{}, fmt.Errorf("stream value is not streamEntryWithSerialization, got %T", value)
+				}
+				record.Values[i] = entry
+			}
+			return record, nil
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		values := make([]any, len(record.Values))
+		for i, entry := range record.Values {
+			values[i] = entry
+		}
+		return values, record.Closed, nil
 	}
 	var o readStreamOptions
 	for _, opt := range opts {

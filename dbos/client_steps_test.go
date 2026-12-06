@@ -107,6 +107,11 @@ func secondDatabaseURL(t *testing.T) string {
 	return databaseURL
 }
 
+type clientStepsPayload struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
 type clientStepTargets struct {
 	WorkflowID string // A finished workflow that set an event and wrote a closed stream
 	FailedID   string // A finished workflow with a failed step that ended in an error
@@ -613,6 +618,47 @@ func TestClientSteps(t *testing.T) {
 			assert.Equal(t, result, replayAll[string](t, serverCtx, workflowID))
 		})
 	}
+
+	t.Run("EventsAndStreamsOfAStructInTwoSerializationsReplay", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, _ clientStepTargets) (string, error) {
+			self, err := GetWorkflowID(ctx)
+			if err != nil {
+				return "", err
+			}
+			if err := SetEvent(ctx, "native", clientStepsPayload{Name: "native", Count: 1}); err != nil {
+				return "", err
+			}
+			if err := SetEvent(ctx, "portable", clientStepsPayload{Name: "portable", Count: 2}, WithPortableSetEvent()); err != nil {
+				return "", err
+			}
+			if err := WriteStream(ctx, "mixed", clientStepsPayload{Name: "a", Count: 1}); err != nil {
+				return "", err
+			}
+			if err := WriteStream(ctx, "mixed", clientStepsPayload{Name: "b", Count: 2}, WithPortableWriteStream()); err != nil {
+				return "", err
+			}
+			if err := CloseStream(ctx, "mixed"); err != nil {
+				return "", err
+			}
+			native, err := GetEvent[clientStepsPayload](remote, self, "native", time.Second)
+			if err != nil {
+				return "", err
+			}
+			portable, err := GetEvent[clientStepsPayload](remote, self, "portable", time.Second)
+			if err != nil {
+				return "", err
+			}
+			values, closed, err := ReadStream[clientStepsPayload](remote, self, "mixed")
+			return fmt.Sprintf("%+v|%+v|%+v|%t", native, portable, values, closed), err
+		}
+		result, steps, workflowID := runCalling(t, targets)
+		assert.Equal(t, "{Name:native Count:1}|{Name:portable Count:2}|[{Name:a Count:1} {Name:b Count:2}]|true", result)
+		names := stepNames(steps)
+		assert.Equal(t, []string{"DBOSClient.getEvent", "DBOSClient.getEvent", "DBOSClient.readStream"}, names[len(names)-3:])
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
+		assert.Equal(t, result, replayAll[string](t, serverCtx, workflowID))
+	})
 
 	t.Run("EnqueueRecordsAChildAndAReplayDoesNotEnqueueAgain", func(t *testing.T) {
 		targets := newTargets(t)
