@@ -21,25 +21,11 @@ import (
 //	handle, err := dbos.Enqueue[string](remote, "queue", "RemoteWorkflow", input)
 func BindWorkflowContext(client Client, workflow Context) Client {
 	host, ok := workflow.(*dbosContext)
-	if !ok || workflowBodyOf(host) == nil {
+	c, isClient := client.(*dbosContext)
+	if !ok || !isClient || c.config == nil || !c.config.isClient || bodyStateOf(host) == nil {
 		return client
 	}
-	if c, ok := client.(*dbosContext); ok && c.config != nil && c.config.isClient {
-		values := context.Context(c.ctx)
-		if bound, isBound := bindingOf(c.ctx); isBound {
-			values = bound.values // Rebinding a bound copy binds the client underneath it
-		}
-		return c.clone(boundClientCtx{Context: host, values: values})
-	}
-	return client
-}
-
-// workflowBodyOf returns ctx if it is running a workflow's body, and nil otherwise.
-func workflowBodyOf(ctx *dbosContext) *dbosContext {
-	if bodyStateOf(ctx) == nil {
-		return nil
-	}
-	return ctx
+	return c.clone(boundClientCtx{Context: host, values: c.ctx})
 }
 
 // bodyStateOf returns the workflow state of ctx if it is running a workflow's body, and nil otherwise.
@@ -54,62 +40,24 @@ func bodyStateOf(ctx *dbosContext) *workflowState {
 	return st
 }
 
-// boundClientCtx is cancelled with the workflow and carries the client's values.
+// boundClientCtx is the workflow's context (cancellation, deadline, workflow state) with the client's values.
 type boundClientCtx struct {
 	context.Context
 	values context.Context
 }
 
-type boundClientKey struct{}
-
-type hostKey struct{}
-
 func (c boundClientCtx) Value(key any) any {
-	if _, ok := key.(boundClientKey); ok {
-		return c
+	if key == workflowStateKey {
+		return c.Context.Value(key)
 	}
 	return c.values.Value(key)
 }
 
-// bindingOf returns the binding BindWorkflowContext put on ctx, if any.
-func bindingOf(ctx context.Context) (boundClientCtx, bool) {
-	bound, ok := ctx.Value(boundClientKey{}).(boundClientCtx)
-	return bound, ok
-}
-
-// hostOf returns the nearest workflow (not client) context in ctx's chain, or nil.
-func hostOf(ctx context.Context) *dbosContext {
-	if host, ok := ctx.Value(hostKey{}).(*dbosContext); ok {
-		return host
-	}
-	return nil
-}
-
-// detachedCtx reports neither a binding, a host, nor a workflow state.
-type detachedCtx struct{ context.Context }
-
-func (c detachedCtx) Value(key any) any {
-	switch key.(type) {
-	case boundClientKey, hostKey:
-		return nil
-	}
-	if key == workflowStateKey {
-		return nil
-	}
-	return c.Context.Value(key)
-}
-
-// clientDeadline is the deadline the plain client would give c's operations: the client's own or one set on c, never the host's.
-func (c *dbosContext) clientDeadline(host *dbosContext) (deadline time.Time, ok bool) {
-	if d, set := c.Deadline(); set {
-		if hostDeadline, hostSet := host.Deadline(); !hostSet || d.Before(hostDeadline) {
-			deadline, ok = d, true
-		}
-	}
-	if bound, isBound := bindingOf(c.ctx); isBound {
-		if d, set := bound.values.Deadline(); set && (!ok || d.Before(deadline)) {
-			deadline, ok = d, true
-		}
+// clientDeadline is the deadline set on c itself; the host's is not the client's.
+func (c *dbosContext) clientDeadline(host *dbosContext) (time.Time, bool) {
+	deadline, ok := c.Deadline()
+	if hostDeadline, hostSet := host.Deadline(); ok && hostSet && !deadline.Before(hostDeadline) {
+		return time.Time{}, false
 	}
 	return deadline, ok
 }
@@ -123,33 +71,19 @@ type deadlineCtx struct {
 
 func (c deadlineCtx) Deadline() (time.Time, bool) { return c.deadline, c.ok }
 
-// unbound returns c with a context that reports neither a binding nor a workflow state.
-func (c *dbosContext) unbound() *dbosContext {
-	return c.clone(detachedCtx{c.ctx})
-}
-
-// boundWorkflow returns the workflow body c records its operations in and c unbound, or nil.
+// boundWorkflow returns the workflow whose body the client c is bound to and c as a plain client, or nil.
 func (c *dbosContext) boundWorkflow() (host, client *dbosContext) {
 	if c.config == nil || !c.config.isClient {
 		return nil, nil
 	}
-	st, ok := c.ctx.Value(workflowStateKey).(*workflowState)
-	inWorkflow := ok && st != nil
-	if inWorkflow && st.isWithinStep {
-		return nil, nil // A copy rebuilt on a step's context (From) follows the rules of a Context in that step
-	}
-	if bound, isBound := bindingOf(c.ctx); isBound {
-		host = workflowBodyOf(hostOf(bound.Context))
-	} else if inWorkflow {
-		// A client rebuilt (From) on a context derived from a workflow body's is bound to that workflow
-		if h := hostOf(c.ctx); bodyStateOf(h) == st {
-			host = h
-		}
-	}
-	if host == nil {
+	st := bodyStateOf(c)
+	if st == nil {
 		return nil, nil
 	}
-	return host, c.unbound()
+	if host, _ = st.workflowCtx.(*dbosContext); host == nil {
+		return nil, nil
+	}
+	return host, c.clone(context.WithValue(c.ctx, workflowStateKey, nil))
 }
 
 // clientStep runs fn as the step DBOSClient.<name> of host.

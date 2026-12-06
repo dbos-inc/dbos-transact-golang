@@ -1502,7 +1502,7 @@ func TestClientSteps(t *testing.T) {
 		assert.Equal(t, []string{"aStep"}, stepNames(steps))
 	})
 
-	t.Run("AServerContextOnACopyContextIsNotBound", func(t *testing.T) {
+	t.Run("AWorkflowContextOnACopyContextRunsInTheWorkflow", func(t *testing.T) {
 		targets := newTargets(t)
 		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
 			derived, cancel := context.WithTimeout(remote.(Context), time.Minute)
@@ -1513,12 +1513,14 @@ func TestClientSteps(t *testing.T) {
 			}
 			return fmt.Sprint(len(listed)), aStep(ctx)
 		}
-		result, steps, _ := runCalling(t, targets)
+		result, steps, workflowID := runCalling(t, targets)
 		assert.Equal(t, "1", result)
-		assert.Equal(t, []string{"aStep"}, stepNames(steps))
+		assert.Equal(t, []string{"DBOS.listWorkflows", "aStep"}, stepNames(steps))
+		assert.Equal(t, []int{0, 1}, stepIDs(steps))
+		assert.Equal(t, result, rerunInPlace[string](t, serverCtx, workflowID))
 	})
 
-	t.Run("AWorkflowStartedOnACopyContextIsNotBound", func(t *testing.T) {
+	t.Run("AWorkflowStartedOnACopyContextIsAChild", func(t *testing.T) {
 		targets := newTargets(t)
 		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
 			derived, cancel := context.WithTimeout(remote.(Context), time.Minute)
@@ -1532,12 +1534,15 @@ func TestClientSteps(t *testing.T) {
 			}
 			return handle.GetWorkflowID(), aStep(ctx)
 		}
-		startedID, steps, _ := runCalling(t, targets)
-		assert.Equal(t, []string{"aStep"}, stepNames(steps))
+		startedID, steps, workflowID := runCalling(t, targets)
+		assert.Equal(t, []string{"ClientStepsListing", "DBOS.getResult", "aStep"}, stepNames(steps))
+		assert.Equal(t, []int{0, 1, 2}, stepIDs(steps))
+		assert.Equal(t, startedID, steps[0].ChildWorkflowID)
 		started, err := GetWorkflowSteps(serverCtx, startedID)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"DBOS.listWorkflows", "aStep"}, stepNames(started))
 		assert.Equal(t, []int{0, 1}, stepIDs(started))
+		assert.Equal(t, startedID, rerunInPlace[string](t, serverCtx, workflowID))
 	})
 
 	t.Run("ABoundCopyInAnotherWorkflowBindsThatWorkflow", func(t *testing.T) {
