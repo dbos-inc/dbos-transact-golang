@@ -115,67 +115,33 @@ func conductorRefusal(operation string) error {
 	return models.NewInvalidOptionError(fmt.Sprintf("%s is not supported on a Client that reaches its application through Conductor", operation))
 }
 
-// conductorShardKeys is the shard key bound on c for each workflow ID, "" where none is.
-func (c *dbosContext) conductorShardKeys(workflowIDs []string) []string {
-	keys := make([]string, len(workflowIDs))
+// conductorShardKey is the shard key bound on c for workflowIDs: an operation through Conductor addresses its workflows under one key, or none.
+func (c *dbosContext) conductorShardKey(workflowIDs []string) (string, error) {
+	var key string
 	for i, id := range workflowIDs {
-		keys[i] = sysdb.BoundShardKey(c, id)
+		bound := sysdb.BoundShardKey(c, id)
+		if i > 0 && bound != key {
+			return "", models.NewInvalidOptionError("an operation through Conductor addresses its workflows under one shard key: call it once per shard key")
+		}
+		key = bound
 	}
-	return keys
+	return key, nil
 }
 
-// listThroughConductor lists workflows as stored. Workflow IDs bound to shard keys are listed under their own key, one listing per key.
+// listThroughConductor lists workflows as stored; workflow IDs bound to a shard key are listed under it.
 func (c *dbosContext) listThroughConductor(ctx context.Context, input sysdb.ListWorkflowsDBInput) ([]WorkflowStatus, error) {
-	var keys []string
-	idsByKey := make(map[string][]string)
-	for _, id := range input.WorkflowIDs {
-		key := sysdb.BoundShardKey(c, id)
-		if _, seen := idsByKey[key]; !seen {
-			keys = append(keys, key)
+	key, err := c.conductorShardKey(input.WorkflowIDs)
+	if err != nil {
+		return nil, err
+	}
+	if key != "" {
+		// A shard key filter still applies: workflows bound to a key outside it are not listed.
+		if input.ShardKeys != nil && !slices.Contains(input.ShardKeys, key) {
+			return []WorkflowStatus{}, nil
 		}
-		idsByKey[key] = append(idsByKey[key], id)
+		input.ShardKeys = []string{key}
 	}
-	if len(keys) == 0 || (len(keys) == 1 && keys[0] == "") {
-		return c.conductorClient.ListWorkflows(ctx, input)
-	}
-	var listings []sysdb.ListWorkflowsDBInput
-	for _, key := range keys {
-		listing := input
-		listing.WorkflowIDs = idsByKey[key]
-		if key != "" {
-			// A shard key filter still applies: a workflow bound to a key outside it is not listed.
-			if input.ShardKeys != nil && !slices.Contains(input.ShardKeys, key) {
-				continue
-			}
-			listing.ShardKeys = []string{key}
-		}
-		listings = append(listings, listing)
-	}
-	switch len(listings) {
-	case 0:
-		return []WorkflowStatus{}, nil
-	case 1:
-		return c.conductorClient.ListWorkflows(ctx, listings[0])
-	}
-	// Each listing returns up to offset + limit rows; the page is cut from their merge.
-	var upTo *int
-	if input.Limit != nil {
-		n := *input.Limit
-		if input.Offset != nil {
-			n += *input.Offset
-		}
-		upTo = &n
-	}
-	var merged []WorkflowStatus
-	for _, listing := range listings {
-		listing.Offset, listing.Limit = nil, upTo
-		listed, err := c.conductorClient.ListWorkflows(ctx, listing)
-		if err != nil {
-			return nil, err
-		}
-		merged = append(merged, listed...)
-	}
-	return sysdb.MergedPage(merged, input), nil
+	return c.conductorClient.ListWorkflows(ctx, input)
 }
 
 // enqueueThroughConductor sends an enqueue, its input encoded as an enqueue into the system database encodes it.
@@ -423,19 +389,27 @@ func retrieveError(what string, err error) error {
 	return fmt.Errorf("%s: %w", what, err)
 }
 
-// cancelThroughConductor, deleteThroughConductor and resumeThroughConductor send each ID with its bound shard key; an empty ID list sends nothing.
+// cancelThroughConductor, deleteThroughConductor and resumeThroughConductor send the IDs with their bound shard key; an empty ID list sends nothing.
 func (c *dbosContext) cancelThroughConductor(workflowIDs []string, cancelChildren bool) error {
 	if len(workflowIDs) == 0 {
 		return nil
 	}
-	return c.conductorClient.CancelWorkflows(c, sysdb.CancelWorkflowsDBInput{WorkflowIDs: workflowIDs, CancelChildren: cancelChildren}, c.conductorShardKeys(workflowIDs))
+	key, err := c.conductorShardKey(workflowIDs)
+	if err != nil {
+		return err
+	}
+	return c.conductorClient.CancelWorkflows(c, sysdb.CancelWorkflowsDBInput{WorkflowIDs: workflowIDs, CancelChildren: cancelChildren}, key)
 }
 
 func (c *dbosContext) deleteThroughConductor(workflowIDs []string, deleteChildren bool) error {
 	if len(workflowIDs) == 0 {
 		return nil
 	}
-	return c.conductorClient.DeleteWorkflows(c, sysdb.DeleteWorkflowsDBInput{WorkflowIDs: workflowIDs, DeleteChildren: deleteChildren}, c.conductorShardKeys(workflowIDs))
+	key, err := c.conductorShardKey(workflowIDs)
+	if err != nil {
+		return err
+	}
+	return c.conductorClient.DeleteWorkflows(c, sysdb.DeleteWorkflowsDBInput{WorkflowIDs: workflowIDs, DeleteChildren: deleteChildren}, key)
 }
 
 // resumeThroughConductor returns handles to the workflows that exist: a resume through Conductor does not say which do, so they are listed first.
@@ -453,14 +427,17 @@ func (c *dbosContext) resumeThroughConductor(workflowIDs []string, queueName, qu
 		exists[workflow.ID] = true
 	}
 	if len(listed) > 0 {
-		keys := c.conductorShardKeys(workflowIDs)
-		input := sysdb.ResumeWorkflowsDBInput{WorkflowIDs: workflowIDs, QueueName: queueName, QueuePartitionKey: queuePartitionKey}
-		if err := c.conductorClient.ResumeWorkflows(c, input, keys); err != nil {
+		key, err := c.conductorShardKey(workflowIDs)
+		if err != nil {
 			return nil, err
 		}
-		for i, id := range workflowIDs {
+		input := sysdb.ResumeWorkflowsDBInput{WorkflowIDs: workflowIDs, QueueName: queueName, QueuePartitionKey: queuePartitionKey}
+		if err := c.conductorClient.ResumeWorkflows(c, input, key); err != nil {
+			return nil, err
+		}
+		for _, id := range workflowIDs {
 			if exists[id] {
-				handles = append(handles, newWorkflowPollingHandle[any](c, id, keys[i]))
+				handles = append(handles, newWorkflowPollingHandle[any](c, id, key))
 			}
 		}
 	}

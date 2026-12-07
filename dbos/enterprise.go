@@ -80,9 +80,9 @@ type ConductorClient interface {
 	Shutdown(timeout time.Duration) error
 	ListWorkflows(ctx context.Context, input sysdb.ListWorkflowsDBInput) ([]WorkflowStatus, error) // Input, output and error as stored
 	ListSteps(ctx context.Context, input sysdb.GetWorkflowStepsInput, shardKey string) ([]sysdb.StepRow, error)
-	CancelWorkflows(ctx context.Context, input sysdb.CancelWorkflowsDBInput, shardKeys []string) error // shardKeys: one per ID, "" for none
-	DeleteWorkflows(ctx context.Context, input sysdb.DeleteWorkflowsDBInput, shardKeys []string) error
-	ResumeWorkflows(ctx context.Context, input sysdb.ResumeWorkflowsDBInput, shardKeys []string) error
+	CancelWorkflows(ctx context.Context, input sysdb.CancelWorkflowsDBInput, shardKey string) error // shardKey: of every ID, "" for none
+	DeleteWorkflows(ctx context.Context, input sysdb.DeleteWorkflowsDBInput, shardKey string) error
+	ResumeWorkflows(ctx context.Context, input sysdb.ResumeWorkflowsDBInput, shardKey string) error
 	ForkWorkflow(ctx context.Context, input ForkWorkflowInput, shardKey string) (string, error)
 	RewindWorkflow(ctx context.Context, input models.RewindWorkflowInput, shardKey string) error
 	Enqueue(ctx context.Context, queueName string, options models.EnqueueOptions) (string, error) // Input encoded, workflow ID chosen
