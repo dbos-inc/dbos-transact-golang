@@ -22,6 +22,9 @@ import (
 
 const conductorClientFeature = "A Client with a ConductorAPIKey"
 
+// How often a Client through Conductor asks again for an event that is not set yet.
+const conductorEventPollInterval = time.Second
+
 // ConductorRequestError is a request that Conductor refused or could not relay, or that an executor failed; the Client never sends it again itself.
 type ConductorRequestError struct {
 	Message   string
@@ -245,6 +248,69 @@ func (c *dbosContext) enqueueThroughConductor(queueName, workflowName string, in
 		return nil, err
 	}
 	return newWorkflowPollingHandle[any](c, enqueuedID, shardKey), nil
+}
+
+// sendThroughConductor sends messages encoded as a send into the system database encodes them.
+func (c *dbosContext) sendThroughConductor(messages []SendMessage, options *sendOptions) error {
+	if options.txSet {
+		return conductorRefusal("WithSendTransaction")
+	}
+	sendSer := resolveEncoder(c)
+	if options.usePortableSerializer {
+		sendSer = newPortableSerializer[any]()
+	}
+	rows := make([]sysdb.WorkflowSendRow, len(messages))
+	for i, m := range messages {
+		encoded, err := sendSer.Encode(m.Message)
+		if err != nil {
+			return fmt.Errorf("failed to serialize message[%d]: %w", i, err)
+		}
+		shardKey := m.ShardKey
+		if shardKey == "" {
+			shardKey = sysdb.BoundShardKey(c, m.DestinationID)
+		}
+		// Chosen here, so a send Conductor relays twice delivers once.
+		idempotencyKey := m.IdempotencyKey
+		if idempotencyKey == "" {
+			idempotencyKey = uuid.New().String()
+		}
+		rows[i] = sysdb.WorkflowSendRow{
+			DestinationID:  m.DestinationID,
+			Message:        encoded,
+			Topic:          m.Topic,
+			Serialization:  sendSer.Name(),
+			IdempotencyKey: idempotencyKey,
+			ShardKey:       shardKey,
+		}
+	}
+	return c.conductorClient.Send(c, sysdb.WorkflowSendInput{Messages: rows, SendToForks: options.sendToForks})
+}
+
+// getEventThroughConductor reads the event every second until it is set or timeout passes.
+func (c *dbosContext) getEventThroughConductor(targetWorkflowID, key string, timeout time.Duration) (any, error) {
+	deadline := time.Now().Add(timeout)
+	shardKey := sysdb.BoundShardKey(c, targetWorkflowID)
+	for {
+		value, serialization, err := c.conductorClient.GetEvent(c, targetWorkflowID, key, shardKey)
+		if err != nil {
+			return nil, err
+		}
+		if value != nil {
+			if serialization == "" {
+				serialization = resolveEncoder(c).Name()
+			}
+			return &getEventResult{Value: value, Serialization: serialization}, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, models.NewTimeoutError("", "DBOS.getEvent", fmt.Sprintf("no event found for key '%s' within %v", key, timeout), context.DeadlineExceeded)
+		}
+		select {
+		case <-time.After(min(conductorEventPollInterval, remaining)):
+		case <-c.Done():
+			return nil, context.Cause(c)
+		}
+	}
 }
 
 // awaitResultThroughConductor lists the workflow, without its input, every pollInterval until it is no longer active.

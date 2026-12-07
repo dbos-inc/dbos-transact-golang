@@ -4164,6 +4164,9 @@ func sendOpName(stepName string) string {
 }
 
 func (c *dbosContext) sendMessages(messages []SendMessage, stepName string, options *sendOptions) error {
+	if c.conductorClient != nil {
+		return c.sendThroughConductor(messages, options)
+	}
 	isWithinWorkflow := false
 	wfState, ok := c.Value(workflowStateKey).(*workflowState)
 	if ok && wfState != nil {
@@ -4620,6 +4623,9 @@ func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout t
 			return nil, err // An untyped nil, as the other paths return
 		}
 		return result, err
+	}
+	if c.conductorClient != nil {
+		return c.getEventThroughConductor(targetWorkflowID, key, timeout)
 	}
 	// GetEvent may run inside or outside a workflow. When inside, it is checkpointed.
 	var wfState *workflowState
