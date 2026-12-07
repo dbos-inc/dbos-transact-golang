@@ -398,3 +398,13 @@ func TestConnStringSetsPoolMaxConns(t *testing.T) {
 		}
 	}
 }
+
+func TestRateLimitColumnsKeepThePeriod(t *testing.T) {
+	for ms := int64(0); ms <= 100_000; ms++ { // Truncation read 1.001s back as 1.000999999s, and 2.09s as 2.089999999s.
+		limiter := &models.RateLimiter{Limit: 1, Period: time.Duration(ms) * time.Millisecond}
+		limit, periodSec := rateLimitToColumns(limiter)
+		if got := rateLimitFromColumns(limit, periodSec); *got != *limiter {
+			t.Fatalf("period %v read back as %v", limiter.Period, got.Period)
+		}
+	}
+}

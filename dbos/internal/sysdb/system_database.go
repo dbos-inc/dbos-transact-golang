@@ -7086,7 +7086,7 @@ func scanQueueRow(row Row) (*models.QueueConfig, error) {
 	if applicationName != nil {
 		q.ApplicationName = *applicationName
 	}
-	base := time.Duration(pollingIntervalSec * float64(time.Second))
+	base := time.Duration(math.Round(pollingIntervalSec * float64(time.Second)))
 	if base <= 0 {
 		base = models.DefaultBasePollingInterval
 	}
@@ -7101,7 +7101,7 @@ func rateLimitFromColumns(max *int, periodSec *float64) *models.RateLimiter {
 	}
 	var period time.Duration
 	if periodSec != nil {
-		period = time.Duration(*periodSec * float64(time.Second))
+		period = time.Duration(math.Round(*periodSec * float64(time.Second)))
 	}
 	return &models.RateLimiter{Limit: *max, Period: period}
 }
