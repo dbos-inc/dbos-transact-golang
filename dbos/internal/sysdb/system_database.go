@@ -7919,9 +7919,22 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 		return "", "", errors.New("scheduled input encoder is not configured")
 	}
 
+	// One ID for every attempt, so a retry after a commit whose reply was lost enqueues nothing new.
+	now := time.Now()
+	workflowID := fmt.Sprintf("sched-%s-trigger-%s", scheduleName, now.Format(time.RFC3339Nano))
+	shardKey, err := RetryWithResult(ctx, func() (string, error) {
+		return s.triggerScheduleAs(ctx, scheduleName, workflowID, now)
+	}, WithRetrierLogger(s.logger))
+	if err != nil {
+		return "", "", err
+	}
+	return workflowID, shardKey, nil
+}
+
+func (s *SysDB) triggerScheduleAs(ctx context.Context, scheduleName, workflowID string, now time.Time) (string, error) {
 	tx, err := s.pool.BeginTx(ctx, TxOptions{})
 	if err != nil {
-		return "", "", fmt.Errorf("failed to begin transaction: %w", err)
+		return "", fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
@@ -7933,10 +7946,10 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 	}
 	schedule, err := s.GetSchedule(ctx, GetScheduleDBInput{ScheduleName: scheduleName, Tx: readTx})
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	if schedule == nil {
-		return "", "", fmt.Errorf("schedule not found: %s", scheduleName)
+		return "", fmt.Errorf("schedule not found: %s", scheduleName)
 	}
 
 	queueName := schedule.QueueName
@@ -7944,12 +7957,9 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 		queueName = models.InternalQueueName
 	}
 
-	now := time.Now()
-	workflowID := fmt.Sprintf("sched-%s-trigger-%s", scheduleName, now.Format(time.RFC3339Nano))
-
 	encodedInput, serName, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, now, schedule.Context)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to encode scheduled workflow input: %w", err)
+		return "", fmt.Errorf("failed to encode scheduled workflow input: %w", err)
 	}
 
 	// The schedule's owner routes its runs, whoever fires them; an unclaimed
@@ -7986,14 +7996,14 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 	}
 
 	if _, err := s.InsertWorkflowStatus(ctx, InsertWorkflowStatusDBInput{Status: status, Tx: tx}); err != nil {
-		return "", "", fmt.Errorf("failed to enqueue triggered workflow: %w", err)
+		return "", fmt.Errorf("failed to enqueue triggered workflow: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return "", "", fmt.Errorf("failed to commit transaction: %w", err)
+		return "", fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
-	return workflowID, schedule.ShardKey, nil
+	return schedule.ShardKey, nil
 }
 
 /*******************************/
