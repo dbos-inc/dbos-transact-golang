@@ -277,6 +277,7 @@ type Client interface {
 	SetLatestApplicationVersion(_ Client, versionName string) error                         // Mark the named version as latest by bumping its timestamp to now
 	RenameApplication(_ Client, input RenameApplicationInput) (ApplicationRowCounts, error) // Re-own system database rows after an application is renamed
 
+	CheckConnection(_ Client) error                 // Fail unless the system database, or Conductor for a Client created with a ConductorAPIKey, can be reached
 	Shutdown(_ Client, timeout time.Duration) error // Gracefully shutdown all DBOS resources; returns an error if the timeout expired before they all stopped. Only valid on the Context returned by NewContext
 }
 
@@ -354,8 +355,11 @@ type dbosContext struct {
 	queueRunner        *queueRunner
 	queueRunnerStarted atomic.Bool
 
-	// Conductor client
+	// The executor's connection to Conductor, which serves Conductor's requests; not a client (see conductorClient)
 	conductor ConductorConnection
+
+	// A Client's transport to its application through Conductor, in place of a system database
+	conductorClient ConductorClient
 
 	// Auto-upgrade, started by Launch when a workflow enrolled
 	autoUpgrader *autoUpgradeLoop
@@ -495,6 +499,7 @@ func (c *dbosContext) clone(ctx context.Context) *dbosContext {
 		kafkaRegistration:       c.kafkaRegistration,
 		dataSources:             c.dataSources,
 		suspend:                 c.suspend,
+		conductorClient:         c.conductorClient,
 	}
 	return childCtx
 }
@@ -856,7 +861,7 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 }
 
 // ClientConfig holds configuration parameters for NewClient. Exactly one of
-// DatabaseURL, SystemDBPool, or SQLiteSystemDB must be set.
+// DatabaseURL, SystemDBPool, SQLiteSystemDB, or ConductorAPIKey must be set.
 type ClientConfig struct {
 	// DatabaseURL is the system-database connection string: a Postgres URL or key=value
 	// DSN, or a sqlite URL (sqlite:/path/to.db, sqlite:relative.db, or sqlite::memory:).
@@ -873,6 +878,8 @@ type ClientConfig struct {
 	SystemDBStartupTimeout         time.Duration   // Maximum time for system-database connection and schema verification (defaults to 2 minutes)
 	SystemDBIdleTransactionTimeout time.Duration   // Postgres idle_in_transaction_session_timeout for the connections the client creates (defaults to 1 minute; negative leaves the server setting)
 	Sharding                       bool            // Connect to a sharded system database, which needs go.dbos.dev/dbos-enterprise-go (see Config.Sharding)
+	ConductorAPIKey                string          // Reach the application AppName through DBOS Conductor instead of its system database; needs go.dbos.dev/dbos-enterprise-go
+	ConductorURL                   string          // The Conductor URL, for a self-hosted Conductor; requires ConductorAPIKey (defaults to DBOS Cloud's, after DBOS_DOMAIN)
 }
 
 // NewClient creates a new DBOS client with the provided configuration.
@@ -895,6 +902,9 @@ func NewClient(ctx context.Context, config ClientConfig) (Client, error) {
 	if ctx != nil {
 		// A client created with a workflow's Context or a bound copy is not part of that workflow
 		ctx = context.WithValue(ctx, workflowStateKey, nil)
+	}
+	if config.ConductorAPIKey != "" || config.ConductorURL != "" {
+		return newConductorClient(ctx, config)
 	}
 	appName := config.AppName
 	if appName == "" {
@@ -1190,6 +1200,13 @@ func (c *dbosContext) Shutdown(_ Client, timeout time.Duration) error {
 		c.logger.Debug("Shutting down conductor")
 		if err := c.conductor.Shutdown(timeout); err != nil {
 			pending = append(pending, "conductor")
+		}
+	}
+
+	if c.conductorClient != nil {
+		c.logger.Debug("Shutting down the Conductor connection")
+		if err := c.conductorClient.Shutdown(timeout); err != nil {
+			pending = append(pending, "conductor connection")
 		}
 	}
 

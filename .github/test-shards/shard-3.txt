@@ -13,6 +13,7 @@ TestClientSchedules
 TestClientSteps
 TestConcurrentStartRaceSameExecutor
 TestConcurrentWorkflows
+TestConductorClientConfig
 TestConfiguredInstanceInterfaceWorkflows
 TestCustomSqlitePool
 TestDatabaseBackedQueueConfigReload

@@ -66,6 +66,34 @@ func registeredConductorFactory() ConductorFactory {
 	return conductorFactory
 }
 
+// ConductorClientOptions configures the Conductor connection of a Client created with a Conductor API key.
+type ConductorClientOptions struct {
+	AppName string
+	URL     string
+	APIKey  string
+	Logger  *slog.Logger
+}
+
+type ConductorClientFactory func(opts ConductorClientOptions) (ConductorClient, error)
+
+var (
+	conductorClientFactoryMu sync.RWMutex
+	conductorClientFactory   ConductorClientFactory
+)
+
+// RegisterConductorClientFactory makes NewClient with a Conductor API key available. The commercial module calls it from its init function.
+func RegisterConductorClientFactory(f ConductorClientFactory) {
+	conductorClientFactoryMu.Lock()
+	defer conductorClientFactoryMu.Unlock()
+	conductorClientFactory = f
+}
+
+func registeredConductorClientFactory() ConductorClientFactory {
+	conductorClientFactoryMu.RLock()
+	defer conductorClientFactoryMu.RUnlock()
+	return conductorClientFactory
+}
+
 // AutoUpgradeOptions configures the auto-upgrade pass the commercial module builds.
 type AutoUpgradeOptions struct {
 	GracePeriod time.Duration // Config.AutoUpgradeGracePeriod
