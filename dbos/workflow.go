@@ -7102,7 +7102,7 @@ func ListWorkflows(ctx Client, opts ...ListWorkflowsOption) ([]WorkflowStatus, e
 // GetWorkflowStepsInput holds optional parameters for GetWorkflowSteps.
 
 // WithStepsLoadOutput controls whether to load step output data.
-// When unset, output is loaded only if the DBOS context has been launched.
+// When unset, output is loaded on a Client, and on a DBOS context once it has been launched.
 func WithStepsLoadOutput(loadOutput bool) GetWorkflowStepsOption {
 	return func(o *models.GetWorkflowStepsInput) {
 		o.LoadOutput = &loadOutput
