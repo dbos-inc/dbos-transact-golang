@@ -2593,6 +2593,9 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	if host, client := c.boundWorkflow(); host != nil {
 		return c.enqueueFromWorkflow(host, client, queueName, workflowName, input, params, opts)
 	}
+	if c.conductorClient != nil {
+		return c.enqueueThroughConductor(queueName, workflowName, input, params)
+	}
 	var shardKey string
 	if params.shardKey != nil {
 		if *params.shardKey == "" {

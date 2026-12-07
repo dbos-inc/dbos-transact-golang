@@ -164,6 +164,89 @@ func (c *dbosContext) listThroughConductor(ctx context.Context, input sysdb.List
 	})
 }
 
+// enqueueThroughConductor sends an enqueue, its input encoded as an enqueue into the system database encodes it.
+func (c *dbosContext) enqueueThroughConductor(queueName, workflowName string, input any, params *enqueueOptions) (WorkflowHandle[any], error) {
+	switch {
+	case params.txSet:
+		return nil, conductorRefusal("WithEnqueueTransaction")
+	case params.isDebounced:
+		return nil, conductorRefusal("Debouncing")
+	case params.assumedRole != "":
+		return nil, conductorRefusal("WithEnqueueAssumedRole")
+	case len(queueName) == 0:
+		return nil, models.NewInvalidOptionError("queue name is required")
+	case len(workflowName) == 0:
+		return nil, models.NewInvalidOptionError("workflow name is required")
+	case len(params.queuePartitionKey) > 0 && len(params.deduplicationID) > 0:
+		return nil, models.NewInvalidOptionError("partition key and deduplication ID cannot be used together")
+	case params.deduplicationPolicy != DeduplicationPolicyReject && len(params.deduplicationID) == 0:
+		return nil, models.NewInvalidOptionError("a deduplication policy requires a deduplication ID")
+	case params.priority > uint(math.MaxInt):
+		return nil, models.NewInvalidOptionError(fmt.Sprintf("priority %d exceeds maximum allowed value %d", params.priority, math.MaxInt))
+	}
+	var shardKey string
+	if params.shardKey != nil {
+		if *params.shardKey == "" {
+			return nil, models.NewInvalidOptionError("invalid shard key: a shard key must be a non-empty string")
+		}
+		shardKey = *params.shardKey
+	}
+	var encodedInput *string
+	var serialization string
+	if params.serialized != nil {
+		encodedInput, serialization = params.serialized.Input, params.serialized.Serialization
+	} else {
+		_, isPortableArgs := input.(PortableWorkflowArgs)
+		var configName string
+		if params.configName != nil {
+			configName = *params.configName
+		}
+		portable := params.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(workflowName, configName)
+		var err error
+		if encodedInput, serialization, err = encodeWorkflowInput(c, input, portable); err != nil {
+			return nil, err
+		}
+	}
+	// Chosen here, so an enqueue Conductor relays twice enqueues once.
+	workflowID := params.workflowID
+	if workflowID == "" {
+		workflowID = uuid.New().String()
+	}
+	request := ConductorEnqueueInput{
+		WorkflowName:          workflowName,
+		QueueName:             queueName,
+		WorkflowID:            workflowID,
+		WorkflowIDReusePolicy: params.workflowIDReuse,
+		ApplicationVersion:    params.applicationVersion,
+		Timeout:               params.workflowTimeout,
+		Delay:                 params.delayDuration,
+		DeduplicationID:       params.deduplicationID,
+		DeduplicationPolicy:   params.deduplicationPolicy,
+		Priority:              params.priority,
+		QueuePartitionKey:     params.queuePartitionKey,
+		AuthenticatedUser:     params.authenticatedUser,
+		AuthenticatedRoles:    params.authenticatedRoles,
+		ClassName:             params.className,
+		ConfigName:            params.configName,
+		Attributes:            params.attributes,
+		ApplicationName:       params.applicationName,
+		ShardKey:              shardKey,
+		Input:                 encodedInput,
+		Serialization:         serialization,
+		CreatorXID:            uuid.New().String(),
+	}
+	if params.parent != nil {
+		request.ParentWorkflowID = params.parent.workflowID
+		request.ParentShardKey = params.parent.shardKey
+		request.CreatorXID = params.parent.creatorXID
+	}
+	enqueuedID, err := c.conductorClient.Enqueue(c, request)
+	if err != nil {
+		return nil, err
+	}
+	return newWorkflowPollingHandle[any](c, enqueuedID, shardKey), nil
+}
+
 // awaitResultThroughConductor lists the workflow, without its input, every pollInterval until it is no longer active.
 func (c *dbosContext) awaitResultThroughConductor(ctx context.Context, workflowID, shardKey string, pollInterval time.Duration) (*sysdb.AwaitWorkflowResultOutput, error) {
 	input := sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{workflowID}, LoadOutput: true}
