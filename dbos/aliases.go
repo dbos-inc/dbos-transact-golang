@@ -63,6 +63,29 @@ const (
 )
 
 type (
+	// DeduplicationPolicy controls how a colliding deduplication ID on the same queue is handled.
+	DeduplicationPolicy = models.DeduplicationPolicy
+
+	// WorkflowIDReusePolicy controls how starting a workflow with an ID that already exists is handled.
+	WorkflowIDReusePolicy = models.WorkflowIDReusePolicy
+)
+
+const (
+	// DeduplicationPolicyReject (default) rejects the enqueue with an error matching
+	// ErrQueueDeduplicated (via errors.Is) if another workflow already holds the
+	// deduplication ID on the queue.
+	DeduplicationPolicyReject = models.DeduplicationPolicyReject
+	// DeduplicationPolicyReturnExisting returns a handle to the existing workflow instead of an
+	// error.
+	DeduplicationPolicyReturnExisting = models.DeduplicationPolicyReturnExisting
+
+	// WorkflowIDReusePolicyReturnExisting (default) returns a handle to the existing workflow.
+	WorkflowIDReusePolicyReturnExisting = models.WorkflowIDReusePolicyReturnExisting
+	// WorkflowIDReusePolicyReject rejects the start.
+	WorkflowIDReusePolicyReject = models.WorkflowIDReusePolicyReject
+)
+
+type (
 	// Error is the unified error type for all DBOS operations. It provides
 	// structured error information with context-specific fields and error
 	// codes for programmatic handling.
@@ -181,6 +204,9 @@ type (
 var ErrNoRows = sysdb.ErrNoRows
 
 type (
+	// EnqueueOption is a functional option for configuring workflow enqueue parameters.
+	EnqueueOption = models.EnqueueOption
+
 	// ListWorkflowsOption is a functional option for ListWorkflows.
 	ListWorkflowsOption = models.ListWorkflowsOption
 

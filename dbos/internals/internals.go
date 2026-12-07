@@ -74,6 +74,7 @@ type (
 	WorkflowSendInput          = sysdb.WorkflowSendInput
 	WorkflowSendRow            = sysdb.WorkflowSendRow
 	EnqueueSerializedInput     = models.EnqueueSerializedInput
+	EnqueueOptions             = models.EnqueueOptions
 
 	Tx        = sysdb.Tx        // A transaction on the system database pool
 	TxOptions = sysdb.TxOptions // Options for Pool().BeginTx

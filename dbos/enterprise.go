@@ -431,7 +431,7 @@ func (c *dbosContext) ResolveWorkflowName(workflowFn any) (string, error) {
 
 // EnqueueSerialized enqueues as Enqueue does, the input already serialized, and returns the enqueued ID.
 func (c *dbosContext) EnqueueSerialized(queueName, workflowName string, input models.EnqueueSerializedInput, opts ...EnqueueOption) (string, error) {
-	opts = append(slices.Clone(opts), func(o *enqueueOptions) { o.serialized = &input })
+	opts = append(slices.Clone(opts), func(o *models.EnqueueOptions) { o.Serialized = &input })
 	handle, err := c.Enqueue(c, queueName, workflowName, nil, opts...)
 	if err != nil {
 		return "", err

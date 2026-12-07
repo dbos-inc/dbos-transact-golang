@@ -1219,29 +1219,6 @@ func (c *dbosContext) countActiveWorkflows(match func(activeWorkflowEntry) bool)
 	return count
 }
 
-// DeduplicationPolicy controls how a colliding deduplication ID on the same queue is handled.
-type DeduplicationPolicy int
-
-const (
-	// DeduplicationPolicyReject (default) rejects the enqueue with an error matching
-	// ErrQueueDeduplicated (via errors.Is) if another workflow already holds the
-	// deduplication ID on the queue.
-	DeduplicationPolicyReject DeduplicationPolicy = iota
-	// DeduplicationPolicyReturnExisting returns a handle to the existing workflow instead of an
-	// error.
-	DeduplicationPolicyReturnExisting
-)
-
-// WorkflowIDReusePolicy controls how starting a workflow with an ID that already exists is handled.
-type WorkflowIDReusePolicy int
-
-const (
-	// WorkflowIDReusePolicyReturnExisting (default) returns a handle to the existing workflow.
-	WorkflowIDReusePolicyReturnExisting WorkflowIDReusePolicy = iota
-	// WorkflowIDReusePolicyReject rejects the start.
-	WorkflowIDReusePolicyReject
-)
-
 type workflowOptions struct {
 	WorkflowName        string
 	WorkflowID          string
@@ -2350,56 +2327,53 @@ func (c *dbosContext) cancelTimedOutWorkflows() error {
 /*********** ENQUEUE **********/
 /******************************/
 
-// EnqueueOption is a functional option for configuring workflow enqueue parameters.
-type EnqueueOption func(*enqueueOptions)
-
 // WithEnqueueWorkflowID sets a custom workflow ID instead of generating one automatically.
 func WithEnqueueWorkflowID(id string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.workflowID = id
+	return func(opts *models.EnqueueOptions) {
+		opts.WorkflowID = id
 	}
 }
 
 // WithEnqueueWorkflowIDReusePolicy sets how a workflow ID that already exists is handled.
 func WithEnqueueWorkflowIDReusePolicy(policy WorkflowIDReusePolicy) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.workflowIDReuse = policy
+	return func(opts *models.EnqueueOptions) {
+		opts.WorkflowIDReuse = policy
 	}
 }
 
 // WithEnqueueApplicationVersion overrides the application version for the enqueued workflow.
 func WithEnqueueApplicationVersion(version string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.applicationVersion = version
+	return func(opts *models.EnqueueOptions) {
+		opts.ApplicationVersion = version
 	}
 }
 
 // WithEnqueueDeduplicationID sets a deduplication ID for the enqueued workflow.
 func WithEnqueueDeduplicationID(id string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.deduplicationID = id
+	return func(opts *models.EnqueueOptions) {
+		opts.DeduplicationID = id
 	}
 }
 
 // WithEnqueueDeduplicationPolicy sets how a colliding deduplication ID is handled.
 // DeduplicationPolicyReturnExisting requires a deduplication ID (WithEnqueueDeduplicationID).
 func WithEnqueueDeduplicationPolicy(policy DeduplicationPolicy) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.deduplicationPolicy = policy
+	return func(opts *models.EnqueueOptions) {
+		opts.DeduplicationPolicy = policy
 	}
 }
 
 // WithEnqueuePriority sets the execution priority for the enqueued workflow.
 func WithEnqueuePriority(priority uint) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.priority = priority
+	return func(opts *models.EnqueueOptions) {
+		opts.Priority = priority
 	}
 }
 
 // WithEnqueueTimeout sets the maximum execution time for the enqueued workflow.
 func WithEnqueueTimeout(timeout time.Duration) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.workflowTimeout = timeout
+	return func(opts *models.EnqueueOptions) {
+		opts.WorkflowTimeout = timeout
 	}
 }
 
@@ -2407,8 +2381,8 @@ func WithEnqueueTimeout(timeout time.Duration) EnqueueOption {
 // When a queue is partitioned, workflows with the same partition key are processed
 // with separate concurrency limits per partition.
 func WithEnqueueQueuePartitionKey(partitionKey string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.queuePartitionKey = partitionKey
+	return func(opts *models.EnqueueOptions) {
+		opts.QueuePartitionKey = partitionKey
 	}
 }
 
@@ -2416,8 +2390,8 @@ func WithEnqueueQueuePartitionKey(partitionKey string) EnqueueOption {
 // This is required when enqueueing to Python, TypeScript, or Java targets, which
 // dispatch workflows by (class_name, workflow_name) pair.
 func WithEnqueueClassName(className string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.className = className
+	return func(opts *models.EnqueueOptions) {
+		opts.ClassName = className
 	}
 }
 
@@ -2427,37 +2401,37 @@ func WithEnqueueClassName(className string) EnqueueOption {
 // instance workflow (e.g. DBOSConfiguredInstance / ConfiguredInstance).
 // Pass an empty string ("") to target the default (unnamed) instance.
 func WithEnqueueConfigName(configName string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.configName = &configName
+	return func(opts *models.EnqueueOptions) {
+		opts.ConfigName = &configName
 	}
 }
 
 // WithEnqueueDelay delays execution of the enqueued workflow by the specified duration.
 // The workflow starts in the DELAYED status and transitions to ENQUEUED after the delay expires.
 func WithEnqueueDelay(delay time.Duration) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.delayDuration = delay
+	return func(opts *models.EnqueueOptions) {
+		opts.DelayDuration = delay
 	}
 }
 
 // WithEnqueueAuthenticatedUser sets the authenticated user for the enqueued workflow.
 func WithEnqueueAuthenticatedUser(user string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.authenticatedUser = user
+	return func(opts *models.EnqueueOptions) {
+		opts.AuthenticatedUser = user
 	}
 }
 
 // WithEnqueueAssumedRole sets the assumed role for the enqueued workflow.
 func WithEnqueueAssumedRole(role string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.assumedRole = role
+	return func(opts *models.EnqueueOptions) {
+		opts.AssumedRole = role
 	}
 }
 
 // WithEnqueueAuthenticatedRoles sets the authenticated roles for the enqueued workflow.
 func WithEnqueueAuthenticatedRoles(roles ...string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.authenticatedRoles = roles
+	return func(opts *models.EnqueueOptions) {
+		opts.AuthenticatedRoles = roles
 	}
 }
 
@@ -2465,8 +2439,8 @@ func WithEnqueueAuthenticatedRoles(roles ...string) EnqueueOption {
 // workflow, which dequeues and runs it. Unset defaults to the enqueuing
 // handle's application.
 func WithEnqueueApplicationName(name string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.applicationName = name
+	return func(opts *models.EnqueueOptions) {
+		opts.ApplicationName = name
 	}
 }
 
@@ -2474,51 +2448,15 @@ func WithEnqueueApplicationName(name string) EnqueueOption {
 // Attributes are recorded in the workflow status at creation, must be
 // JSON-serializable, and can be searched with WithFilterAttributes on Postgres.
 func WithEnqueueAttributes(attributes map[string]any) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.attributes = attributes
+	return func(opts *models.EnqueueOptions) {
+		opts.Attributes = attributes
 	}
 }
 
-type enqueueOptions struct {
-	workflowName        string
-	workflowID          string
-	workflowIDReuse     WorkflowIDReusePolicy
-	applicationVersion  string
-	applicationName     string
-	deduplicationID     string
-	deduplicationPolicy DeduplicationPolicy
-	priority            uint
-	workflowTimeout     time.Duration
-	workflowInput       any
-	queuePartitionKey   string
-	className           string
-	configName          *string
-	delayDuration       time.Duration
-	authenticatedUser   string
-	assumedRole         string
-	authenticatedRoles  []string
-	attributes          map[string]any
-	debounceDeadline    time.Time
-	isDebounced         bool
-	isPortableWorkflow  bool
-	tx                  any
-	txSet               bool
-	shardKey            *string
-	parent              *enqueueParent
-	serialized          *models.EnqueueSerializedInput // set by EnqueueSerialized
-}
-
-// enqueueParent is the workflow a bound client enqueues from, in another system database.
-type enqueueParent struct {
-	workflowID string
-	shardKey   string
-	creatorXID string
-}
-
 // withEnqueueParent records the calling workflow of a bound client as the parent.
-func withEnqueueParent(parent enqueueParent) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.parent = &parent
+func withEnqueueParent(parent models.EnqueueParent) EnqueueOption {
+	return func(opts *models.EnqueueOptions) {
+		opts.Parent = &parent
 	}
 }
 
@@ -2527,8 +2465,8 @@ func withEnqueueParent(parent enqueueParent) EnqueueOption {
 // unsharded one. A workflow enqueued from inside another workflow does not inherit its
 // parent's key.
 func WithEnqueueShardKey(key string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.shardKey = &key
+	return func(opts *models.EnqueueOptions) {
+		opts.ShardKey = &key
 	}
 }
 
@@ -2539,8 +2477,8 @@ func WithEnqueueShardKey(key string) EnqueueOption {
 //
 // Passing a [PortableWorkflowArgs] as the input implies this option.
 func WithEnqueuePortableWorkflow() EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.isPortableWorkflow = true
+	return func(opts *models.EnqueueOptions) {
+		opts.IsPortableWorkflow = true
 	}
 }
 
@@ -2565,27 +2503,27 @@ func WithEnqueuePortableWorkflow() EnqueueOption {
 //	    dbos.WithEnqueueTransaction(tx))
 //	tx.Commit(ctx)
 func WithEnqueueTransaction(tx any) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.tx = tx
-		opts.txSet = true
+	return func(opts *models.EnqueueOptions) {
+		opts.Tx = tx
+		opts.TxSet = true
 	}
 }
 
 // Internal option set by the client debouncer: marks the enqueue as debounced and
 // carries the optional absolute deadline capping delay extensions (zero = no cap).
 func withEnqueueDebounce(deadline time.Time) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.isDebounced = true
-		opts.debounceDeadline = deadline
+	return func(opts *models.EnqueueOptions) {
+		opts.IsDebounced = true
+		opts.DebounceDeadline = deadline
 	}
 }
 
 // Enqueue enqueues a workflow by name to a named queue for deferred execution.
 func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input any, opts ...EnqueueOption) (WorkflowHandle[any], error) {
 	// Process options
-	params := &enqueueOptions{
-		workflowName:  workflowName,
-		workflowInput: input,
+	params := &models.EnqueueOptions{
+		WorkflowName:  workflowName,
+		WorkflowInput: input,
 	}
 	for _, opt := range opts {
 		opt(params)
@@ -2597,11 +2535,11 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		return c.enqueueThroughConductor(queueName, workflowName, input, params)
 	}
 	var shardKey string
-	if params.shardKey != nil {
-		if *params.shardKey == "" {
+	if params.ShardKey != nil {
+		if *params.ShardKey == "" {
 			return nil, models.NewInvalidOptionError("invalid shard key: a shard key must be a non-empty string")
 		}
-		shardKey = *params.shardKey
+		shardKey = *params.ShardKey
 	}
 	if shardKey != "" && !c.systemDB.Sharded() {
 		return nil, models.NewInvalidOptionError("A shard key was given, but this system database is not sharded")
@@ -2611,9 +2549,9 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	// workflows (not a client) and the workflow is aimed at the enqueueing context's application;
 	// otherwise leave it unset, to be dequeued at the owning application's latest version.
 	// A serialized enqueue comes from a client, so it is left unset as a client leaves it.
-	if params.applicationVersion == "" && !c.config.isClient && params.serialized == nil &&
-		(params.applicationName == "" || params.applicationName == c.ownerAppName()) {
-		params.applicationVersion = c.GetApplicationVersion()
+	if params.ApplicationVersion == "" && !c.config.isClient && params.Serialized == nil &&
+		(params.ApplicationName == "" || params.ApplicationName == c.ownerAppName()) {
+		params.ApplicationVersion = c.GetApplicationVersion()
 	}
 
 	if len(queueName) == 0 {
@@ -2625,12 +2563,12 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	}
 
 	// Validate partition key and deduplication ID are not both provided (they are incompatible)
-	if len(params.queuePartitionKey) > 0 && len(params.deduplicationID) > 0 {
+	if len(params.QueuePartitionKey) > 0 && len(params.DeduplicationID) > 0 {
 		return nil, models.NewInvalidOptionError("partition key and deduplication ID cannot be used together")
 	}
 
 	// A non-default deduplication policy only applies with a deduplication ID
-	if params.deduplicationPolicy != DeduplicationPolicyReject && len(params.deduplicationID) == 0 {
+	if params.DeduplicationPolicy != DeduplicationPolicyReject && len(params.DeduplicationID) == 0 {
 		return nil, models.NewInvalidOptionError("a deduplication policy requires a deduplication ID")
 	}
 
@@ -2645,15 +2583,15 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	}
 
 	var userTx Tx
-	if params.txSet {
+	if params.TxSet {
 		if isWithinWorkflow {
 			return nil, models.NewInvalidOptionError("WithEnqueueTransaction cannot be used within a workflow")
 		}
-		if params.deduplicationPolicy == DeduplicationPolicyReturnExisting {
+		if params.DeduplicationPolicy == DeduplicationPolicyReturnExisting {
 			return nil, models.NewInvalidOptionError("deduplication policy 'return-existing' is not supported with WithEnqueueTransaction")
 		}
 		var err error
-		if userTx, err = resolveUserTx(params.tx); err != nil {
+		if userTx, err = resolveUserTx(params.Tx); err != nil {
 			return nil, err
 		}
 	}
@@ -2663,14 +2601,14 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	crossKey := isWithinWorkflow && c.systemDB.Sharded() && shardKey != "" && shardKey != wfState.shardKey
 	var enqueueStepID int
 	if crossKey {
-		if params.workflowIDReuse == WorkflowIDReusePolicyReject {
+		if params.WorkflowIDReuse == WorkflowIDReusePolicyReject {
 			return nil, models.NewInvalidOptionError("On a sharded system database, WorkflowIDReusePolicyReject is not supported " +
 				"for a workflow enqueued from inside another workflow; use it only outside workflows")
 		}
 		enqueueStepID = wfState.nextStepID()
 	}
 
-	workflowID := params.workflowID
+	workflowID := params.WorkflowID
 	if workflowID == "" {
 		if crossKey {
 			workflowID = sysdb.ChildWorkflowID(wfState.workflowID, enqueueStepID, wfState.shardKey, shardKey)
@@ -2679,27 +2617,27 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		}
 	}
 
-	if params.priority > uint(math.MaxInt) {
-		return nil, models.NewInvalidOptionError(fmt.Sprintf("priority %d exceeds maximum allowed value %d", params.priority, math.MaxInt))
+	if params.Priority > uint(math.MaxInt) {
+		return nil, models.NewInvalidOptionError(fmt.Sprintf("priority %d exceeds maximum allowed value %d", params.Priority, math.MaxInt))
 	}
 
-	if params.workflowTimeout > 0 {
-		c.logger.Warn("enqueue timeout does not set a deadline: the timeout clock starts when the workflow is dequeued", "workflow_id", workflowID, "timeout", params.workflowTimeout)
+	if params.WorkflowTimeout > 0 {
+		c.logger.Warn("enqueue timeout does not set a deadline: the timeout clock starts when the workflow is dequeued", "workflow_id", workflowID, "timeout", params.WorkflowTimeout)
 	}
 
 	// Encode input and determine serialization format. The format is the enqueued
 	// workflow's own, never inherited from a portable workflow doing the enqueue.
 	var encodedInput *string
 	var serialization string
-	if params.serialized != nil {
-		encodedInput, serialization = params.serialized.Input, params.serialized.Serialization
+	if params.Serialized != nil {
+		encodedInput, serialization = params.Serialized.Input, params.Serialized.Serialization
 	} else {
 		_, isPortableArgs := input.(PortableWorkflowArgs)
 		var configName string
-		if params.configName != nil {
-			configName = *params.configName
+		if params.ConfigName != nil {
+			configName = *params.ConfigName
 		}
-		portable := params.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, configName)
+		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.WorkflowName, configName)
 		var err error
 		encodedInput, serialization, err = encodeWorkflowInput(c, input, portable)
 		if err != nil {
@@ -2711,35 +2649,35 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	// is released on the DELAYED->ENQUEUED transition.
 	var wfStatus WorkflowStatusType
 	var delayUntil time.Time
-	if params.delayDuration > 0 || params.isDebounced {
+	if params.DelayDuration > 0 || params.IsDebounced {
 		wfStatus = WorkflowStatusDelayed
-		delayUntil = time.Now().Add(params.delayDuration)
+		delayUntil = time.Now().Add(params.DelayDuration)
 	} else {
 		wfStatus = WorkflowStatusEnqueued
 	}
 
 	status := WorkflowStatus{
-		Name:               params.workflowName,
-		ApplicationVersion: params.applicationVersion,
-		ApplicationName:    params.applicationName,
+		Name:               params.WorkflowName,
+		ApplicationVersion: params.ApplicationVersion,
+		ApplicationName:    params.ApplicationName,
 		Status:             wfStatus,
 		ID:                 workflowID,
-		Timeout:            params.workflowTimeout,
+		Timeout:            params.WorkflowTimeout,
 		Input:              encodedInput,
 		QueueName:          queueName,
-		DeduplicationID:    params.deduplicationID,
-		Priority:           int(params.priority),
-		QueuePartitionKey:  params.queuePartitionKey,
-		ClassName:          params.className,
-		ConfigName:         params.configName,
+		DeduplicationID:    params.DeduplicationID,
+		Priority:           int(params.Priority),
+		QueuePartitionKey:  params.QueuePartitionKey,
+		ClassName:          params.ClassName,
+		ConfigName:         params.ConfigName,
 		Serialization:      serialization,
 		DelayUntil:         delayUntil,
-		AuthenticatedUser:  params.authenticatedUser,
-		AssumedRole:        params.assumedRole,
-		AuthenticatedRoles: params.authenticatedRoles,
-		Attributes:         params.attributes,
-		DebounceDeadline:   params.debounceDeadline,
-		IsDebounced:        params.isDebounced,
+		AuthenticatedUser:  params.AuthenticatedUser,
+		AssumedRole:        params.AssumedRole,
+		AuthenticatedRoles: params.AuthenticatedRoles,
+		Attributes:         params.Attributes,
+		DebounceDeadline:   params.DebounceDeadline,
+		IsDebounced:        params.IsDebounced,
 		ShardKey:           shardKey,
 	}
 	if isWithinWorkflow {
@@ -2748,16 +2686,16 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	}
 
 	uncancellableCtx := WithoutCancel(c)
-	returnExisting := params.deduplicationPolicy == DeduplicationPolicyReturnExisting
+	returnExisting := params.DeduplicationPolicy == DeduplicationPolicyReturnExisting
 	creatorXID := uuid.New().String()
-	if params.parent != nil {
-		status.ParentWorkflowID = params.parent.workflowID
+	if params.Parent != nil {
+		status.ParentWorkflowID = params.Parent.WorkflowID
 		if c.systemDB.Sharded() {
-			status.ParentShardKey = params.parent.shardKey
+			status.ParentShardKey = params.Parent.ShardKey
 		}
-		creatorXID = params.parent.creatorXID
+		creatorXID = params.Parent.CreatorXID
 	}
-	if s := params.serialized; s != nil {
+	if s := params.Serialized; s != nil {
 		if s.ParentWorkflowID != "" {
 			status.ParentWorkflowID = s.ParentWorkflowID
 			if c.systemDB.Sharded() {
@@ -2834,13 +2772,13 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 }
 
 // enqueueFromWorkflow enqueues through client as a step of host that records a child with a step-derived ID.
-func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, workflowName string, input any, params *enqueueOptions, opts []EnqueueOption) (WorkflowHandle[any], error) {
-	if params.txSet {
+func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, workflowName string, input any, params *models.EnqueueOptions, opts []EnqueueOption) (WorkflowHandle[any], error) {
+	if params.TxSet {
 		return nil, refusedInWorkflowBody("enqueueInTransaction")
 	}
 	var shardKey string
-	if params.shardKey != nil {
-		shardKey = *params.shardKey
+	if params.ShardKey != nil {
+		shardKey = *params.ShardKey
 	}
 	parent := bodyStateOf(host)
 	if parent == nil {
@@ -2848,14 +2786,14 @@ func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, 
 	}
 	stepID := parent.nextStepID()
 	opts = slices.Clone(opts)
-	if params.workflowID == "" {
+	if params.WorkflowID == "" {
 		opts = append(opts, WithEnqueueWorkflowID(sysdb.ChildWorkflowID(parent.workflowID, stepID, parent.shardKey, shardKey)))
 	}
-	opts = append(opts, withEnqueueParent(enqueueParent{
-		workflowID: parent.workflowID,
-		shardKey:   parent.shardKey,
+	opts = append(opts, withEnqueueParent(models.EnqueueParent{
+		WorkflowID: parent.workflowID,
+		ShardKey:   parent.shardKey,
 		// Named after the parent's step, so the step recognizes its own row when it runs again
-		creatorXID: fmt.Sprintf("%s:%s:%s:%d", host.ownerAppName(), parent.shardKey, parent.workflowID, stepID),
+		CreatorXID: fmt.Sprintf("%s:%s:%s:%d", host.ownerAppName(), parent.shardKey, parent.workflowID, stepID),
 	}))
 	enqueuedID, err := RunAsStep(host, func(context.Context) (string, error) {
 		handle, err := client.Enqueue(client, queueName, workflowName, input, opts...)
@@ -2872,12 +2810,12 @@ func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, 
 
 // Insert the enqueued workflow and, under the return-existing policy, look up the workflow
 // holding its deduplication ID when the insert collides with it. The lookup reads in tx.
-func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status WorkflowStatus, creatorXID string, queueName string, params *enqueueOptions, returnExisting bool) (string, error) {
+func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status WorkflowStatus, creatorXID string, queueName string, params *models.EnqueueOptions, returnExisting bool) (string, error) {
 	insertInput := sysdb.InsertWorkflowStatusDBInput{
 		Status:         status,
 		Tx:             tx,
 		CreatorXID:     &creatorXID,
-		RejectExisting: params.workflowIDReuse == WorkflowIDReusePolicyReject,
+		RejectExisting: params.WorkflowIDReuse == WorkflowIDReusePolicyReject,
 	}
 	if returnExisting {
 		// A collision aborts a Postgres transaction: the savepoint lets it read the holder.
@@ -2890,7 +2828,7 @@ func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status 
 			if _, rbErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT dbos_enqueue"); rbErr != nil {
 				return "", models.NewWorkflowExecutionError(status.ID, fmt.Errorf("failed to roll back to savepoint: %w", rbErr))
 			}
-			existingID, lookupErr := c.systemDB.GetDeduplicatedWorkflow(ctx, tx, queueName, params.deduplicationID)
+			existingID, lookupErr := c.systemDB.GetDeduplicatedWorkflow(ctx, tx, queueName, params.DeduplicationID)
 			if lookupErr != nil {
 				return "", models.NewWorkflowExecutionError(status.ID, fmt.Errorf("looking up deduplicated workflow: %w", lookupErr))
 			}

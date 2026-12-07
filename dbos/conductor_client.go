@@ -168,50 +168,50 @@ func (c *dbosContext) listThroughConductor(ctx context.Context, input sysdb.List
 }
 
 // enqueueThroughConductor sends an enqueue, its input encoded as an enqueue into the system database encodes it.
-func (c *dbosContext) enqueueThroughConductor(queueName, workflowName string, input any, params *enqueueOptions) (WorkflowHandle[any], error) {
+func (c *dbosContext) enqueueThroughConductor(queueName, workflowName string, input any, params *models.EnqueueOptions) (WorkflowHandle[any], error) {
 	switch {
-	case params.txSet:
+	case params.TxSet:
 		return nil, conductorRefusal("WithEnqueueTransaction")
-	case params.isDebounced:
+	case params.IsDebounced:
 		return nil, conductorRefusal("Debouncing")
-	case params.assumedRole != "":
+	case params.AssumedRole != "":
 		return nil, conductorRefusal("WithEnqueueAssumedRole")
 	case len(queueName) == 0:
 		return nil, models.NewInvalidOptionError("queue name is required")
 	case len(workflowName) == 0:
 		return nil, models.NewInvalidOptionError("workflow name is required")
-	case len(params.queuePartitionKey) > 0 && len(params.deduplicationID) > 0:
+	case len(params.QueuePartitionKey) > 0 && len(params.DeduplicationID) > 0:
 		return nil, models.NewInvalidOptionError("partition key and deduplication ID cannot be used together")
-	case params.deduplicationPolicy != DeduplicationPolicyReject && len(params.deduplicationID) == 0:
+	case params.DeduplicationPolicy != DeduplicationPolicyReject && len(params.DeduplicationID) == 0:
 		return nil, models.NewInvalidOptionError("a deduplication policy requires a deduplication ID")
-	case params.priority > uint(math.MaxInt):
-		return nil, models.NewInvalidOptionError(fmt.Sprintf("priority %d exceeds maximum allowed value %d", params.priority, math.MaxInt))
+	case params.Priority > uint(math.MaxInt):
+		return nil, models.NewInvalidOptionError(fmt.Sprintf("priority %d exceeds maximum allowed value %d", params.Priority, math.MaxInt))
 	}
 	var shardKey string
-	if params.shardKey != nil {
-		if *params.shardKey == "" {
+	if params.ShardKey != nil {
+		if *params.ShardKey == "" {
 			return nil, models.NewInvalidOptionError("invalid shard key: a shard key must be a non-empty string")
 		}
-		shardKey = *params.shardKey
+		shardKey = *params.ShardKey
 	}
 	var encodedInput *string
 	var serialization string
-	if params.serialized != nil {
-		encodedInput, serialization = params.serialized.Input, params.serialized.Serialization
+	if params.Serialized != nil {
+		encodedInput, serialization = params.Serialized.Input, params.Serialized.Serialization
 	} else {
 		_, isPortableArgs := input.(PortableWorkflowArgs)
 		var configName string
-		if params.configName != nil {
-			configName = *params.configName
+		if params.ConfigName != nil {
+			configName = *params.ConfigName
 		}
-		portable := params.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(workflowName, configName)
+		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(workflowName, configName)
 		var err error
 		if encodedInput, serialization, err = encodeWorkflowInput(c, input, portable); err != nil {
 			return nil, err
 		}
 	}
 	// Chosen here, so an enqueue Conductor relays twice enqueues once.
-	workflowID := params.workflowID
+	workflowID := params.WorkflowID
 	if workflowID == "" {
 		workflowID = uuid.New().String()
 	}
@@ -219,29 +219,29 @@ func (c *dbosContext) enqueueThroughConductor(queueName, workflowName string, in
 		WorkflowName:          workflowName,
 		QueueName:             queueName,
 		WorkflowID:            workflowID,
-		WorkflowIDReusePolicy: params.workflowIDReuse,
-		ApplicationVersion:    params.applicationVersion,
-		Timeout:               params.workflowTimeout,
-		Delay:                 params.delayDuration,
-		DeduplicationID:       params.deduplicationID,
-		DeduplicationPolicy:   params.deduplicationPolicy,
-		Priority:              params.priority,
-		QueuePartitionKey:     params.queuePartitionKey,
-		AuthenticatedUser:     params.authenticatedUser,
-		AuthenticatedRoles:    params.authenticatedRoles,
-		ClassName:             params.className,
-		ConfigName:            params.configName,
-		Attributes:            params.attributes,
-		ApplicationName:       params.applicationName,
+		WorkflowIDReusePolicy: params.WorkflowIDReuse,
+		ApplicationVersion:    params.ApplicationVersion,
+		Timeout:               params.WorkflowTimeout,
+		Delay:                 params.DelayDuration,
+		DeduplicationID:       params.DeduplicationID,
+		DeduplicationPolicy:   params.DeduplicationPolicy,
+		Priority:              params.Priority,
+		QueuePartitionKey:     params.QueuePartitionKey,
+		AuthenticatedUser:     params.AuthenticatedUser,
+		AuthenticatedRoles:    params.AuthenticatedRoles,
+		ClassName:             params.ClassName,
+		ConfigName:            params.ConfigName,
+		Attributes:            params.Attributes,
+		ApplicationName:       params.ApplicationName,
 		ShardKey:              shardKey,
 		Input:                 encodedInput,
 		Serialization:         serialization,
 		CreatorXID:            uuid.New().String(),
 	}
-	if params.parent != nil {
-		request.ParentWorkflowID = params.parent.workflowID
-		request.ParentShardKey = params.parent.shardKey
-		request.CreatorXID = params.parent.creatorXID
+	if params.Parent != nil {
+		request.ParentWorkflowID = params.Parent.WorkflowID
+		request.ParentShardKey = params.Parent.ShardKey
+		request.CreatorXID = params.Parent.CreatorXID
 	}
 	enqueuedID, err := c.conductorClient.Enqueue(c, request)
 	if err != nil {
