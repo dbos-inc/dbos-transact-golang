@@ -649,8 +649,8 @@ func TestCancelResume(t *testing.T) {
 
 		assert.Equal(t, WorkflowStatusSuccess, finalStatus.Status, "expected final workflow status to be SUCCESS")
 
-		// After resume, the queue name should change to the internal queue name
-		assert.Equal(t, models.InternalQueueName, finalStatus.QueueName, "expected queue name to be %s", models.InternalQueueName)
+		// The cancel kept the workflow's queue, and the resume put it back there
+		assert.Equal(t, queue.GetName(), finalStatus.QueueName, "expected the resumed workflow to stay on its queue")
 
 		// Resume the workflow again - should not run again
 		resumeAgainHandle, err := client.ResumeWorkflow(client, workflowID)
