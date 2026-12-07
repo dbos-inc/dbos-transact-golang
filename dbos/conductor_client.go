@@ -438,17 +438,29 @@ func (c *dbosContext) deleteThroughConductor(workflowIDs []string, deleteChildre
 	return c.conductorClient.DeleteWorkflows(c, sysdb.DeleteWorkflowsDBInput{WorkflowIDs: workflowIDs, DeleteChildren: deleteChildren}, c.conductorShardKeys(workflowIDs))
 }
 
+// resumeThroughConductor returns handles to the workflows that exist: a resume through Conductor does not say which do, so they are listed first.
 func (c *dbosContext) resumeThroughConductor(workflowIDs []string, queueName, queuePartitionKey string) ([]WorkflowHandle[any], error) {
-	keys := c.conductorShardKeys(workflowIDs)
-	if len(workflowIDs) > 0 {
-		input := sysdb.ResumeWorkflowsDBInput{WorkflowIDs: workflowIDs, QueueName: queueName, QueuePartitionKey: queuePartitionKey}
-		if err := c.conductorClient.ResumeWorkflows(c, input, keys); err != nil {
-			return nil, err
-		}
+	handles := []WorkflowHandle[any]{}
+	if len(workflowIDs) == 0 {
+		return handles, nil
 	}
-	handles := make([]WorkflowHandle[any], len(workflowIDs))
+	listed, err := c.listThroughConductor(c, sysdb.ListWorkflowsDBInput{WorkflowIDs: workflowIDs})
+	if err != nil || len(listed) == 0 {
+		return handles, err
+	}
+	exists := make(map[string]bool, len(listed))
+	for _, workflow := range listed {
+		exists[workflow.ID] = true
+	}
+	keys := c.conductorShardKeys(workflowIDs)
+	input := sysdb.ResumeWorkflowsDBInput{WorkflowIDs: workflowIDs, QueueName: queueName, QueuePartitionKey: queuePartitionKey}
+	if err := c.conductorClient.ResumeWorkflows(c, input, keys); err != nil {
+		return nil, err
+	}
 	for i, id := range workflowIDs {
-		handles[i] = newWorkflowPollingHandle[any](c, id, keys[i])
+		if exists[id] {
+			handles = append(handles, newWorkflowPollingHandle[any](c, id, keys[i]))
+		}
 	}
 	return handles, nil
 }

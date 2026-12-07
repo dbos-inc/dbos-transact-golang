@@ -5653,6 +5653,10 @@ func (c *dbosContext) CancelWorkflow(_ Client, workflowID string, opts ...Cancel
 		opt(&cwo)
 	}
 	if c.conductorClient != nil {
+		// A cancel through Conductor does not say whether the workflow exists.
+		if _, err := c.retrieveRecord(workflowID); err != nil {
+			return err
+		}
 		return c.cancelThroughConductor([]string{workflowID}, cwo.CancelChildren)
 	}
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)

@@ -556,6 +556,8 @@ func TestConductorClientRequests(t *testing.T) {
 		_, request = fake.last()
 		assert.Equal(t, []any{sysdb.DeleteWorkflowsDBInput{WorkflowIDs: []string{"a"}, DeleteChildren: true}, []string{""}}, request)
 
+		setStored(WorkflowStatus{ID: "a", Status: WorkflowStatusCancelled})
+		setStored(WorkflowStatus{ID: "b", Status: WorkflowStatusCancelled})
 		handles, err := ResumeWorkflows[string](keyed, []string{"a"}, WithResumeQueue("q"))
 		require.NoError(t, err)
 		require.Len(t, handles, 1)
@@ -665,6 +667,25 @@ func TestConductorClientRequests(t *testing.T) {
 		require.NoError(t, err)
 		_, err = handle.GetStatus()
 		assert.True(t, errors.Is(err, &Error{Code: ErrorCodeNonExistentWorkflow}), "got %v", err)
+
+		// Resume and cancel list the workflow first, and send nothing for one that does not exist.
+		_, err = ResumeWorkflow[int](client, "missing")
+		assert.True(t, errors.Is(err, &Error{Code: ErrorCodeNonExistentWorkflow}), "got %v", err)
+		call, _ := fake.last()
+		assert.Equal(t, "ListWorkflows", call)
+		err = CancelWorkflow(client, "missing")
+		assert.True(t, errors.Is(err, &Error{Code: ErrorCodeNonExistentWorkflow}), "got %v", err)
+		call, _ = fake.last()
+		assert.Equal(t, "ListWorkflows", call)
+
+		setStored(WorkflowStatus{ID: "existing", Status: WorkflowStatusCancelled})
+		handles, err := ResumeWorkflows[int](client, []string{"missing", "existing"})
+		require.NoError(t, err)
+		require.Len(t, handles, 1, "a handle for each workflow that exists")
+		assert.Equal(t, "existing", handles[0].GetWorkflowID())
+		_, request := fake.last()
+		assert.Equal(t, []any{sysdb.ResumeWorkflowsDBInput{WorkflowIDs: []string{"missing", "existing"}}, []string{"", ""}}, request)
+		require.NoError(t, CancelWorkflows(client, []string{"missing"}), "the plural cancel skips a missing workflow")
 	})
 
 	t.Run("what is not a Client method refuses or does nothing", func(t *testing.T) {
