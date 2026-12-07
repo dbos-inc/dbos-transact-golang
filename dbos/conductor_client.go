@@ -22,6 +22,15 @@ import (
 
 const conductorClientFeature = "A Client with a ConductorAPIKey"
 
+// ConductorRequestError is a request that Conductor refused or could not relay, or that an executor failed; the Client never sends it again itself.
+type ConductorRequestError struct {
+	Message   string
+	Code      int  // Conductor's error code; 0 for an executor's own error
+	Retriable bool // Whether the same request may succeed later
+}
+
+func (e *ConductorRequestError) Error() string { return e.Message }
+
 // newConductorClient is NewClient for a Client that reaches its application through Conductor.
 func newConductorClient(ctx context.Context, config ClientConfig) (Client, error) {
 	switch {

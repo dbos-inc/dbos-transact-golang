@@ -74,6 +74,128 @@ type ConductorClientOptions struct {
 	Logger  *slog.Logger
 }
 
+// ConductorClient carries a Client's operations to its application through Conductor: each method sends one request and returns its reply.
+type ConductorClient interface {
+	CheckConnection(ctx context.Context) error
+	Shutdown(timeout time.Duration) error
+	ListWorkflows(ctx context.Context, input ConductorListInput) ([]WorkflowStatus, error) // Input, output and error as stored
+	ListSteps(ctx context.Context, input sysdb.GetWorkflowStepsInput, shardKey string) ([]sysdb.StepRow, error)
+	CancelWorkflows(ctx context.Context, input ConductorWorkflowsInput) error
+	DeleteWorkflows(ctx context.Context, input ConductorWorkflowsInput) error
+	ResumeWorkflows(ctx context.Context, input ConductorWorkflowsInput) error
+	ForkWorkflow(ctx context.Context, input ConductorForkInput) (string, error)
+	RewindWorkflow(ctx context.Context, input ConductorRewindInput) error
+	Enqueue(ctx context.Context, input ConductorEnqueueInput) (string, error)
+	Send(ctx context.Context, input sysdb.WorkflowSendInput) error
+	GetEvent(ctx context.Context, workflowID, key, shardKey string) (value *string, serialization string, err error) // Reads once; nil while unset
+	SetWorkflowAttributes(ctx context.Context, input ConductorAttributesInput) error
+	SetWorkflowDelay(ctx context.Context, input ConductorDelayInput) error
+}
+
+// ConductorListInput is a listing's filters, as Conductor carries them.
+type ConductorListInput struct {
+	WorkflowIDs        []string
+	WorkflowName       []string
+	QueueName          []string
+	QueuesOnly         bool
+	WorkflowIDPrefix   []string
+	AuthenticatedUser  []string
+	StartTime          time.Time
+	EndTime            time.Time
+	Status             []WorkflowStatusType
+	ApplicationVersion []string
+	ExecutorIDs        []string
+	ForkedFrom         []string
+	ParentWorkflowID   []string
+	CompletedAfter     time.Time
+	CompletedBefore    time.Time
+	DequeuedAfter      time.Time
+	DequeuedBefore     time.Time
+	WasForkedFrom      *bool
+	IsFork             *bool
+	HasParent          *bool
+	Attributes         map[string]any
+	ScheduleName       []string
+	ApplicationName    []string
+	ShardKeys          []string
+	ParentShardKeys    []string
+	Limit              *int
+	Offset             *int
+	SortDesc           bool
+	LoadInput          bool
+	LoadOutput         bool
+}
+
+// ConductorWorkflowsInput names the workflows of a cancel, delete or resume, each with its shard key ("" for none).
+type ConductorWorkflowsInput struct {
+	WorkflowIDs       []string
+	ShardKeys         []string
+	Children          bool // Cancel and delete
+	QueueName         string
+	QueuePartitionKey string
+}
+
+type ConductorForkInput struct {
+	WorkflowID         string
+	StartStep          int
+	ApplicationVersion string
+	NewWorkflowID      string
+	QueueName          string
+	QueuePartitionKey  string
+	ShardKey           string
+}
+
+type ConductorRewindInput struct {
+	WorkflowID         string
+	StartStep          int
+	ApplicationVersion string
+	QueueName          string
+	QueuePartitionKey  string
+	ShardKey           string
+}
+
+// ConductorEnqueueInput is an enqueue with its input already encoded.
+type ConductorEnqueueInput struct {
+	WorkflowName          string
+	QueueName             string
+	WorkflowID            string
+	WorkflowIDReusePolicy WorkflowIDReusePolicy
+	ApplicationVersion    string
+	Timeout               time.Duration
+	Delay                 time.Duration
+	DeduplicationID       string
+	DeduplicationPolicy   DeduplicationPolicy
+	Priority              uint
+	QueuePartitionKey     string
+	AuthenticatedUser     string
+	AuthenticatedRoles    []string
+	ClassName             string
+	ConfigName            *string
+	Attributes            map[string]any
+	ApplicationName       string
+	ShardKey              string
+	Input                 *string
+	Serialization         string
+	ParentWorkflowID      string
+	ParentShardKey        string
+	CreatorXID            string
+}
+
+type ConductorAttributesInput struct {
+	WorkflowID string
+	Attributes map[string]any
+	Merge      bool
+	ShardKey   string
+}
+
+// ConductorDelayInput sets a delay from the executor's clock, or until a time.
+type ConductorDelayInput struct {
+	WorkflowID string
+	Delay      time.Duration
+	DelayUntil time.Time
+	ShardKey   string
+}
+
 type ConductorClientFactory func(opts ConductorClientOptions) (ConductorClient, error)
 
 var (

@@ -3630,6 +3630,7 @@ func TestTheSDKsGobRegistrations(t *testing.T) {
 	}{
 		{`gob.RegisterName("*dbos.DBOSError", &Error{})`, "*dbos.DBOSError", &Error{}},
 		{`gob.Register(&PortableWorkflowError{})`, "*dbos.PortableWorkflowError", &PortableWorkflowError{}},
+		{`gob.RegisterName("*dbos.ConductorRequestError", &ConductorRequestError{})`, "*dbos.ConductorRequestError", &ConductorRequestError{}},
 		{`gob.Register(time.Time{})`, "time.Time", time.Time{}},
 		{`gob.Register(ScheduledWorkflowInput{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.ScheduledWorkflowInput", ScheduledWorkflowInput{}},
 		{`gob.Register(&sysdb.DebounceResult{})`, "*sysdb.DebounceResult", &sysdb.DebounceResult{}},
