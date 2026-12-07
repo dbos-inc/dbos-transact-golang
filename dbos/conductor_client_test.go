@@ -439,3 +439,167 @@ func TestConductorClientEveryMethod(t *testing.T) {
 	}
 	_ = ctx
 }
+
+// invalidOptionError keeps the test's imports to the package's own.
+func invalidOptionError(message string) error {
+	return &Error{Code: ErrorCodeInvalidOption, Message: message}
+}
+
+// TestDatabaseClientLoadsPayloads: a client loads inputs, outputs and step outputs by default, a Context
+// not launched yet does not.
+func TestDatabaseClientLoadsPayloads(t *testing.T) {
+	serverCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: false})
+	workflow := func(ctx Context, input string) (string, error) {
+		return RunAsStep(ctx, func(context.Context) (string, error) { return "step:" + input, nil }, WithStepName("s"))
+	}
+	RegisterWorkflow(serverCtx, workflow)
+	require.NoError(t, Launch(serverCtx))
+	handle, err := RunWorkflow(serverCtx, workflow, "in")
+	require.NoError(t, err)
+	_, err = handle.GetResult()
+	require.NoError(t, err)
+	id := handle.GetWorkflowID()
+
+	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: backendDatabaseURL(t), AppName: "test-app"})
+	require.NoError(t, err)
+	defer Shutdown(client, 10*time.Second)
+
+	listed, err := ListWorkflows(client, WithFilterWorkflowIDs(id))
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Equal(t, `"in"`, listed[0].Input)
+	assert.Equal(t, `"step:in"`, listed[0].Output)
+
+	retrieved, err := RetrieveWorkflow[string](client, id)
+	require.NoError(t, err)
+	status, err := retrieved.GetStatus()
+	require.NoError(t, err)
+	assert.Equal(t, `"in"`, status.Input)
+
+	steps, err := GetWorkflowSteps(client, id)
+	require.NoError(t, err)
+	require.Len(t, steps, 1)
+	assert.Equal(t, `"step:in"`, steps[0].Output)
+
+	steps, err = GetWorkflowSteps(client, id, WithStepsLoadOutput(false))
+	require.NoError(t, err)
+	assert.Nil(t, steps[0].Output)
+
+	// A Context not launched keeps its rule.
+	unlaunched, err := NewContext(context.Background(), Config{DatabaseURL: backendDatabaseURL(t), AppName: "test-app"})
+	require.NoError(t, err)
+	defer Shutdown(unlaunched, 10*time.Second)
+	listed, err = ListWorkflows(unlaunched, WithFilterWorkflowIDs(id))
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Nil(t, listed[0].Input)
+	steps, err = GetWorkflowSteps(unlaunched, id)
+	require.NoError(t, err)
+	assert.Nil(t, steps[0].Output)
+}
+
+// TestListWorkflowsAsStored lists with the enterprise runtime's skip-serialization option: from a plain
+// context, inside a workflow step, from a bound client and through Conductor, each listing returns
+// input, output and error as stored, and a replay returns the same.
+func TestListWorkflowsAsStored(t *testing.T) {
+	t.Run("JSON host", func(t *testing.T) { listWorkflowsAsStored(t, nil) })
+	t.Run("gob host", func(t *testing.T) { listWorkflowsAsStored(t, NewGobSerializer()) })
+
+	t.Run("through Conductor", func(t *testing.T) {
+		stored := serializeWorkflowError(nil, invalidOptionError("stored failure"), "")
+		fake := &conductorStandIn{listed: func(ConductorListInput) []WorkflowStatus {
+			return []WorkflowStatus{{ID: "a", Status: WorkflowStatusError, Input: encodedJSON(t, "in"), Error: errors.New(stored)}}
+		}}
+		client := newFakeConductorClient(t, fake)
+		listed, err := ListWorkflows(client, WithFilterWorkflowIDs("a"), skipSerialization)
+		require.NoError(t, err)
+		require.Len(t, listed, 1)
+		assert.Equal(t, encodedJSON(t, "in"), listed[0].Input, "the reply's input, undecoded")
+		assert.EqualError(t, listed[0].Error, stored, "the reply's error text, undecoded")
+		decoded, err := ListWorkflows(client, WithFilterWorkflowIDs("a"))
+		require.NoError(t, err)
+		assert.Equal(t, `"in"`, decoded[0].Input)
+		assert.True(t, errors.Is(decoded[0].Error, &Error{Code: ErrorCodeInvalidOption}), "got %v", decoded[0].Error)
+	})
+}
+
+var skipSerialization = ListWorkflowsOption(func(p *models.ListWorkflowsInput) { p.SkipSerialization = true })
+
+// storedListing renders listed workflows with the types of their input, output and error.
+func storedListing(listed []WorkflowStatus, err error) (string, error) {
+	text := func(v any) string {
+		if s, ok := v.(*string); ok && s != nil {
+			return *s
+		}
+		return fmt.Sprint(v)
+	}
+	result := ""
+	for _, w := range listed {
+		errText := ""
+		if w.Error != nil {
+			errText = w.Error.Error()
+		}
+		result += fmt.Sprintf("%s:%T:%s:%T:%s:%T:%s;", w.Status, w.Input, text(w.Input), w.Output, text(w.Output), w.Error, errText)
+	}
+	return result, err
+}
+
+func listWorkflowsAsStored(t *testing.T, serializer Serializer[any]) {
+	serverCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: false, serializer: serializer})
+	target := func(ctx Context, in string) (string, error) { return "out:" + in, nil }
+	RegisterWorkflow(serverCtx, target, WithWorkflowName("AsStoredTarget"))
+	failing := func(ctx Context, in string) (string, error) {
+		return "", &Error{Code: ErrorCodeInvalidOption, Message: "stored failure"}
+	}
+	RegisterWorkflow(serverCtx, failing, WithWorkflowName("AsStoredFailing"))
+	var ids []string
+	var client Client
+	calling := func(ctx Context, bound bool) (string, error) {
+		if bound {
+			return storedListing(ListWorkflows(BindWorkflowContext(client, ctx), WithFilterWorkflowIDs(ids...), WithFilterSortDesc(), skipSerialization))
+		}
+		return storedListing(ListWorkflows(ctx, WithFilterWorkflowIDs(ids...), WithFilterSortDesc(), skipSerialization))
+	}
+	RegisterWorkflow(serverCtx, calling, WithWorkflowName("AsStoredCalling"))
+	require.NoError(t, Launch(serverCtx))
+	var err error
+	client, err = NewClient(context.Background(), ClientConfig{DatabaseURL: backendDatabaseURL(t), AppName: "test-app"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = Shutdown(client, 10*time.Second) })
+
+	ok, err := RunWorkflow(serverCtx, target, "in")
+	require.NoError(t, err)
+	_, err = ok.GetResult()
+	require.NoError(t, err)
+	failed, err := RunWorkflow(serverCtx, failing, "in")
+	require.NoError(t, err)
+	_, err = failed.GetResult()
+	require.Error(t, err)
+	ids = []string{ok.GetWorkflowID(), failed.GetWorkflowID()}
+
+	// Outside a workflow: the stored columns.
+	outside, err := storedListing(ListWorkflows(serverCtx, WithFilterWorkflowIDs(ids...), WithFilterSortDesc(), skipSerialization))
+	require.NoError(t, err)
+	assert.Contains(t, outside, "SUCCESS:*string:")
+	assert.Contains(t, outside, "ERROR:*string:")
+	assert.NotContains(t, outside, "stored failure", "the error is not decoded")
+	assert.NotContains(t, outside, "out:in", "the output is not decoded")
+	fromClient, err := storedListing(ListWorkflows(client, WithFilterWorkflowIDs(ids...), WithFilterSortDesc(), skipSerialization))
+	require.NoError(t, err)
+	assert.Equal(t, outside, fromClient)
+
+	for _, bound := range []bool{false, true} {
+		name := "a workflow step"
+		if bound {
+			name = "a bound client's step"
+		}
+		t.Run(name, func(t *testing.T) {
+			handle, err := RunWorkflow(serverCtx, calling, bound)
+			require.NoError(t, err)
+			first, err := handle.GetResult()
+			require.NoError(t, err)
+			assert.Equal(t, outside, first)
+			assert.Equal(t, first, replayAll[string](t, serverCtx, handle.GetWorkflowID()))
+		})
+	}
+}

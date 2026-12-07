@@ -170,6 +170,8 @@ var jsonRecordTypes = map[string]reflect.Type{
 	"queueCheckpoint":        reflect.TypeFor[queueCheckpoint](),
 	"[]queueCheckpoint":      reflect.TypeFor[[]queueCheckpoint](),
 	"[]StepRow":              reflect.TypeFor[[]sysdb.StepRow](),
+	"storedWorkflow":         reflect.TypeFor[storedWorkflow](),
+	"[]storedWorkflow":       reflect.TypeFor[[]storedWorkflow](),
 	"[]WorkflowAggregateRow": reflect.TypeFor[[]WorkflowAggregateRow](),
 	"[]StepAggregateRow":     reflect.TypeFor[[]StepAggregateRow](),
 	"VersionInfo":            reflect.TypeFor[VersionInfo](),

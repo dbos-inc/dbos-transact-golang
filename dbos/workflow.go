@@ -231,16 +231,16 @@ func prepareResultSuspend(ctx Context, options *getResultOptions) (*dbosContext,
 	return c, deadline, err
 }
 
-// GetStatus returns the current status of the workflow from the database
-// If the Context is running in client mode, do not load input and outputs
+// GetStatus returns the current status of the workflow from the database.
+// A Context not launched yet does not load input and outputs; a Client does.
 func (h *baseWorkflowHandle) GetStatus() (WorkflowStatus, error) {
+	c := h.dbosContext.(*dbosContext)
 	loadInput := false
 	loadOutput := false
-	if h.dbosContext.(*dbosContext).launched.Load() {
+	if c.launched.Load() || c.config.isClient {
 		loadInput = true
 		loadOutput = true
 	}
-	c := h.dbosContext.(*dbosContext)
 	if host, client := c.boundWorkflow(); host != nil {
 		return clientStep(host, "getStatus", func() (WorkflowStatus, error) {
 			return newWorkflowPollingHandle[any](client, h.workflowID, h.shardKey).GetStatus()
@@ -6835,15 +6835,10 @@ func WithFilterApplicationName(applicationName ...string) ListWorkflowsOption {
 }
 
 func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]WorkflowStatus, error) {
-	if host, client := c.boundWorkflow(); host != nil {
-		return clientStep(host, "listWorkflows", func() ([]WorkflowStatus, error) {
-			return client.ListWorkflows(client, opts...)
-		})
-	}
-	// Initialize parameters with defaults
+	// Initialize parameters with defaults: a Context not launched yet does not load input and outputs; a Client does.
 	loadInput := true
 	loadOutput := true
-	if !c.launched.Load() {
+	if !c.launched.Load() && !c.config.isClient {
 		loadInput = false
 		loadOutput = false
 	}
@@ -6901,11 +6896,44 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 	decodeInput := params.LoadInput && !params.SkipSerialization
 	decodeOutput := params.LoadOutput && !params.SkipSerialization
 
+	if host, client := c.boundWorkflow(); host != nil {
+		// Record the stored rows; decode them as a direct call on the client does.
+		stored, err := clientStep(host, "listWorkflows", func() ([]storedWorkflow, error) {
+			listed, err := client.listStoredWorkflows(client, dbInput)
+			return storedWorkflows(listed), err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return c.decodeStoredWorkflows(stored, decodeInput, decodeOutput)
+	}
+	if c.conductorClient != nil {
+		workflows, err := c.listStoredWorkflows(c, dbInput)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.decodeWorkflowsInputOutput(workflows, decodeInput, decodeOutput); err != nil {
+			return nil, err
+		}
+		return workflows, nil
+	}
+
 	// Call the context method to list workflows
 	var workflows []WorkflowStatus
 	var err error
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && workflowState != nil
+	if isWithinWorkflow && params.SkipSerialization {
+		// Record the stored rows, which a listing's own record does not carry through every serializer.
+		stored, err := RunAsStep(c, func(ctx context.Context) ([]storedWorkflow, error) {
+			listed, err := c.listStoredWorkflows(ctx, dbInput)
+			return storedWorkflows(listed), err
+		}, WithStepName("DBOS.listWorkflows"))
+		if err != nil {
+			return nil, err
+		}
+		return c.decodeStoredWorkflows(stored, false, false)
+	}
 	if isWithinWorkflow {
 		// Decode inside the step so the checkpoint records decoded values: a
 		// recovery replay returns the recorded output as-is, and the raw
@@ -6941,6 +6969,68 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 	}
 
 	return workflows, nil
+}
+
+// storedWorkflow is a listed workflow with its input, output and error as stored: what a client's step records.
+type storedWorkflow struct {
+	Status WorkflowStatus `json:"status"`
+	Input  *string        `json:"input,omitempty"`
+	Output *string        `json:"output,omitempty"`
+	Error  *string        `json:"error,omitempty"`
+}
+
+func storedWorkflows(listed []WorkflowStatus) []storedWorkflow {
+	if listed == nil {
+		return nil
+	}
+	stored := make([]storedWorkflow, len(listed))
+	for i, workflow := range listed {
+		stored[i].Input, _ = workflow.Input.(*string)
+		stored[i].Output, _ = workflow.Output.(*string)
+		if workflow.Error != nil {
+			text := workflow.Error.Error()
+			stored[i].Error = &text
+		}
+		workflow.Input, workflow.Output, workflow.Error = nil, nil, nil
+		stored[i].Status = workflow
+	}
+	return stored
+}
+
+func (c *dbosContext) decodeStoredWorkflows(stored []storedWorkflow, loadInput, loadOutput bool) ([]WorkflowStatus, error) {
+	workflows := make([]WorkflowStatus, len(stored))
+	for i, row := range stored {
+		workflows[i] = row.Status
+		if row.Input != nil {
+			workflows[i].Input = row.Input
+		}
+		if row.Output != nil {
+			workflows[i].Output = row.Output
+		}
+		if row.Error != nil {
+			workflows[i].Error = errors.New(*row.Error)
+		}
+	}
+	if err := c.decodeWorkflowsInputOutput(workflows, loadInput, loadOutput); err != nil {
+		return nil, err
+	}
+	return workflows, nil
+}
+
+// listStoredWorkflows lists workflows with their input, output and error as stored.
+func (c *dbosContext) listStoredWorkflows(ctx context.Context, input sysdb.ListWorkflowsDBInput) ([]WorkflowStatus, error) {
+	if c.conductorClient != nil {
+		if len(input.DeduplicationID) > 0 {
+			return nil, conductorRefusal("WithFilterDeduplicationID")
+		}
+		if input.IsDebounced != nil {
+			return nil, conductorRefusal("WithFilterIsDebounced")
+		}
+		return c.listThroughConductor(ctx, input)
+	}
+	return sysdb.RetryWithResult(ctx, func() ([]WorkflowStatus, error) {
+		return c.systemDB.ListWorkflows(ctx, input)
+	}, sysdb.WithRetrierLogger(c.logger))
 }
 
 // decodeWorkflowsInputOutput decodes the raw encoded input/output columns loaded from the system database.
@@ -7059,7 +7149,7 @@ func (c *dbosContext) GetWorkflowSteps(_ Client, workflowID string, opts ...GetW
 	for _, opt := range opts {
 		opt(&options)
 	}
-	loadOutput := c.launched.Load()
+	loadOutput := c.launched.Load() || c.config.isClient
 	if options.LoadOutput != nil {
 		loadOutput = *options.LoadOutput
 	}
@@ -7099,6 +7189,9 @@ func (c *dbosContext) GetWorkflowSteps(_ Client, workflowID string, opts ...GetW
 }
 
 func (c *dbosContext) fetchWorkflowSteps(ctx context.Context, input sysdb.GetWorkflowStepsInput) ([]sysdb.StepRow, error) {
+	if c.conductorClient != nil {
+		return c.conductorClient.ListSteps(ctx, input, sysdb.BoundShardKey(c, input.WorkflowID))
+	}
 	return sysdb.RetryWithResult(ctx, func() ([]sysdb.StepRow, error) {
 		return c.systemDB.GetWorkflowSteps(ctx, input)
 	}, sysdb.WithRetrierLogger(c.logger))

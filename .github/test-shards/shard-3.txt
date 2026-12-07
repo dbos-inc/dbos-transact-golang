@@ -18,6 +18,7 @@ TestConductorClientEveryMethod
 TestConfiguredInstanceInterfaceWorkflows
 TestCustomSqlitePool
 TestDatabaseBackedQueueConfigReload
+TestDatabaseClientLoadsPayloads
 TestDebouncerPortableSerializer
 TestDebouncerWorkflowOptions
 TestDebouncerWorkflowTimeout
@@ -60,3 +61,4 @@ TestWorkflowAtVersion
 TestWorkflowCancel
 TestWorkflowIDReusePolicy
 TestWorkflowPanicIsRecovered
+TestListWorkflowsAsStored

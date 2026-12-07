@@ -521,7 +521,7 @@ func TestClientSteps(t *testing.T) {
 				}
 				result := ""
 				for _, w := range listed {
-					result += fmt.Sprintf("%s:%s:%v;", w.ID, w.Status, w.Error)
+					result += fmt.Sprintf("%s:%s:%v:%T:%v:%T:%v:%T;", w.ID, w.Status, w.Error, w.Error, w.Input, w.Input, w.Output, w.Output)
 				}
 				return result, nil
 			},

@@ -1636,8 +1636,8 @@ func TestGetWorkflowSteps(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "abc", result)
 
-	// Test GetWorkflowSteps with loadOutput = true
-	stepsWithOutput, err := client.GetWorkflowSteps(client, workflowID)
+	// A client loads step outputs by default; this call turns them off
+	stepsWithOutput, err := client.GetWorkflowSteps(client, workflowID, WithStepsLoadOutput(false))
 	require.NoError(t, err)
 	require.Len(t, stepsWithOutput, 1, "expected exactly 1 step")
 
@@ -2926,12 +2926,18 @@ func TestClientListAndSteps(t *testing.T) {
 	_, err = handle.GetResult()
 	require.NoError(t, err)
 
-	t.Run("ListWorkflowsNoDecodeByDefault", func(t *testing.T) {
+	t.Run("ListWorkflowsLoadsByDefault", func(t *testing.T) {
 		workflows, err := client.ListWorkflows(client, WithFilterWorkflowIDs(workflowID))
 		require.NoError(t, err)
 		require.Len(t, workflows, 1)
-		assert.Nil(t, workflows[0].Input, "input must not be loaded by default")
-		assert.Nil(t, workflows[0].Output, "output must not be loaded by default")
+		assert.Equal(t, `{"Name":"max"}`, workflows[0].Input, "a client loads input by default")
+		assert.Equal(t, `{"Greeting":"hi max"}`, workflows[0].Output, "a client loads output by default")
+
+		workflows, err = client.ListWorkflows(client, WithFilterWorkflowIDs(workflowID), WithFilterLoadInput(false), WithFilterLoadOutput(false))
+		require.NoError(t, err)
+		require.Len(t, workflows, 1)
+		assert.Nil(t, workflows[0].Input)
+		assert.Nil(t, workflows[0].Output)
 	})
 
 	t.Run("ListWorkflowsLoadsWhenRequested", func(t *testing.T) {
@@ -2950,12 +2956,17 @@ func TestClientListAndSteps(t *testing.T) {
 		assert.JSONEq(t, `{"Greeting":"hi max"}`, output)
 	})
 
-	t.Run("GetWorkflowStepsNoDecodeByDefault", func(t *testing.T) {
+	t.Run("GetWorkflowStepsLoadsByDefault", func(t *testing.T) {
 		steps, err := client.GetWorkflowSteps(client, workflowID)
 		require.NoError(t, err)
 		require.Len(t, steps, 1)
 		assert.Equal(t, "GreetStep", steps[0].StepName)
-		assert.Nil(t, steps[0].Output, "step output must not be loaded by default")
+		assert.Equal(t, `{"Greeting":"hi"}`, steps[0].Output, "a client loads step output by default")
+
+		steps, err = client.GetWorkflowSteps(client, workflowID, WithStepsLoadOutput(false))
+		require.NoError(t, err)
+		require.Len(t, steps, 1)
+		assert.Nil(t, steps[0].Output)
 	})
 
 	t.Run("GetWorkflowStepsLoadsWhenRequested", func(t *testing.T) {

@@ -112,6 +112,58 @@ func conductorRefusal(operation string) error {
 	return models.NewInvalidOptionError(fmt.Sprintf("%s is not supported on a Client that reaches its application through Conductor", operation))
 }
 
+// conductorShardKeys is the shard key bound on c for each workflow ID, "" where none is.
+func (c *dbosContext) conductorShardKeys(workflowIDs []string) []string {
+	keys := make([]string, len(workflowIDs))
+	for i, id := range workflowIDs {
+		keys[i] = sysdb.BoundShardKey(c, id)
+	}
+	return keys
+}
+
+// listThroughConductor lists workflows as stored; IDs all bound to shard keys narrow the listing to those keys.
+func (c *dbosContext) listThroughConductor(ctx context.Context, input sysdb.ListWorkflowsDBInput) ([]WorkflowStatus, error) {
+	if len(input.WorkflowIDs) > 0 && input.ShardKeys == nil {
+		keys := c.conductorShardKeys(input.WorkflowIDs)
+		if !slices.Contains(keys, "") {
+			slices.Sort(keys)
+			input.ShardKeys = slices.Compact(keys)
+		}
+	}
+	return c.conductorClient.ListWorkflows(ctx, ConductorListInput{
+		WorkflowIDs:        input.WorkflowIDs,
+		WorkflowName:       input.WorkflowName,
+		QueueName:          input.QueueName,
+		QueuesOnly:         input.QueuesOnly,
+		WorkflowIDPrefix:   input.WorkflowIDPrefix,
+		AuthenticatedUser:  input.AuthenticatedUser,
+		StartTime:          input.StartTime,
+		EndTime:            input.EndTime,
+		Status:             input.Status,
+		ApplicationVersion: input.ApplicationVersion,
+		ExecutorIDs:        input.ExecutorIDs,
+		ForkedFrom:         input.ForkedFrom,
+		ParentWorkflowID:   input.ParentWorkflowID,
+		CompletedAfter:     input.CompletedAfter,
+		CompletedBefore:    input.CompletedBefore,
+		DequeuedAfter:      input.DequeuedAfter,
+		DequeuedBefore:     input.DequeuedBefore,
+		WasForkedFrom:      input.WasForkedFrom,
+		IsFork:             input.IsFork,
+		HasParent:          input.HasParent,
+		Attributes:         input.Attributes,
+		ScheduleName:       input.ScheduleName,
+		ApplicationName:    input.ApplicationName,
+		ShardKeys:          input.ShardKeys,
+		ParentShardKeys:    input.ParentShardKeys,
+		Limit:              input.Limit,
+		Offset:             input.Offset,
+		SortDesc:           input.SortDesc,
+		LoadInput:          input.LoadInput,
+		LoadOutput:         input.LoadOutput,
+	})
+}
+
 func (c *dbosContext) CheckConnection(_ Client) error {
 	if host, _ := c.boundWorkflow(); host != nil {
 		return refusedInWorkflowBody("checkConnection")
