@@ -6290,6 +6290,9 @@ func (c *dbosContext) RewindWorkflow(_ Client, workflowID string, opts ...Rewind
 	for _, opt := range opts {
 		opt(params)
 	}
+	if c.conductorClient != nil {
+		return c.rewindThroughConductor(params)
+	}
 	if params.StartStep > uint(math.MaxInt) {
 		return nil, models.NewInvalidOptionError(fmt.Sprintf("startStep %d exceeds maximum allowed value %d", params.StartStep, math.MaxInt))
 	}
@@ -6454,6 +6457,9 @@ func (c *dbosContext) ForkWorkflow(_ Client, input ForkWorkflowInput) (WorkflowH
 		return c.clientHandleStep(host, "forkWorkflow", func() (WorkflowHandle[any], error) {
 			return client.ForkWorkflow(client, input)
 		})
+	}
+	if c.conductorClient != nil {
+		return c.forkThroughConductor(input)
 	}
 	handles, err := c.ForkWorkflows(c, ForkWorkflowsInput{
 		Workflows: []ForkWorkflowSpec{{

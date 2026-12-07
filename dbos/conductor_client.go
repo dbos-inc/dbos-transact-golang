@@ -296,3 +296,60 @@ func (c *dbosContext) resumeThroughConductor(workflowIDs []string, queueName, qu
 	}
 	return handles, nil
 }
+
+func (c *dbosContext) rewindThroughConductor(params *models.RewindWorkflowInput) (WorkflowHandle[any], error) {
+	if len(params.DataSources) > 0 {
+		return nil, conductorRefusal("WithRewindDataSources")
+	}
+	if params.StartStep > uint(math.MaxInt) {
+		return nil, models.NewInvalidOptionError(fmt.Sprintf("startStep %d exceeds maximum allowed value %d", params.StartStep, math.MaxInt))
+	}
+	shardKey := sysdb.BoundShardKey(c, params.WorkflowID)
+	err := c.conductorClient.RewindWorkflow(c, ConductorRewindInput{
+		WorkflowID:         params.WorkflowID,
+		StartStep:          int(params.StartStep),
+		ApplicationVersion: params.ApplicationVersion,
+		QueueName:          params.QueueName,
+		QueuePartitionKey:  params.QueuePartitionKey,
+		ShardKey:           shardKey,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return newWorkflowPollingHandle[any](c, params.WorkflowID, shardKey), nil
+}
+
+func (c *dbosContext) forkThroughConductor(input ForkWorkflowInput) (WorkflowHandle[any], error) {
+	switch {
+	case len(input.ReplacementChildren) > 0:
+		return nil, conductorRefusal("ForkWorkflowInput.ReplacementChildren")
+	case input.Timeout != 0:
+		return nil, conductorRefusal("ForkWorkflowInput.Timeout")
+	case input.OriginalWorkflowID == "":
+		return nil, models.NewInvalidOptionError("original workflow ID cannot be empty")
+	case input.QueuePartitionKey != "" && input.QueueName == "":
+		return nil, models.NewInvalidOptionError("queue partition key requires a queue name")
+	case input.StartStep > uint(math.MaxInt):
+		return nil, models.NewInvalidOptionError(fmt.Sprintf("start step too large: %d", input.StartStep))
+	}
+	// Chosen here, so a fork Conductor relays twice forks once.
+	newID := input.ForkedWorkflowID
+	if newID == "" {
+		newID = uuid.New().String()
+	}
+	// Forks live under their originals' shard key.
+	shardKey := sysdb.BoundShardKey(c, input.OriginalWorkflowID)
+	forkedID, err := c.conductorClient.ForkWorkflow(c, ConductorForkInput{
+		WorkflowID:         input.OriginalWorkflowID,
+		StartStep:          int(input.StartStep),
+		ApplicationVersion: input.ApplicationVersion,
+		NewWorkflowID:      newID,
+		QueueName:          input.QueueName,
+		QueuePartitionKey:  input.QueuePartitionKey,
+		ShardKey:           shardKey,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return newWorkflowPollingHandle[any](c, forkedID, shardKey), nil
+}
