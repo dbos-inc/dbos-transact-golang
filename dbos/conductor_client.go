@@ -107,6 +107,11 @@ func newConductorClient(ctx context.Context, config ClientConfig) (Client, error
 	return c, nil
 }
 
+// conductorRefusal is the error of an operation a Client cannot carry through Conductor.
+func conductorRefusal(operation string) error {
+	return models.NewInvalidOptionError(fmt.Sprintf("%s is not supported on a Client that reaches its application through Conductor", operation))
+}
+
 func (c *dbosContext) CheckConnection(_ Client) error {
 	if host, _ := c.boundWorkflow(); host != nil {
 		return refusedInWorkflowBody("checkConnection")

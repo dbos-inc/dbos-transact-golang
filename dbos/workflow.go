@@ -5067,6 +5067,9 @@ func (c *dbosContext) ReadStream(_ Client, workflowID string, key string, opts .
 		}
 		return values, record.Closed, nil
 	}
+	if c.conductorClient != nil {
+		return nil, false, conductorRefusal("ReadStream")
+	}
 	var o readStreamOptions
 	for _, opt := range opts {
 		opt(&o)
@@ -5154,6 +5157,9 @@ func ReadStream[R any](ctx Client, workflowID string, key string, opts ...ReadSt
 // ReadStreamAsync reads values from a durable stream asynchronously.
 // Returns a channel that will receive StreamValue items as they're read.
 func (c *dbosContext) ReadStreamAsync(_ Client, workflowID string, key string) (<-chan StreamValue[any], error) {
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("ReadStreamAsync")
+	}
 	return c.readStream(workflowID, key, false, 0), nil
 }
 
@@ -6412,6 +6418,9 @@ func (c *dbosContext) ForkWorkflows(_ Client, input ForkWorkflowsInput) ([]Workf
 			return client.ForkWorkflows(client, input)
 		})
 	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("ForkWorkflows")
+	}
 	if len(input.Workflows) == 0 {
 		return nil, models.NewInvalidOptionError("at least one workflow to fork is required")
 	}
@@ -7159,6 +7168,9 @@ func (c *dbosContext) GetWorkflowAggregates(_ Client, input GetWorkflowAggregate
 			return client.GetWorkflowAggregates(client, input)
 		})
 	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("GetWorkflowAggregates")
+	}
 	if input.TimeBucketSize < 0 {
 		return nil, errors.New("TimeBucketSize must be >= 0")
 	}
@@ -7254,6 +7266,9 @@ func (c *dbosContext) GetStepAggregates(_ Client, input GetStepAggregatesInput) 
 			return client.GetStepAggregates(client, input)
 		})
 	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("GetStepAggregates")
+	}
 	if input.TimeBucketSize < 0 {
 		return nil, errors.New("TimeBucketSize must be >= 0")
 	}
@@ -7319,6 +7334,9 @@ func ListRegisteredWorkflows(ctx Context) []WorkflowRegistryEntry {
 }
 
 func (c *dbosContext) ListenQueues(_ Context, names ...string) {
+	if c.queueRunner == nil {
+		return
+	}
 	newSet := make(map[string]bool, len(names))
 	for _, name := range names {
 		newSet[name] = true
@@ -7329,6 +7347,9 @@ func (c *dbosContext) ListenQueues(_ Context, names ...string) {
 }
 
 func (c *dbosContext) ListenedQueues(_ Context) []string {
+	if c.queueRunner == nil {
+		return nil
+	}
 	c.queueRunner.listenMu.Lock()
 	names := make([]string, 0, len(c.queueRunner.listenedQueues))
 	for name := range c.queueRunner.listenedQueues {
@@ -7425,6 +7446,9 @@ func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
 			return client.CreateSchedule(client, spec)
 		})
 	}
+	if c.conductorClient != nil {
+		return conductorRefusal("CreateSchedule")
+	}
 	if spec.ScheduleName == "" {
 		return models.NewInvalidOptionError("schedule_name is required")
 	}
@@ -7503,6 +7527,9 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 		return clientStepErr(host, "applySchedules", func() error {
 			return client.ApplySchedules(client, schedules)
 		})
+	}
+	if c.conductorClient != nil {
+		return conductorRefusal("ApplySchedules")
 	}
 	if state, ok := c.Value(workflowStateKey).(*workflowState); ok && state != nil {
 		return errors.New("DBOS.ApplySchedules cannot be called from within a workflow")
@@ -7598,6 +7625,9 @@ func (c *dbosContext) PauseSchedule(_ Client, scheduleName string) error {
 			return client.PauseSchedule(client, scheduleName)
 		})
 	}
+	if c.conductorClient != nil {
+		return conductorRefusal("PauseSchedule")
+	}
 	if scheduleName == "" {
 		return errors.New("schedule_name is required")
 	}
@@ -7642,6 +7672,9 @@ func (c *dbosContext) ResumeSchedule(_ Client, scheduleName string) error {
 		return clientStepErr(host, "resumeSchedule", func() error {
 			return client.ResumeSchedule(client, scheduleName)
 		})
+	}
+	if c.conductorClient != nil {
+		return conductorRefusal("ResumeSchedule")
 	}
 	if scheduleName == "" {
 		return errors.New("schedule_name is required")
@@ -7688,6 +7721,9 @@ func (c *dbosContext) DeleteSchedule(_ Client, scheduleName string) error {
 			return client.DeleteSchedule(client, scheduleName)
 		})
 	}
+	if c.conductorClient != nil {
+		return conductorRefusal("DeleteSchedule")
+	}
 	if scheduleName == "" {
 		return errors.New("schedule_name is required")
 	}
@@ -7730,6 +7766,9 @@ func (c *dbosContext) GetSchedule(_ Client, scheduleName string) (WorkflowSchedu
 			return WorkflowSchedule{}, err
 		}
 		return *schedule, nil
+	}
+	if c.conductorClient != nil {
+		return WorkflowSchedule{}, conductorRefusal("GetSchedule")
 	}
 	if scheduleName == "" {
 		return WorkflowSchedule{}, errors.New("schedule_name is required")
@@ -7775,6 +7814,9 @@ func (c *dbosContext) ListSchedules(_ Client, opts ...ListSchedulesOption) ([]Wo
 		return clientStep(host, "listSchedules", func() ([]WorkflowSchedule, error) {
 			return client.ListSchedules(client, opts...)
 		})
+	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("ListSchedules")
 	}
 	var o models.ListSchedulesInput
 	for _, opt := range opts {
@@ -7853,6 +7895,9 @@ func (c *dbosContext) BackfillSchedule(_ Client, scheduleName string, start time
 	if host, _ := c.boundWorkflow(); host != nil {
 		return nil, refusedInWorkflowBody("backfillSchedule")
 	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("BackfillSchedule")
+	}
 	if state, ok := c.Value(workflowStateKey).(*workflowState); ok && state != nil {
 		return nil, errors.New("DBOS.BackfillSchedule cannot be called from within a workflow")
 	}
@@ -7893,6 +7938,9 @@ func BackfillSchedule(ctx Client, scheduleName string, start, end time.Time) ([]
 func (c *dbosContext) TriggerSchedule(_ Client, scheduleName string) (WorkflowHandle[any], error) {
 	if host, _ := c.boundWorkflow(); host != nil {
 		return nil, refusedInWorkflowBody("triggerSchedule")
+	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("TriggerSchedule")
 	}
 	if scheduleName == "" {
 		return nil, errors.New("schedule_name is required")
@@ -7935,6 +7983,9 @@ func (c *dbosContext) ListApplicationVersions(_ Client) ([]VersionInfo, error) {
 			return client.ListApplicationVersions(client)
 		})
 	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("ListApplicationVersions")
+	}
 	return sysdb.RetryWithResult(c, func() ([]VersionInfo, error) {
 		return c.systemDB.ListApplicationVersions(c)
 	}, sysdb.WithRetrierLogger(c.logger))
@@ -7955,6 +8006,9 @@ func (c *dbosContext) GetLatestApplicationVersion(_ Client) (VersionInfo, error)
 		return clientStep(host, "getLatestApplicationVersion", func() (VersionInfo, error) {
 			return client.GetLatestApplicationVersion(client)
 		})
+	}
+	if c.conductorClient != nil {
+		return VersionInfo{}, conductorRefusal("GetLatestApplicationVersion")
 	}
 	latest, err := sysdb.RetryWithResult(c, func() (*VersionInfo, error) {
 		return c.systemDB.GetLatestApplicationVersion(c, nil, "")
@@ -7981,6 +8035,9 @@ func (c *dbosContext) SetLatestApplicationVersion(_ Client, versionName string) 
 		return clientStepErr(host, "setLatestApplicationVersion", func() error {
 			return client.SetLatestApplicationVersion(client, versionName)
 		})
+	}
+	if c.conductorClient != nil {
+		return conductorRefusal("SetLatestApplicationVersion")
 	}
 	if versionName == "" {
 		return errors.New("version_name is required")
@@ -8018,6 +8075,9 @@ func (c *dbosContext) RenameApplication(_ Client, input RenameApplicationInput) 
 		return clientStep(host, "renameApplication", func() (ApplicationRowCounts, error) {
 			return client.RenameApplication(client, input)
 		})
+	}
+	if c.conductorClient != nil {
+		return ApplicationRowCounts{}, conductorRefusal("RenameApplication")
 	}
 	if input.OldName == "" && !input.AdoptUnclaimedRows {
 		return ApplicationRowCounts{}, errors.New("nothing to re-own: name the application to rename, adopt unclaimed rows, or both")

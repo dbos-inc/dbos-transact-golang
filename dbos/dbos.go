@@ -971,6 +971,9 @@ func (c *dbosContext) requestedOwner(explicit string) *string {
 // Launch must be called on the Context returned by NewContext. Contexts derived from it
 // (WithValue, WithTimeout, From, ...) return an error.
 func (c *dbosContext) Launch() error {
+	if c.conductorClient != nil {
+		return conductorRefusal("Launch")
+	}
 	if !c.root {
 		return models.NewInitializationError("Launch must be called on the Context returned by NewContext, not a derived one")
 	}

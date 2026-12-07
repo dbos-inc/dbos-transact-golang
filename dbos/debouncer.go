@@ -189,6 +189,9 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 		}
 		return newWorkflowPollingHandle[R](c, handle.GetWorkflowID(), handleShardKey(handle)), nil
 	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("Debounce")
+	}
 	if delay < 0 {
 		return nil, models.NewInvalidOptionError("debounce delay cannot be negative")
 	}

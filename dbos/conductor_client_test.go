@@ -230,3 +230,212 @@ func TestConductorClientConfig(t *testing.T) {
 		assert.True(t, errors.Is(err, &Error{Code: ErrorCodeInitialization}), "got %v", err)
 	})
 }
+
+// TestConductorClientEveryMethod calls every Client method in Conductor mode: each must send a request
+// or return the refusal, and none may reach the missing system database.
+func TestConductorClientEveryMethod(t *testing.T) {
+	fake := &conductorStandIn{
+		listed: func(input ConductorListInput) []WorkflowStatus {
+			return []WorkflowStatus{{ID: "wf", Status: WorkflowStatusSuccess, Output: encodedJSON(t, "out")}}
+		},
+		event: func(int) (*string, string) { return encodedJSON(t, "value"), "" },
+	}
+	client := newFakeConductorClient(t, fake)
+	ctx := context.Background()
+	never := time.Now().Add(time.Hour)
+
+	type outcome int
+	const (
+		sends outcome = iota
+		refuses
+		local // a context operation, which sends nothing
+	)
+	calls := map[string]struct {
+		want outcome
+		call func(c Client) error
+	}{
+		"Enqueue": {sends, func(c Client) error {
+			_, err := c.Enqueue(c, "queue", "workflow", "input")
+			return err
+		}},
+		"Send":     {sends, func(c Client) error { return c.Send(c, "wf", "message", "topic") }},
+		"SendBulk": {sends, func(c Client) error { return c.SendBulk(c, []SendMessage{{DestinationID: "wf", Message: 1}}) }},
+		"GetEvent": {sends, func(c Client) error {
+			_, err := c.GetEvent(c, "wf", "key", time.Second)
+			return err
+		}},
+		"ReadStream": {refuses, func(c Client) error {
+			_, _, err := c.ReadStream(c, "wf", "key")
+			return err
+		}},
+		"ReadStreamAsync": {refuses, func(c Client) error {
+			_, err := c.ReadStreamAsync(c, "wf", "key")
+			return err
+		}},
+		"RetrieveWorkflow": {sends, func(c Client) error {
+			handle, err := c.RetrieveWorkflow(c, "wf")
+			if err != nil {
+				return err
+			}
+			if _, err := handle.GetStatus(); err != nil {
+				return err
+			}
+			_, err = handle.GetResult()
+			return err
+		}},
+		"CancelWorkflow":        {sends, func(c Client) error { return c.CancelWorkflow(c, "wf") }},
+		"CancelWorkflows":       {sends, func(c Client) error { return c.CancelWorkflows(c, []string{"wf"}) }},
+		"SetWorkflowAttributes": {sends, func(c Client) error { return c.SetWorkflowAttributes(c, "wf", map[string]any{"a": 1}) }},
+		"SetWorkflowDelay":      {sends, func(c Client) error { return c.SetWorkflowDelay(c, "wf", WithDelayUntil(never)) }},
+		"ResumeWorkflow": {sends, func(c Client) error {
+			_, err := c.ResumeWorkflow(c, "wf")
+			return err
+		}},
+		"ResumeWorkflows": {sends, func(c Client) error {
+			_, err := c.ResumeWorkflows(c, []string{"wf"})
+			return err
+		}},
+		"RewindWorkflow": {sends, func(c Client) error {
+			_, err := c.RewindWorkflow(c, "wf")
+			return err
+		}},
+		"ForkWorkflow": {sends, func(c Client) error {
+			_, err := c.ForkWorkflow(c, ForkWorkflowInput{OriginalWorkflowID: "wf"})
+			return err
+		}},
+		"ForkWorkflows": {refuses, func(c Client) error {
+			_, err := c.ForkWorkflows(c, ForkWorkflowsInput{Workflows: []ForkWorkflowSpec{{OriginalWorkflowID: "wf"}}})
+			return err
+		}},
+		"ListWorkflows": {sends, func(c Client) error {
+			_, err := c.ListWorkflows(c)
+			return err
+		}},
+		"GetWorkflowSteps": {sends, func(c Client) error {
+			_, err := c.GetWorkflowSteps(c, "wf")
+			return err
+		}},
+		"GetWorkflowAggregates": {refuses, func(c Client) error {
+			_, err := c.GetWorkflowAggregates(c, GetWorkflowAggregatesInput{GroupByStatus: true})
+			return err
+		}},
+		"GetStepAggregates": {refuses, func(c Client) error {
+			_, err := c.GetStepAggregates(c, GetStepAggregatesInput{GroupByFunctionName: true})
+			return err
+		}},
+		"DeleteWorkflows": {sends, func(c Client) error { return c.DeleteWorkflows(c, []string{"wf"}) }},
+		"BindShardKeys": {local, func(c Client) error {
+			c.BindShardKeys(c, map[string]string{"wf": "key"})
+			return nil
+		}},
+		"BindShardKey": {local, func(c Client) error {
+			c.BindShardKey(c, "wf", "key")
+			return nil
+		}},
+		"RegisterQueue": {refuses, func(c Client) error {
+			_, err := c.RegisterQueue(c, "queue")
+			return err
+		}},
+		"RetrieveQueue": {refuses, func(c Client) error {
+			_, err := c.RetrieveQueue(c, "queue")
+			return err
+		}},
+		"ListQueues": {refuses, func(c Client) error {
+			_, err := c.ListQueues(c)
+			return err
+		}},
+		"DeleteQueue": {refuses, func(c Client) error { return c.DeleteQueue(c, "queue") }},
+		"CreateSchedule": {refuses, func(c Client) error {
+			return c.CreateSchedule(c, ScheduleSpec{ScheduleName: "s", WorkflowName: "w", Schedule: "* * * * * *"})
+		}},
+		"ApplySchedules": {refuses, func(c Client) error {
+			return c.ApplySchedules(c, []ScheduleSpec{{ScheduleName: "s", WorkflowName: "w", Schedule: "* * * * * *"}})
+		}},
+		"PauseSchedule":  {refuses, func(c Client) error { return c.PauseSchedule(c, "s") }},
+		"ResumeSchedule": {refuses, func(c Client) error { return c.ResumeSchedule(c, "s") }},
+		"DeleteSchedule": {refuses, func(c Client) error { return c.DeleteSchedule(c, "s") }},
+		"GetSchedule": {refuses, func(c Client) error {
+			_, err := c.GetSchedule(c, "s")
+			return err
+		}},
+		"ListSchedules": {refuses, func(c Client) error {
+			_, err := c.ListSchedules(c)
+			return err
+		}},
+		"BackfillSchedule": {refuses, func(c Client) error {
+			_, err := c.BackfillSchedule(c, "s", time.Now().Add(-time.Hour), time.Now())
+			return err
+		}},
+		"TriggerSchedule": {refuses, func(c Client) error {
+			_, err := c.TriggerSchedule(c, "s")
+			return err
+		}},
+		"ListApplicationVersions": {refuses, func(c Client) error {
+			_, err := c.ListApplicationVersions(c)
+			return err
+		}},
+		"GetLatestApplicationVersion": {refuses, func(c Client) error {
+			_, err := c.GetLatestApplicationVersion(c)
+			return err
+		}},
+		"SetLatestApplicationVersion": {refuses, func(c Client) error { return c.SetLatestApplicationVersion(c, "v1") }},
+		"RenameApplication": {refuses, func(c Client) error {
+			_, err := c.RenameApplication(c, RenameApplicationInput{OldName: "a", NewName: "b"})
+			return err
+		}},
+		"CheckConnection": {sends, func(c Client) error { return c.CheckConnection(c) }},
+		"Shutdown":        {sends, func(c Client) error { return c.Shutdown(c, time.Second) }},
+		"Debounce (DebouncerClient)": {refuses, func(c Client) error {
+			_, err := NewDebouncerClient[string, string]("workflow", c).Debounce("key", time.Second, "input")
+			return err
+		}},
+	}
+
+	// Every method of Client is in the table, but context.Context's.
+	contextMethods := map[string]bool{"Deadline": true, "Done": true, "Err": true, "Value": true}
+	clientType := reflect.TypeOf((*Client)(nil)).Elem()
+	for i := 0; i < clientType.NumMethod(); i++ {
+		name := clientType.Method(i).Name
+		if contextMethods[name] {
+			continue
+		}
+		_, ok := calls[name]
+		assert.True(t, ok, "Client.%s is not called by this test", name)
+	}
+
+	names := make([]string, 0, len(calls))
+	for name := range calls {
+		if name != "Shutdown" {
+			names = append(names, name)
+		}
+	}
+	names = append(names, "Shutdown") // last
+	for _, name := range names {
+		entry := calls[name]
+		t.Run(name, func(t *testing.T) {
+			before := fake.callCount()
+			var err error
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("Client.%s panicked in Conductor mode: %v", name, r)
+					}
+				}()
+				err = entry.call(client)
+			}()
+			sent := fake.callCount() > before
+			switch entry.want {
+			case sends:
+				assert.NoError(t, err)
+				assert.True(t, sent, "Client.%s sent no request", name)
+			case refuses:
+				assert.True(t, isConductorRefusal(err), "Client.%s: want the refusal, got %v", name, err)
+				assert.False(t, sent, "Client.%s sent a request it refuses", name)
+			case local:
+				assert.NoError(t, err)
+				assert.False(t, sent)
+			}
+		})
+	}
+	_ = ctx
+}

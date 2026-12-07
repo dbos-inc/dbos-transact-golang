@@ -111,6 +111,9 @@ func NewDataSource[E Engine](ctx Client, engine E, opts ...DataSourceOption) (*D
 	if !ok {
 		return nil, errors.New("NewDataSource requires a concrete DBOS context")
 	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("NewDataSource")
+	}
 	if !c.config.isClient && c.launched.Load() {
 		return nil, errors.New("NewDataSource must be called before Launch")
 	}
