@@ -1643,6 +1643,22 @@ func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
 		encoded, err := json.Marshal(v)
 		return string(encoded), err
 	}
+	// A period and a polling interval in seconds that truncation read back from the database as 2.089999999s.
+	zeroConcurrencyQueue := []QueueOption{WithGlobalConcurrency(0), WithWorkerConcurrency(0),
+		WithRateLimiter(&RateLimiter{Limit: 1, Period: 2090 * time.Millisecond}), WithQueueBasePollingInterval(2090 * time.Millisecond)}
+	queueShape := func(q Queue, err error) (string, error) {
+		if err != nil {
+			return "", err
+		}
+		cfg := q.Config()
+		limit := func(p *int) string {
+			if p == nil {
+				return "nil"
+			}
+			return fmt.Sprint(*p)
+		}
+		return fmt.Sprintf("%s:gc=%s:wc=%s:period=%v:polling=%v", q.GetName(), limit(cfg.GlobalConcurrency), limit(cfg.WorkerConcurrency), cfg.RateLimit.Period, cfg.BasePollingInterval), nil
+	}
 	cases := map[string]func(ctx Context, remote Client) (string, error){
 		"client enqueue and getResult": func(_ Context, remote Client) (string, error) {
 			handle, err := Enqueue[clientStepsPayload](remote, targets.queue, "GobHostTarget", "in", WithEnqueuePortableWorkflow())
@@ -1679,6 +1695,9 @@ func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
 		"client getWorkflowAggregates": func(_ Context, remote Client) (string, error) {
 			return asJSON(GetWorkflowAggregates(remote, GetWorkflowAggregatesInput{GroupByName: true, SelectCount: true, WorkflowIDs: []string{targets.target}}))
 		},
+		"client getWorkflowAggregates grouped on a NULL value": func(_ Context, remote Client) (string, error) {
+			return asJSON(GetWorkflowAggregates(remote, GetWorkflowAggregatesInput{GroupByQueueName: true, SelectCount: true, SelectMaxQueueWaitMs: true, WorkflowIDs: []string{targets.target}}))
+		},
 		"client getStepAggregates": func(_ Context, remote Client) (string, error) {
 			return asJSON(GetStepAggregates(remote, GetStepAggregatesInput{GroupByFunctionName: true, SelectCount: true, WorkflowIDPrefix: []string{targets.target}}))
 		},
@@ -1695,6 +1714,9 @@ func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
 				return "", err
 			}
 			return fmt.Sprintf("%s:%d", q.GetName(), *q.GetGlobalConcurrency()), nil
+		},
+		"client registerQueue with a concurrency of 0": func(_ Context, remote Client) (string, error) {
+			return queueShape(RegisterQueue(remote, targets.queue+"-client-zero", zeroConcurrencyQueue...))
 		},
 		"client listQueues": func(_ Context, remote Client) (string, error) {
 			queues, err := ListQueues(remote)
@@ -1745,6 +1767,9 @@ func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
 		"getWorkflowAggregates": func(ctx Context, _ Client) (string, error) {
 			return asJSON(GetWorkflowAggregates(ctx, GetWorkflowAggregatesInput{GroupByName: true, SelectCount: true, WorkflowIDs: []string{targets.target}}))
 		},
+		"getWorkflowAggregates grouped on a NULL value": func(ctx Context, _ Client) (string, error) {
+			return asJSON(GetWorkflowAggregates(ctx, GetWorkflowAggregatesInput{GroupByQueueName: true, SelectCount: true, SelectMaxQueueWaitMs: true, WorkflowIDs: []string{targets.target}}))
+		},
 		"getStepAggregates": func(ctx Context, _ Client) (string, error) {
 			return asJSON(GetStepAggregates(ctx, GetStepAggregatesInput{GroupByFunctionName: true, SelectCount: true, WorkflowIDPrefix: []string{targets.target}}))
 		},
@@ -1762,6 +1787,9 @@ func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
 				return "", err
 			}
 			return fmt.Sprintf("%s:%d", q.GetName(), *q.GetGlobalConcurrency()), nil
+		},
+		"registerQueue with a concurrency of 0": func(ctx Context, _ Client) (string, error) {
+			return queueShape(RegisterQueue(ctx, targets.queue+"-zero", zeroConcurrencyQueue...))
 		},
 		"listQueues": func(ctx Context, _ Client) (string, error) {
 			queues, err := ListQueues(ctx)
@@ -1782,6 +1810,12 @@ func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
 				assert.Contains(t, result, "no-such-key")
 			} else {
 				assert.NotContains(t, result, "error:")
+			}
+			if strings.HasSuffix(name, "grouped on a NULL value") {
+				assert.Contains(t, result, `"queue_name":null`)
+			}
+			if strings.HasSuffix(name, "with a concurrency of 0") {
+				assert.Contains(t, result, ":gc=0:wc=0:period=2.09s:polling=2.09s")
 			}
 			assert.Equal(t, result, rerunInPlace[string](t, serverCtx, handle.GetWorkflowID()))
 		})
