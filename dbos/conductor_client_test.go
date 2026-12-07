@@ -440,9 +440,494 @@ func TestConductorClientEveryMethod(t *testing.T) {
 	_ = ctx
 }
 
+func TestConductorClientRequests(t *testing.T) {
+	stored := map[string]WorkflowStatus{}
+	var listedMu sync.Mutex
+	fake := &conductorStandIn{listed: func(input ConductorListInput) []WorkflowStatus {
+		listedMu.Lock()
+		defer listedMu.Unlock()
+		var out []WorkflowStatus
+		for _, id := range input.WorkflowIDs {
+			if wf, ok := stored[id]; ok {
+				out = append(out, wf)
+			}
+		}
+		return out
+	}}
+	client := newFakeConductorClient(t, fake)
+	setStored := func(wf WorkflowStatus) {
+		listedMu.Lock()
+		defer listedMu.Unlock()
+		stored[wf.ID] = wf
+	}
+
+	t.Run("enqueue chooses the workflow ID and the creator", func(t *testing.T) {
+		handle, err := Enqueue[string, int](client, "queue", "workflow", 7, WithEnqueuePriority(3), WithEnqueueDelay(2*time.Second), WithEnqueueTimeout(time.Minute))
+		require.NoError(t, err)
+		_, request := fake.last()
+		enqueue := request.(ConductorEnqueueInput)
+		assert.NotEmpty(t, enqueue.WorkflowID)
+		assert.Equal(t, handle.GetWorkflowID(), enqueue.WorkflowID)
+		assert.NotEmpty(t, enqueue.CreatorXID)
+		assert.Equal(t, "workflow", enqueue.WorkflowName)
+		assert.Equal(t, "queue", enqueue.QueueName)
+		assert.Equal(t, uint(3), enqueue.Priority)
+		assert.Equal(t, 2*time.Second, enqueue.Delay)
+		assert.Equal(t, time.Minute, enqueue.Timeout)
+		assert.Equal(t, encodedJSON(t, 7), enqueue.Input)
+		assert.Equal(t, "DBOS_JSON", enqueue.Serialization)
+		assert.Empty(t, enqueue.ApplicationVersion, "a client leaves the version to the application")
+
+		_, err = Enqueue[string, int](client, "queue", "workflow", 7, WithEnqueueWorkflowID("given"))
+		require.NoError(t, err)
+		_, request = fake.last()
+		assert.Equal(t, "given", request.(ConductorEnqueueInput).WorkflowID)
+	})
+
+	t.Run("enqueue refuses the options Conductor does not carry", func(t *testing.T) {
+		before := fake.callCount()
+		_, err := Enqueue[string, int](client, "queue", "workflow", 7, WithEnqueueAssumedRole("admin"))
+		assert.True(t, isConductorRefusal(err), "got %v", err)
+		_, err = Enqueue[string, int](client, "queue", "workflow", 7, WithEnqueueTransaction(nil))
+		assert.True(t, isConductorRefusal(err), "got %v", err)
+		_, err = Enqueue[string, int](client, "", "workflow", 7)
+		assert.Error(t, err)
+		assert.Equal(t, before, fake.callCount())
+	})
+
+	t.Run("a portable enqueue sends portable JSON", func(t *testing.T) {
+		_, err := Enqueue[string](client, "queue", "workflow", PortableWorkflowArgs{PositionalArgs: []any{1}})
+		require.NoError(t, err)
+		_, request := fake.last()
+		assert.Equal(t, PortableSerializerName, request.(ConductorEnqueueInput).Serialization)
+	})
+
+	t.Run("send gives each message an idempotency key", func(t *testing.T) {
+		require.NoError(t, SendBulk(client, []SendMessage{
+			{DestinationID: "a", Message: "m1", Topic: "t"},
+			{DestinationID: "b", Message: "m2", IdempotencyKey: "mine", ShardKey: "s"},
+		}, WithSendToForks()))
+		_, request := fake.last()
+		send := request.(sysdb.WorkflowSendInput)
+		require.Len(t, send.Messages, 2)
+		assert.NotEmpty(t, send.Messages[0].IdempotencyKey)
+		assert.Equal(t, "mine", send.Messages[1].IdempotencyKey)
+		assert.Equal(t, "s", send.Messages[1].ShardKey)
+		assert.Equal(t, encodedJSON(t, "m1"), send.Messages[0].Message)
+		assert.True(t, send.SendToForks)
+
+		require.NoError(t, Send(BindShardKey(client, "c", "key-c"), "c", "m", ""))
+		_, request = fake.last()
+		assert.Equal(t, "key-c", request.(sysdb.WorkflowSendInput).Messages[0].ShardKey)
+	})
+
+	t.Run("fork chooses the new ID and refuses what Conductor does not carry", func(t *testing.T) {
+		handle, err := ForkWorkflow[string](client, ForkWorkflowInput{OriginalWorkflowID: "wf", StartStep: 2, QueueName: "q"})
+		require.NoError(t, err)
+		_, request := fake.last()
+		fork := request.(ConductorForkInput)
+		assert.NotEmpty(t, fork.NewWorkflowID)
+		assert.Equal(t, handle.GetWorkflowID(), fork.NewWorkflowID)
+		assert.Equal(t, 2, fork.StartStep)
+		assert.Equal(t, "q", fork.QueueName)
+
+		_, err = ForkWorkflow[string](client, ForkWorkflowInput{OriginalWorkflowID: "wf", Timeout: time.Second})
+		assert.True(t, isConductorRefusal(err), "got %v", err)
+		_, err = ForkWorkflow[string](client, ForkWorkflowInput{OriginalWorkflowID: "wf", ReplacementChildren: map[string]string{"a": "b"}})
+		assert.True(t, isConductorRefusal(err), "got %v", err)
+	})
+
+	t.Run("cancel, delete and resume address every ID with its shard key", func(t *testing.T) {
+		keyed := BindShardKeys(client, map[string]string{"a": "ka"})
+		require.NoError(t, CancelWorkflows(keyed, []string{"a", "b"}, WithCancelChildren()))
+		_, request := fake.last()
+		assert.Equal(t, ConductorWorkflowsInput{WorkflowIDs: []string{"a", "b"}, ShardKeys: []string{"ka", ""}, Children: true}, request)
+
+		require.NoError(t, DeleteWorkflows(client, []string{"a"}, WithDeleteChildren()))
+		_, request = fake.last()
+		assert.Equal(t, ConductorWorkflowsInput{WorkflowIDs: []string{"a"}, ShardKeys: []string{""}, Children: true}, request)
+
+		handles, err := ResumeWorkflows[string](keyed, []string{"a"}, WithResumeQueue("q"))
+		require.NoError(t, err)
+		require.Len(t, handles, 1)
+		_, request = fake.last()
+		assert.Equal(t, ConductorWorkflowsInput{WorkflowIDs: []string{"a"}, ShardKeys: []string{"ka"}, QueueName: "q"}, request)
+
+		_, err = ResumeWorkflow[string](client, "b", WithResumeQueue("q"), WithResumeQueuePartitionKey("p"))
+		require.NoError(t, err)
+		_, request = fake.last()
+		assert.Equal(t, ConductorWorkflowsInput{WorkflowIDs: []string{"b"}, ShardKeys: []string{""}, QueueName: "q", QueuePartitionKey: "p"}, request)
+
+		before := fake.callCount()
+		require.NoError(t, CancelWorkflows(client, nil))
+		assert.Equal(t, before, fake.callCount(), "an empty list sends nothing")
+	})
+
+	t.Run("listing refuses the filters Conductor does not carry", func(t *testing.T) {
+		_, err := ListWorkflows(client, WithFilterDeduplicationID("d"))
+		assert.True(t, isConductorRefusal(err), "got %v", err)
+		_, err = ListWorkflows(client, WithFilterIsDebounced(true))
+		assert.True(t, isConductorRefusal(err), "got %v", err)
+	})
+
+	t.Run("listing loads and decodes inputs and outputs by default", func(t *testing.T) {
+		setStored(WorkflowStatus{ID: "listed", Status: WorkflowStatusError, Input: encodedJSON(t, "in"), Output: encodedJSON(t, "out"), Error: errors.New("plain failure")})
+		listed, err := ListWorkflows(client, WithFilterWorkflowIDs("listed"))
+		require.NoError(t, err)
+		_, request := fake.last()
+		assert.True(t, request.(ConductorListInput).LoadInput)
+		assert.True(t, request.(ConductorListInput).LoadOutput)
+		require.Len(t, listed, 1)
+		assert.Equal(t, `"in"`, listed[0].Input)
+		assert.Equal(t, `"out"`, listed[0].Output)
+		assert.EqualError(t, listed[0].Error, "plain failure")
+
+		fake.steps = []sysdb.StepRow{{StepID: 0, StepName: "s", Output: encodedJSON(t, 5)}}
+		steps, err := GetWorkflowSteps(BindShardKey(client, "listed", "key"), "listed")
+		require.NoError(t, err)
+		_, request = fake.last()
+		assert.Equal(t, []any{sysdb.GetWorkflowStepsInput{WorkflowID: "listed", LoadOutput: true}, "key"}, request)
+		require.Len(t, steps, 1)
+		assert.Equal(t, "5", steps[0].Output)
+	})
+
+	t.Run("a handle polls until the workflow completes, and decodes its result", func(t *testing.T) {
+		setStored(WorkflowStatus{ID: "running", Status: WorkflowStatusPending})
+		handle, err := RetrieveWorkflow[int](client, "running")
+		require.NoError(t, err)
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			setStored(WorkflowStatus{ID: "running", Status: WorkflowStatusSuccess, Output: encodedJSON(t, 42)})
+		}()
+		result, err := handle.GetResult(WithHandlePollingInterval(50 * time.Millisecond))
+		require.NoError(t, err)
+		assert.Equal(t, 42, result)
+		_, request := fake.last()
+		assert.False(t, request.(ConductorListInput).LoadInput, "polling lists without input")
+
+		stepErr := serializeWorkflowError(nil, invalidOptionError("stored failure"), "")
+		setStored(WorkflowStatus{ID: "failed", Status: WorkflowStatusError, Error: errors.New(stepErr)})
+		failed, err := RetrieveWorkflow[int](client, "failed")
+		require.NoError(t, err)
+		_, err = failed.GetResult()
+		assert.True(t, errors.Is(err, &Error{Code: ErrorCodeInvalidOption}), "the stored error is decoded: %v", err)
+
+		setStored(WorkflowStatus{ID: "cancelled", Status: WorkflowStatusCancelled})
+		cancelled, _ := RetrieveWorkflow[int](client, "cancelled")
+		_, err = cancelled.GetResult()
+		assert.ErrorIs(t, err, ErrAwaitedWorkflowCancelled)
+
+		setStored(WorkflowStatus{ID: "dead", Status: WorkflowStatusMaxRecoveryAttemptsExceeded})
+		dead, _ := RetrieveWorkflow[int](client, "dead")
+		_, err = dead.GetResult()
+		assert.ErrorIs(t, err, ErrDeadLetterQueue)
+		var deadErr *Error
+		require.ErrorAs(t, err, &deadErr)
+		assert.Equal(t, "Workflow dead has been moved to the dead-letter queue after exceeding its maximum recovery attempts", deadErr.Message)
+		assert.Zero(t, deadErr.MaxRetries, "the listing does not carry the attempts")
+		assert.Equal(t, "dead", deadErr.WorkflowID)
+
+		setStored(WorkflowStatus{ID: "withheld", Status: WorkflowStatusSuccess})
+		withheld, _ := RetrieveWorkflow[int](client, "withheld")
+		_, err = withheld.GetResult()
+		assert.ErrorContains(t, err, "the workflow's output")
+		assert.ErrorContains(t, err, "metadata-only mode")
+
+		setStored(WorkflowStatus{ID: "withheld-error", Status: WorkflowStatusError})
+		withheldError, _ := RetrieveWorkflow[int](client, "withheld-error")
+		_, err = withheldError.GetResult()
+		assert.ErrorContains(t, err, "the workflow's error")
+		assert.ErrorContains(t, err, "metadata-only mode")
+
+		_, err = handle.GetResult(WithHandleSuspend())
+		assert.True(t, isConductorRefusal(err), "got %v", err)
+
+		setStored(WorkflowStatus{ID: "slow", Status: WorkflowStatusPending})
+		slow, _ := RetrieveWorkflow[int](client, "slow")
+		_, err = slow.GetResult(WithHandleTimeout(200*time.Millisecond), WithHandlePollingInterval(50*time.Millisecond))
+		assert.ErrorIs(t, err, ErrTimeout)
+	})
+
+	t.Run("a missing workflow", func(t *testing.T) {
+		_, err := RetrieveWorkflow[int](client, "missing")
+		assert.True(t, errors.Is(err, &Error{Code: ErrorCodeNonExistentWorkflow}), "got %v", err)
+
+		handle, err := Enqueue[int](client, "queue", "workflow", 1, WithEnqueueWorkflowID("never-listed"))
+		require.NoError(t, err)
+		_, err = handle.GetStatus()
+		assert.True(t, errors.Is(err, &Error{Code: ErrorCodeNonExistentWorkflow}), "got %v", err)
+	})
+
+	t.Run("what is not a Client method refuses or does nothing", func(t *testing.T) {
+		before := fake.callCount()
+		require.NotPanics(t, func() {
+			_, err := NewDataSource(client, &sql.DB{})
+			assert.True(t, isConductorRefusal(err), "NewDataSource: got %v", err)
+			asContext := client.(Context)
+			err = Launch(asContext)
+			assert.True(t, isConductorRefusal(err), "Launch: got %v", err)
+			asContext.ListenQueues(asContext, "queue")
+			assert.Empty(t, asContext.ListenedQueues(asContext))
+		})
+		assert.Equal(t, before, fake.callCount())
+	})
+
+	t.Run("get event polls every second until the event is set, or times out", func(t *testing.T) {
+		fake.mu.Lock()
+		fake.eventRuns = 0
+		fake.event = func(run int) (*string, string) {
+			if run < 2 {
+				return nil, ""
+			}
+			return encodedJSON(t, "set"), "DBOS_JSON"
+		}
+		fake.mu.Unlock()
+		start := time.Now()
+		value, err := GetEvent[string](client, "wf", "key", 5*time.Second)
+		require.NoError(t, err)
+		assert.Equal(t, "set", value)
+		assert.GreaterOrEqual(t, time.Since(start), 900*time.Millisecond)
+
+		fake.mu.Lock()
+		fake.event = nil
+		fake.mu.Unlock()
+		_, err = GetEvent[string](client, "wf", "key", 300*time.Millisecond)
+		assert.ErrorIs(t, err, ErrTimeout)
+	})
+
+	t.Run("a failed request is returned as sent", func(t *testing.T) {
+		requestErr := &ConductorRequestError{Message: "Conductor cancel request failed: boom", Code: 2010, Retriable: true}
+		fake.mu.Lock()
+		fake.failWith = requestErr
+		fake.mu.Unlock()
+		defer func() {
+			fake.mu.Lock()
+			fake.failWith = nil
+			fake.mu.Unlock()
+		}()
+		err := CancelWorkflow(client, "wf")
+		var got *ConductorRequestError
+		require.ErrorAs(t, err, &got)
+		assert.Equal(t, requestErr, got)
+	})
+
+	t.Run("attributes are checked before they are sent", func(t *testing.T) {
+		before := fake.callCount()
+		err := SetWorkflowAttributes(client, "wf", map[string]any{"f": func() {}})
+		assert.True(t, errors.Is(err, &Error{Code: ErrorCodeInvalidOption}), "got %v", err)
+		err = SetWorkflowAttributes(client, "wf", nil, WithMergeAttributes())
+		assert.Error(t, err)
+		assert.Equal(t, before, fake.callCount())
+		require.NoError(t, SetWorkflowAttributes(client, "wf", map[string]any{"a": 1}, WithMergeAttributes()))
+		_, request := fake.last()
+		assert.Equal(t, ConductorAttributesInput{WorkflowID: "wf", Attributes: map[string]any{"a": 1}, Merge: true}, request)
+	})
+
+	t.Run("a delay is sent as given", func(t *testing.T) {
+		require.NoError(t, SetWorkflowDelay(client, "wf", WithDelayDuration(3*time.Second)))
+		_, request := fake.last()
+		assert.Equal(t, ConductorDelayInput{WorkflowID: "wf", Delay: 3 * time.Second}, request)
+	})
+}
+
 // invalidOptionError keeps the test's imports to the package's own.
 func invalidOptionError(message string) error {
 	return &Error{Code: ErrorCodeInvalidOption, Message: message}
+}
+
+// TestConductorClientFromWorkflow binds a Conductor-mode client to a workflow: each call is a step, whose
+// replay returns what it recorded and sends nothing, and a failed request is the step's error.
+func TestConductorClientFromWorkflow(t *testing.T) {
+	t.Run("JSON host", func(t *testing.T) { conductorClientFromWorkflow(t, nil) })
+	t.Run("gob host", func(t *testing.T) { conductorClientFromWorkflow(t, NewGobSerializer()) })
+}
+
+func conductorClientFromWorkflow(t *testing.T, serializer Serializer[any]) {
+	serverCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: false, serializer: serializer})
+	fake := &conductorStandIn{listed: func(ConductorListInput) []WorkflowStatus {
+		return []WorkflowStatus{{ID: "remote", Status: WorkflowStatusSuccess}}
+	}}
+	var client Client
+	calling := func(ctx Context, fail bool) (string, error) {
+		remote := BindWorkflowContext(client, ctx)
+		listed, err := ListWorkflows(remote, WithFilterWorkflowIDs("remote"))
+		if fail {
+			var requestErr *ConductorRequestError
+			if !errors.As(err, &requestErr) {
+				return fmt.Sprintf("not a request error: %T %v", err, err), nil
+			}
+			return fmt.Sprintf("request error %d %t: %s", requestErr.Code, requestErr.Retriable, requestErr.Message), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		handle, err := Enqueue[string, string](remote, "queue", "workflow", "x")
+		if err != nil {
+			return "", err
+		}
+		_, err = RunAsStep(ctx, func(context.Context) (string, error) { return "after", nil }, WithStepName("after"))
+		return fmt.Sprintf("listed %d %s", len(listed), handle.GetWorkflowID()), err
+	}
+	RegisterWorkflow(serverCtx, calling, WithWorkflowName("ConductorClientCalling"))
+	describe := func(err error) string {
+		var requestErr *ConductorRequestError
+		if !errors.As(err, &requestErr) {
+			return fmt.Sprintf("not a request error: %T %v", err, err)
+		}
+		return fmt.Sprintf("%T %d %t %s | %v", err, requestErr.Code, requestErr.Retriable, requestErr.Message, err)
+	}
+	never := time.Now().Add(time.Hour)
+	operations := map[string]func(remote Client) error{
+		"enqueue": func(r Client) error { _, err := Enqueue[string](r, "queue", "workflow", "x"); return err },
+		"send":    func(r Client) error { return Send(r, "remote", "m", "t") },
+		"sendBulk": func(r Client) error {
+			return SendBulk(r, []SendMessage{{DestinationID: "remote", Message: 1}})
+		},
+		"getEvent":         func(r Client) error { _, err := GetEvent[string](r, "remote", "key", time.Second); return err },
+		"retrieveWorkflow": func(r Client) error { _, err := RetrieveWorkflow[string](r, "remote"); return err },
+		"getStatus": func(r Client) error {
+			_, err := newWorkflowPollingHandle[any](r.(Context), "remote", "").GetStatus()
+			return err
+		},
+		"getResult": func(r Client) error {
+			_, err := newWorkflowPollingHandle[any](r.(Context), "remote", "").GetResult()
+			return err
+		},
+		"cancelWorkflow":  func(r Client) error { return CancelWorkflow(r, "remote") },
+		"cancelWorkflows": func(r Client) error { return CancelWorkflows(r, []string{"remote"}) },
+		"deleteWorkflows": func(r Client) error { return DeleteWorkflows(r, []string{"remote"}) },
+		"resumeWorkflow":  func(r Client) error { _, err := ResumeWorkflow[string](r, "remote"); return err },
+		"resumeWorkflows": func(r Client) error { _, err := ResumeWorkflows[string](r, []string{"remote"}); return err },
+		"rewindWorkflow":  func(r Client) error { _, err := RewindWorkflow[string](r, "remote"); return err },
+		"forkWorkflow": func(r Client) error {
+			_, err := ForkWorkflow[string](r, ForkWorkflowInput{OriginalWorkflowID: "remote"})
+			return err
+		},
+		"listWorkflows":         func(r Client) error { _, err := ListWorkflows(r); return err },
+		"getWorkflowSteps":      func(r Client) error { _, err := GetWorkflowSteps(r, "remote"); return err },
+		"setWorkflowAttributes": func(r Client) error { return SetWorkflowAttributes(r, "remote", map[string]any{"a": 1}) },
+		"setWorkflowDelay":      func(r Client) error { return SetWorkflowDelay(r, "remote", WithDelayUntil(never)) },
+	}
+	failingCall := func(ctx Context, operation string) (string, error) {
+		return describe(operations[operation](BindWorkflowContext(client, ctx))), nil
+	}
+	RegisterWorkflow(serverCtx, failingCall, WithWorkflowName("ConductorClientFailingCall"))
+	retrying := func(ctx Context, _ string) (string, error) {
+		remote := BindWorkflowContext(client, ctx)
+		result := ""
+		for range 3 {
+			listed, err := ListWorkflows(remote, WithFilterWorkflowIDs("remote"))
+			var requestErr *ConductorRequestError
+			if errors.As(err, &requestErr) && requestErr.Retriable {
+				result += describe(err) + "; "
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			return result + fmt.Sprintf("then listed %d", len(listed)), nil
+		}
+		return result, nil
+	}
+	RegisterWorkflow(serverCtx, retrying, WithWorkflowName("ConductorClientRetrying"))
+	require.NoError(t, Launch(serverCtx))
+	client = newFakeConductorClient(t, fake)
+
+	handle, err := RunWorkflow(serverCtx, calling, false)
+	require.NoError(t, err)
+	first, err := handle.GetResult()
+	require.NoError(t, err)
+	_, request := fake.last()
+	enqueue := request.(ConductorEnqueueInput)
+	childID := handle.GetWorkflowID() + "-1"
+	assert.Equal(t, "listed 1 "+childID, first)
+	assert.Equal(t, childID, enqueue.WorkflowID, "the child's ID is derived from the parent's step")
+	assert.Equal(t, handle.GetWorkflowID(), enqueue.ParentWorkflowID, "the enqueue sends the parent")
+	assert.Empty(t, enqueue.ParentShardKey, "an unsharded parent sends no shard key")
+	assert.Equal(t, fmt.Sprintf("test-app::%s:1", handle.GetWorkflowID()), enqueue.CreatorXID, "the creator is the parent's step")
+
+	steps, err := GetWorkflowSteps(serverCtx, handle.GetWorkflowID())
+	require.NoError(t, err)
+	require.Len(t, steps, 3)
+	assert.Equal(t, "DBOSClient.listWorkflows", steps[0].StepName)
+	assert.Equal(t, "DBOSClient.enqueue", steps[1].StepName)
+	assert.Equal(t, childID, steps[1].ChildWorkflowID, "the step records the child")
+
+	// A fork from the last step replays the two client steps.
+	before := fake.callCount()
+	forked, err := ForkWorkflow[string](serverCtx, ForkWorkflowInput{OriginalWorkflowID: handle.GetWorkflowID(), StartStep: 2})
+	require.NoError(t, err)
+	replayed, err := forked.GetResult()
+	require.NoError(t, err)
+	assert.Equal(t, first, replayed)
+	assert.Equal(t, before, fake.callCount(), "a replay sends nothing")
+
+	// A failed request is recorded as the step's error, and replayed with its type, code and retriable flag.
+	fake.mu.Lock()
+	fake.failWith = &ConductorRequestError{Message: "Conductor list_workflows request failed: no executor", Code: 2010, Retriable: true}
+	fake.mu.Unlock()
+	failing, err := RunWorkflow(serverCtx, calling, true)
+	require.NoError(t, err)
+	failed, err := failing.GetResult()
+	require.NoError(t, err)
+	assert.Equal(t, "request error 2010 true: Conductor list_workflows request failed: no executor", failed)
+	steps, err = GetWorkflowSteps(serverCtx, failing.GetWorkflowID())
+	require.NoError(t, err)
+	require.Len(t, steps, 1)
+	assert.Equal(t, "DBOSClient.listWorkflows", steps[0].StepName)
+	var recorded *ConductorRequestError
+	require.ErrorAs(t, steps[0].Error, &recorded)
+	assert.Equal(t, &ConductorRequestError{Message: "Conductor list_workflows request failed: no executor", Code: 2010, Retriable: true}, recorded)
+
+	fake.mu.Lock()
+	fake.failWith = nil
+	fake.mu.Unlock()
+	before = fake.callCount()
+	forked, err = ForkWorkflow[string](serverCtx, ForkWorkflowInput{OriginalWorkflowID: failing.GetWorkflowID(), StartStep: 1})
+	require.NoError(t, err)
+	replayed, err = forked.GetResult()
+	require.NoError(t, err)
+	assert.Equal(t, failed, replayed, "the replayed error keeps its type, code and retriable flag")
+	assert.Equal(t, before, fake.callCount(), "a replay sends nothing")
+
+	// Each bound operation: the replay returns the error the request returned, with its type, code and retriable flag.
+	requestErr := &ConductorRequestError{Message: "Conductor request failed: no executor", Code: 2010, Retriable: true}
+	for name := range operations {
+		t.Run(name, func(t *testing.T) {
+			fake.mu.Lock()
+			fake.failWith = requestErr
+			fake.mu.Unlock()
+			handle, err := RunWorkflow(serverCtx, failingCall, name)
+			require.NoError(t, err)
+			first, err := handle.GetResult()
+			require.NoError(t, err)
+			fake.mu.Lock()
+			fake.failWith = nil
+			fake.mu.Unlock()
+			assert.Contains(t, first, " 2010 true Conductor request failed: no executor | ")
+			before := fake.callCount()
+			assert.Equal(t, first, replayAll[string](t, serverCtx, handle.GetWorkflowID()))
+			assert.Equal(t, before, fake.callCount(), "a replay sends nothing")
+		})
+	}
+
+	// A retriable failure, retried as a new step: both steps replay.
+	fake.mu.Lock()
+	fake.failNext, fake.failOnce = 1, requestErr
+	fake.mu.Unlock()
+	retried, err := RunWorkflow(serverCtx, retrying, "")
+	require.NoError(t, err)
+	retriedResult, err := retried.GetResult()
+	require.NoError(t, err)
+	assert.Equal(t, "*dbos.ConductorRequestError 2010 true Conductor request failed: no executor | Conductor request failed: no executor; then listed 1", retriedResult)
+	steps, err = GetWorkflowSteps(serverCtx, retried.GetWorkflowID())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"DBOSClient.listWorkflows", "DBOSClient.listWorkflows"}, stepNames(steps))
+	require.Error(t, steps[0].Error)
+	assert.NoError(t, steps[1].Error)
+	before = fake.callCount()
+	assert.Equal(t, retriedResult, replayAll[string](t, serverCtx, retried.GetWorkflowID()))
+	assert.Equal(t, before, fake.callCount(), "a replay sends nothing")
 }
 
 // TestDatabaseClientLoadsPayloads: a client loads inputs, outputs and step outputs by default, a Context

@@ -371,6 +371,14 @@ func withheldByExecutor(what string) error {
 	return fmt.Errorf("the application's executor did not return the workflow's %s: it runs in Conductor metadata-only mode", what)
 }
 
+// checkAttributes refuses attributes that cannot be sent as JSON.
+func checkAttributes(attributes map[string]any) error {
+	if _, err := json.Marshal(attributes); err != nil {
+		return models.NewInvalidOptionError(fmt.Sprintf("workflow attributes must be JSON-serializable: %v", err))
+	}
+	return nil
+}
+
 func (c *dbosContext) CheckConnection(_ Client) error {
 	if host, _ := c.boundWorkflow(); host != nil {
 		return refusedInWorkflowBody("checkConnection")
@@ -444,6 +452,19 @@ func (c *dbosContext) resumeThroughConductor(workflowIDs []string, queueName, qu
 		handles[i] = newWorkflowPollingHandle[any](c, id, keys[i])
 	}
 	return handles, nil
+}
+
+func (c *dbosContext) setDelayThroughConductor(workflowID string, opts []SetWorkflowDelayOption) error {
+	params, err := delayOptions(opts)
+	if err != nil {
+		return err
+	}
+	return c.conductorClient.SetWorkflowDelay(c, ConductorDelayInput{
+		WorkflowID: workflowID,
+		Delay:      params.delay,
+		DelayUntil: params.delayUntil,
+		ShardKey:   sysdb.BoundShardKey(c, workflowID),
+	})
 }
 
 func (c *dbosContext) rewindThroughConductor(params *models.RewindWorkflowInput) (WorkflowHandle[any], error) {

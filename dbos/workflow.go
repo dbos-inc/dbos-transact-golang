@@ -5825,6 +5825,17 @@ func (c *dbosContext) SetWorkflowAttributes(_ Client, workflowID string, attribu
 	if params.Merge && attributes == nil {
 		return models.NewInvalidOptionError("cannot merge nil into workflow attributes")
 	}
+	if c.conductorClient != nil {
+		if err := checkAttributes(attributes); err != nil {
+			return err
+		}
+		return c.conductorClient.SetWorkflowAttributes(c, ConductorAttributesInput{
+			WorkflowID: workflowID,
+			Attributes: attributes,
+			Merge:      params.Merge,
+			ShardKey:   sysdb.BoundShardKey(c, workflowID),
+		})
+	}
 
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && workflowState != nil
@@ -5943,20 +5954,29 @@ func WithDelayUntil(t time.Time) SetWorkflowDelayOption {
 	}
 }
 
-func resolveDelayUntil(opts []SetWorkflowDelayOption) (time.Time, error) {
-	params := &setWorkflowDelayOptions{}
+// delayOptions returns the delay options, exactly one of the two set.
+func delayOptions(opts []SetWorkflowDelayOption) (setWorkflowDelayOptions, error) {
+	params := setWorkflowDelayOptions{}
 	for _, opt := range opts {
-		opt(params)
+		opt(&params)
 	}
 	hasDelay := params.delay > 0
 	hasUntil := !params.delayUntil.IsZero()
 	if hasDelay && hasUntil {
-		return time.Time{}, models.NewInvalidOptionError("specify either WithDelayDuration or WithDelayUntil, not both")
+		return params, models.NewInvalidOptionError("specify either WithDelayDuration or WithDelayUntil, not both")
 	}
 	if !hasDelay && !hasUntil {
-		return time.Time{}, models.NewInvalidOptionError("must specify either WithDelayDuration or WithDelayUntil")
+		return params, models.NewInvalidOptionError("must specify either WithDelayDuration or WithDelayUntil")
 	}
-	if hasDelay {
+	return params, nil
+}
+
+func resolveDelayUntil(opts []SetWorkflowDelayOption) (time.Time, error) {
+	params, err := delayOptions(opts)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if params.delay > 0 {
 		return time.Now().Add(params.delay), nil
 	}
 	return params.delayUntil, nil
@@ -5967,6 +5987,9 @@ func (c *dbosContext) SetWorkflowDelay(_ Client, workflowID string, opts ...SetW
 		return clientStepErr(host, "setWorkflowDelay", func() error {
 			return client.SetWorkflowDelay(client, workflowID, opts...)
 		})
+	}
+	if c.conductorClient != nil {
+		return c.setDelayThroughConductor(workflowID, opts)
 	}
 	delayUntil, err := resolveDelayUntil(opts)
 	if err != nil {
