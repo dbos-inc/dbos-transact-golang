@@ -164,6 +164,64 @@ func (c *dbosContext) listThroughConductor(ctx context.Context, input sysdb.List
 	})
 }
 
+// awaitResultThroughConductor lists the workflow, without its input, every pollInterval until it is no longer active.
+func (c *dbosContext) awaitResultThroughConductor(ctx context.Context, workflowID, shardKey string, pollInterval time.Duration) (*sysdb.AwaitWorkflowResultOutput, error) {
+	input := sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{workflowID}, LoadOutput: true}
+	if shardKey != "" {
+		input.ShardKeys = []string{shardKey}
+	}
+	if pollInterval <= 0 {
+		pollInterval = sysdb.DBRetryInterval
+	}
+	for {
+		listed, err := c.listThroughConductor(ctx, input)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, models.NewTimeoutError(workflowID, "", "timed out awaiting workflow result", ctx.Err())
+			}
+			return nil, err
+		}
+		if len(listed) > 0 {
+			workflow := listed[0]
+			result := &sysdb.AwaitWorkflowResultOutput{Serialization: workflow.Serialization}
+			switch workflow.Status {
+			case WorkflowStatusSuccess:
+				output, _ := workflow.Output.(*string)
+				if output == nil {
+					return nil, withheldByExecutor("output")
+				}
+				result.Output = output
+				return result, nil
+			case WorkflowStatusError:
+				if workflow.Error == nil {
+					return nil, withheldByExecutor("error")
+				}
+				stored := workflow.Error.Error()
+				result.ErrStr = &stored
+				return result, nil
+			case WorkflowStatusCancelled:
+				return nil, models.NewAwaitedWorkflowCancelledError(workflowID)
+			case WorkflowStatusMaxRecoveryAttemptsExceeded:
+				return nil, &Error{
+					Message:    fmt.Sprintf("Workflow %s has been moved to the dead-letter queue after exceeding its maximum recovery attempts", workflowID),
+					Code:       ErrorCodeDeadLetterQueue,
+					WorkflowID: workflowID,
+				}
+			}
+		}
+		select {
+		case <-time.After(pollInterval):
+		case <-ctx.Done():
+			return nil, models.NewTimeoutError(workflowID, "", "timed out awaiting workflow result", ctx.Err())
+		}
+	}
+}
+
+// withheldByExecutor is the error of a completed workflow listed without the value a result needs.
+func withheldByExecutor(what string) error {
+	return fmt.Errorf("the application's executor did not return the workflow's %s: it runs in Conductor metadata-only mode", what)
+}
+
 func (c *dbosContext) CheckConnection(_ Client) error {
 	if host, _ := c.boundWorkflow(); host != nil {
 		return refusedInWorkflowBody("checkConnection")
@@ -181,4 +239,37 @@ func CheckConnection(ctx Client) error {
 		return fmt.Errorf("ctx cannot be nil")
 	}
 	return ctx.CheckConnection(ctx)
+}
+
+// retrieveRecord finds the workflow and its shard key; a failed listing's error is returned as is.
+func (c *dbosContext) retrieveRecord(workflowID string) (clientHandleRecord, error) {
+	var shardKey string
+	var listed []WorkflowStatus
+	var err error
+	if c.conductorClient != nil {
+		listed, err = c.listThroughConductor(c, sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{workflowID}})
+		if len(listed) > 0 {
+			shardKey = listed[0].ShardKey
+		}
+	} else {
+		if shardKey, err = c.systemDB.KeyHint(c, workflowID); err != nil {
+			return clientHandleRecord{}, err
+		}
+		listed, err = c.listStoredWorkflows(c, sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{workflowID}})
+	}
+	if err != nil {
+		return clientHandleRecord{}, err
+	}
+	if len(listed) == 0 {
+		return clientHandleRecord{}, models.NewNonExistentWorkflowError(workflowID)
+	}
+	return clientHandleRecord{WorkflowID: workflowID, ShardKey: shardKey}, nil
+}
+
+// retrieveError is err of a failed retrieve, prefixed with what failed unless the workflow does not exist.
+func retrieveError(what string, err error) error {
+	if errors.Is(err, &Error{Code: ErrorCodeNonExistentWorkflow}) {
+		return err
+	}
+	return fmt.Errorf("%s: %w", what, err)
 }

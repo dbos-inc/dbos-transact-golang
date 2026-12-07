@@ -384,6 +384,17 @@ func TestClientSteps(t *testing.T) {
 				return result + "|" + string(status.Status), err
 			},
 		},
+		"getStatus of a failed workflow": {
+			steps: []string{"DBOSClient.retrieveWorkflow", "DBOSClient.getStatus"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				handle, err := RetrieveWorkflow[string](remote, t.FailedID)
+				if err != nil {
+					return "", err
+				}
+				status, err := handle.GetStatus()
+				return fmt.Sprintf("%s:%v:%T:%v:%T", status.Status, status.Error, status.Error, status.Input, status.Input), err
+			},
+		},
 		"getResult of a failed workflow": {
 			steps: []string{"DBOSClient.retrieveWorkflow", "DBOSClient.getResult"},
 			err:   "step failed",
@@ -1670,6 +1681,14 @@ func TestGobHostRecordsTheSDKsSteps(t *testing.T) {
 		},
 		"client getStatus": func(_ Context, remote Client) (string, error) {
 			handle, err := RetrieveWorkflow[clientStepsPayload](remote, targets.target)
+			if err != nil {
+				return "", err
+			}
+			status, err := handle.GetStatus()
+			return statuses([]WorkflowStatus{status}, err)
+		},
+		"client getStatus of a failed workflow": func(_ Context, remote Client) (string, error) {
+			handle, err := RetrieveWorkflow[string](remote, targets.failed)
 			if err != nil {
 				return "", err
 			}

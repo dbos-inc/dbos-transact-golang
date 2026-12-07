@@ -241,10 +241,40 @@ func (h *baseWorkflowHandle) GetStatus() (WorkflowStatus, error) {
 		loadInput = true
 		loadOutput = true
 	}
+	input := sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{h.workflowID}, LoadInput: loadInput, LoadOutput: loadOutput}
 	if host, client := c.boundWorkflow(); host != nil {
-		return clientStep(host, "getStatus", func() (WorkflowStatus, error) {
-			return newWorkflowPollingHandle[any](client, h.workflowID, h.shardKey).GetStatus()
+		// Record the stored row; decode it, and wrap an error, as a direct call on the client does.
+		stored, err := clientStep(host, "getStatus", func() (storedWorkflow, error) {
+			listed, err := client.listStoredWorkflows(client, input)
+			if err != nil {
+				return storedWorkflow{}, err
+			}
+			if len(listed) == 0 {
+				return storedWorkflow{}, models.NewNonExistentWorkflowError(h.workflowID)
+			}
+			return storedWorkflows(listed)[0], nil
 		})
+		if err != nil {
+			return WorkflowStatus{}, retrieveError("failed to get workflow status", err)
+		}
+		statuses, err := c.decodeStoredWorkflows([]storedWorkflow{stored}, loadInput, loadOutput)
+		if err != nil {
+			return WorkflowStatus{}, fmt.Errorf("failed to get workflow status: %w", err)
+		}
+		return statuses[0], nil
+	}
+	if c.conductorClient != nil {
+		statuses, err := c.listStoredWorkflows(c, input)
+		if err == nil {
+			err = c.decodeWorkflowsInputOutput(statuses, loadInput, loadOutput)
+		}
+		if err != nil {
+			return WorkflowStatus{}, fmt.Errorf("failed to get workflow status: %w", err)
+		}
+		if len(statuses) == 0 {
+			return WorkflowStatus{}, models.NewNonExistentWorkflowError(h.workflowID)
+		}
+		return statuses[0], nil
 	}
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && workflowState != nil
@@ -517,6 +547,9 @@ func (h *workflowPollingHandle[R]) GetResult(opts ...GetResultOption) (R, error)
 				return newWorkflowPollingHandle[R](client, h.workflowID, h.shardKey).GetResult(opts...)
 			})
 		}
+		if c.conductorClient != nil && options.suspend {
+			return *new(R), conductorRefusal("WithHandleSuspend")
+		}
 	}
 
 	startTime := time.Now()
@@ -568,10 +601,14 @@ func (h *workflowPollingHandle[R]) awaitOutcome(options *getResultOptions, start
 			defer cancel()
 		}
 
-		// Here, both the transient DB errors and awaiting the workflow can timeout
-		awaitResult, awaitErr = sysdb.RetryWithResult(ctx, func() (*sysdb.AwaitWorkflowResultOutput, error) {
-			return h.dbosContext.(*dbosContext).systemDB.AwaitWorkflowResult(ctx, h.workflowID, options.pollInterval, false)
-		}, sysdb.WithRetrierLogger(h.dbosContext.(*dbosContext).logger))
+		if c := h.dbosContext.(*dbosContext); c.conductorClient != nil {
+			awaitResult, awaitErr = c.awaitResultThroughConductor(ctx, h.workflowID, h.shardKey, options.pollInterval)
+		} else {
+			// Here, both the transient DB errors and awaiting the workflow can timeout
+			awaitResult, awaitErr = sysdb.RetryWithResult(ctx, func() (*sysdb.AwaitWorkflowResultOutput, error) {
+				return c.systemDB.AwaitWorkflowResult(ctx, h.workflowID, options.pollInterval, false)
+			}, sysdb.WithRetrierLogger(c.logger))
+		}
 	}
 
 	completedTime := time.Now()
@@ -5598,9 +5635,21 @@ func GetAuthenticatedUser(ctx Context) (string, error) {
 
 func (c *dbosContext) RetrieveWorkflow(_ Client, workflowID string) (WorkflowHandle[any], error) {
 	if host, client := c.boundWorkflow(); host != nil {
-		return c.clientHandleStep(host, "retrieveWorkflow", func() (WorkflowHandle[any], error) {
-			return client.RetrieveWorkflow(client, workflowID)
+		// Wrapped after the step, so a replay returns the error the request returned.
+		record, err := clientStep(host, "retrieveWorkflow", func() (clientHandleRecord, error) {
+			return client.retrieveRecord(workflowID)
 		})
+		if err != nil {
+			return nil, retrieveError("failed to retrieve workflow status", err)
+		}
+		return newWorkflowPollingHandle[any](c, record.WorkflowID, record.ShardKey), nil
+	}
+	if c.conductorClient != nil {
+		record, err := c.retrieveRecord(workflowID)
+		if err != nil {
+			return nil, retrieveError("failed to retrieve workflow status", err)
+		}
+		return newWorkflowPollingHandle[any](c, record.WorkflowID, record.ShardKey), nil
 	}
 	// On a sharded database the caller names the workflow's key (BindShardKey), as an ID alone may live under several.
 	shardKey, err := c.systemDB.KeyHint(c, workflowID)
