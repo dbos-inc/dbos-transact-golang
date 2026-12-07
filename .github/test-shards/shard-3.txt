@@ -10,6 +10,7 @@ TestClientGetEvent
 TestClientListAndSteps
 TestClientReadStreamAsyncGoroutineLeak
 TestClientSchedules
+TestClientSteps
 TestConcurrentStartRaceSameExecutor
 TestConcurrentWorkflows
 TestConfiguredInstanceInterfaceWorkflows
@@ -23,6 +24,7 @@ TestFork
 TestGlobalConcurrency
 TestGoToGoErrorTypePreservation
 TestGobDebounceInsideWorkflow
+TestGobHostRecordsTheSDKsSteps
 TestLaunchFailureCleansUpStartedComponents
 TestListWorkflows
 TestLogger

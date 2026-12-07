@@ -457,6 +457,28 @@ func init() {
 	// Register the bounce step's checkpointed output: it is an internal type users
 	// cannot register, and Debounce inside a workflow records it as a step result.
 	gob.Register(&sysdb.DebounceResult{})
+	// The SDK's own step records, so a workflow with the gob serializer can record and replay them.
+	// The names are part of the stored format: exported types keep the name gob.Register gives them.
+	gob.RegisterName("*dbos.plainError", &plainError{})
+	gob.RegisterName("*dbos.getEventResult", &getEventResult{})
+	gob.RegisterName("dbos.clientHandleRecord", clientHandleRecord{})
+	gob.RegisterName("[]dbos.clientHandleRecord", []clientHandleRecord{})
+	gob.RegisterName("dbos.queueCheckpoint", queueCheckpoint{})
+	gob.RegisterName("[]dbos.queueCheckpoint", []queueCheckpoint{})
+	gob.RegisterName("dbos.clientStreamRecord", clientStreamRecord{})
+	gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.WorkflowStatus", WorkflowStatus{})
+	gob.RegisterName("[]models.WorkflowStatus", []WorkflowStatus{})
+	gob.RegisterName("[]sysdb.StepRow", []sysdb.StepRow{})
+	gob.RegisterName("[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{})
+	gob.RegisterName("[]sysdb.StepAggregateRow", []StepAggregateRow{})
+	gob.RegisterName("*models.WorkflowSchedule", &WorkflowSchedule{})
+	gob.RegisterName("[]models.WorkflowSchedule", []WorkflowSchedule{})
+	gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.VersionInfo", VersionInfo{})
+	gob.RegisterName("[]sysdb.VersionInfo", []VersionInfo{})
+	gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", sysdb.ApplicationRowCounts{})
+	// Values the SDK decodes from JSON into listings (portable inputs and outputs, attributes).
+	gob.RegisterName("map[string]interface {}", map[string]any{})
+	gob.RegisterName("[]interface {}", []any{})
 }
 
 // portableFromDBOSError projects a DBOS *Error into the cross-language envelope,
@@ -514,6 +536,9 @@ func serializeWorkflowError(logger *slog.Logger, err error, serialization string
 	if serialization != PortableSerializerName {
 		// Go <-> Go: gob-encode so the concrete error type (e.g. *Error) is preserved.
 		// Types that cannot be gob-encoded (e.g. errors.New/fmt.Errorf) fall back to their string.
+		if plain, isPlain := err.(*plainError); isPlain {
+			return plain.msg // gob-registered only for records that hold one
+		}
 		if encoded, gobErr := NewGobSerializer().Encode(err); gobErr == nil && encoded != nil {
 			return *encoded
 		} else if logger != nil {
@@ -574,6 +599,13 @@ func deserializeWorkflowError(errStr *string) error {
 type plainError struct{ msg string }
 
 func (e *plainError) Error() string { return e.msg }
+
+func (e *plainError) GobEncode() ([]byte, error) { return []byte(e.msg), nil }
+
+func (e *plainError) GobDecode(b []byte) error {
+	e.msg = string(b)
+	return nil
+}
 
 func (e *plainError) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {

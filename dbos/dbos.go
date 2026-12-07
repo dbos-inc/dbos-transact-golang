@@ -221,6 +221,9 @@ type AlertHandler = models.AlertHandler
 // Create a standalone Client with NewClient. Use the
 // package-level functions (dbos.Enqueue, dbos.ListWorkflows, ...) to get
 // compile-time type checking.
+//
+// To call a Client from a workflow, bind it with BindWorkflowContext: its operations
+// are then durable steps of the workflow.
 type Client interface {
 	context.Context
 
@@ -500,6 +503,9 @@ func (c *dbosContext) From(_ Context, ctx context.Context) Context {
 	if ctx == nil {
 		return nil
 	}
+	if c.config != nil && c.config.isClient {
+		ctx = context.WithValue(ctx, workflowStateKey, nil) // Only BindWorkflowContext binds a client to a workflow
+	}
 	return c.clone(ctx)
 }
 
@@ -510,7 +516,8 @@ func (c *dbosContext) From(_ Context, ctx context.Context) Context {
 // database, registries, configuration, logger). ctx must descend from a
 // context.Context provided by DBOS (e.g., the first argument of RunWorkflow or
 // RunAsStep), because DBOS metadata such as the current workflow state travels
-// in context values.
+// in context values. A client rebuilt with From is a plain client, whatever
+// workflow ctx belongs to: only BindWorkflowContext binds a client to a workflow.
 //
 // From returns nil if dbosCtx or ctx is nil.
 func From(dbosCtx Context, ctx context.Context) Context {
@@ -885,6 +892,10 @@ type ClientConfig struct {
 //	    log.Fatal(err)
 //	}
 func NewClient(ctx context.Context, config ClientConfig) (Client, error) {
+	if ctx != nil {
+		// A client created with a workflow's Context or a bound copy is not part of that workflow
+		ctx = context.WithValue(ctx, workflowStateKey, nil)
+	}
 	appName := config.AppName
 	if appName == "" {
 		appName = "dbos-client" // Connection label only

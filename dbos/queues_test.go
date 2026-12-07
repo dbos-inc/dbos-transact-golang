@@ -3641,3 +3641,265 @@ func TestEnqueueWithinWorkflowRecordsParentChild(t *testing.T) {
 
 	require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up")
 }
+
+// TestQueueOperationsInAWorkflow checks RegisterQueue, DeleteQueue and ListQueues are steps of a workflow body.
+func TestQueueOperationsInAWorkflow(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	databaseURL := backendDatabaseURL(t)
+
+	var body func(ctx Context, name string) (string, error)
+	workflow := func(ctx Context, name string) (string, error) { return body(ctx, name) }
+	RegisterWorkflow(dbosCtx, workflow, WithWorkflowName("QueueOperationsWorkflow"))
+	target := func(_ Context, in string) (string, error) { return in, nil }
+	RegisterWorkflow(dbosCtx, target, WithWorkflowName("QueueOperationsTarget"))
+	// staleWorkflow waits for staleRelease, then runs staleOperation and reports its error.
+	var staleOperation func(ctx Context, name string) error
+	var staleRelease chan struct{}
+	staleErrs := make(chan error, 1)
+	staleWorkflow := func(ctx Context, name string) (string, error) {
+		<-staleRelease
+		err := staleOperation(ctx, name)
+		staleErrs <- err
+		return "", err
+	}
+	RegisterWorkflow(dbosCtx, staleWorkflow, WithWorkflowName("QueueOperationsStale"))
+	require.NoError(t, Launch(dbosCtx))
+
+	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: databaseURL, AppName: "test-app"})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+
+	run := func(t *testing.T, name string) (string, []string, string) {
+		t.Helper()
+		handle, err := RunWorkflow(dbosCtx, workflow, name)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		steps, err := GetWorkflowSteps(dbosCtx, handle.GetWorkflowID())
+		require.NoError(t, err)
+		return result, stepNames(steps), handle.GetWorkflowID()
+	}
+	withPrefix := func(queues []Queue, prefix string) []Queue {
+		var matched []Queue
+		for _, q := range queues {
+			if strings.HasPrefix(q.GetName(), prefix) {
+				matched = append(matched, q)
+			}
+		}
+		return matched
+	}
+
+	t.Run("RegisterQueueIsNotWrittenAgainOnReplay", func(t *testing.T) {
+		var got Queue
+		body = func(ctx Context, name string) (string, error) {
+			q, err := RegisterQueue(ctx, name, WithGlobalConcurrency(3), WithQueueBasePollingInterval(250*time.Millisecond))
+			if err != nil {
+				return "", err
+			}
+			got = q
+			return fmt.Sprint(*q.GetGlobalConcurrency()), nil
+		}
+		name := "registered-in-a-workflow"
+		result, steps, workflowID := run(t, name)
+		assert.Equal(t, "3", result)
+		assert.Equal(t, []string{"DBOS.registerQueue"}, steps)
+		first := got
+
+		stored, err := RetrieveQueue(dbosCtx, name)
+		require.NoError(t, err)
+		require.NoError(t, stored.SetGlobalConcurrency(dbosCtx, intPtr(7)))
+		got = nil
+		assert.Equal(t, result, rerunInPlace[string](t, dbosCtx, workflowID))
+		assert.Equal(t, first, got)
+		assert.Equal(t, 250*time.Millisecond, got.GetPollingInterval())
+		assert.True(t, got.Config().DatabaseBacked)
+
+		stored, err = RetrieveQueue(dbosCtx, name)
+		require.NoError(t, err)
+		assert.Equal(t, 7, *stored.GetGlobalConcurrency())
+		// The queue runner serves the queue.
+		handle, err := RunWorkflow(dbosCtx, target, "served", WithQueue(stored))
+		require.NoError(t, err)
+		served, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, "served", served)
+	})
+
+	t.Run("DeleteQueueIsNotDeletedAgainOnReplay", func(t *testing.T) {
+		body = func(ctx Context, name string) (string, error) {
+			return "deleted", DeleteQueue(ctx, name)
+		}
+		name := "deleted-in-a-workflow"
+		_, err := RegisterQueue(dbosCtx, name)
+		require.NoError(t, err)
+		result, steps, workflowID := run(t, name)
+		assert.Equal(t, []string{"DBOS.deleteQueue"}, steps)
+		_, err = RetrieveQueue(dbosCtx, name)
+		require.ErrorIs(t, err, ErrQueueNotFound)
+
+		_, err = RegisterQueue(dbosCtx, name)
+		require.NoError(t, err)
+		assert.Equal(t, result, rerunInPlace[string](t, dbosCtx, workflowID))
+		_, err = RetrieveQueue(dbosCtx, name)
+		assert.NoError(t, err)
+	})
+
+	t.Run("ListQueuesReturnsItsRecordOnReplay", func(t *testing.T) {
+		var got []Queue
+		body = func(ctx Context, prefix string) (string, error) {
+			queues, err := ListQueues(ctx)
+			if err != nil {
+				return "", err
+			}
+			got = withPrefix(queues, prefix)
+			names := make([]string, len(got))
+			for i, q := range got {
+				names[i] = q.GetName()
+			}
+			return strings.Join(names, ","), nil
+		}
+		prefix := "listed-in-a-workflow-"
+		_, err := RegisterQueue(dbosCtx, prefix+"a", WithQueueBasePollingInterval(250*time.Millisecond))
+		require.NoError(t, err)
+		result, steps, workflowID := run(t, prefix)
+		assert.Equal(t, prefix+"a", result)
+		assert.Equal(t, []string{"DBOS.listQueues"}, steps)
+		first := got
+
+		_, err = RegisterQueue(dbosCtx, prefix+"b")
+		require.NoError(t, err)
+		got = nil
+		assert.Equal(t, result, rerunInPlace[string](t, dbosCtx, workflowID))
+		assert.Equal(t, first, got)
+	})
+
+	t.Run("AFailedRegistrationReturnsItsErrorOnReplay", func(t *testing.T) {
+		other, err := NewClient(context.Background(), ClientConfig{DatabaseURL: databaseURL, AppName: "other-app"})
+		require.NoError(t, err)
+		t.Cleanup(func() { other.Shutdown(other, 30*time.Second) })
+		name := "owned-by-another-app"
+		_, err = RegisterQueue(other, name)
+		require.NoError(t, err)
+
+		var got error
+		body = func(ctx Context, name string) (string, error) {
+			_, got = RegisterQueue(ctx, name)
+			return fmt.Sprint(got), nil
+		}
+		result, steps, workflowID := run(t, name)
+		assert.Equal(t, []string{"DBOS.registerQueue"}, steps)
+		first := got
+		require.ErrorIs(t, first, &Error{Code: ErrorCodeConflictingRegistration})
+
+		_, err = RegisterQueue(other, name+"-unrelated")
+		require.NoError(t, err)
+		got = nil
+		assert.Equal(t, result, rerunInPlace[string](t, dbosCtx, workflowID))
+		require.Error(t, got)
+		assert.Equal(t, first.Error(), got.Error())
+		assert.ErrorIs(t, got, &Error{Code: ErrorCodeConflictingRegistration})
+		var dbosErr *Error
+		assert.ErrorAs(t, got, &dbosErr)
+	})
+
+	t.Run("AWriteCommitsWithItsStepRecord", func(t *testing.T) {
+		sysDB, ok := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+		require.True(t, ok)
+		cases := []struct {
+			name      string
+			existing  bool
+			operation func(ctx Context, name string) error
+		}{
+			{"register", false, func(ctx Context, name string) error {
+				_, err := RegisterQueue(ctx, name)
+				return err
+			}},
+			{"delete", true, func(ctx Context, name string) error { return DeleteQueue(ctx, name) }},
+		}
+		for _, c := range cases {
+			name := "refused-record-" + c.name
+			if c.existing {
+				_, err := RegisterQueue(dbosCtx, name)
+				require.NoError(t, err)
+			}
+			staleOperation, staleRelease = c.operation, make(chan struct{})
+			handle, err := RunWorkflow(dbosCtx, staleWorkflow, name)
+			require.NoError(t, err)
+			// Another execution takes the workflow over, so this one's step record is refused.
+			setWorkflowOwner(t, sysDB, handle.GetWorkflowID())
+			close(staleRelease)
+			select {
+			case err := <-staleErrs:
+				require.ErrorIs(t, err, ErrConflictingWorkflowID, c.name)
+			case <-time.After(20 * time.Second):
+				t.Fatalf("%s did not return: its write waits on the step's transaction", c.name)
+			}
+			// The write rolled back with the refused record.
+			_, err = RetrieveQueue(dbosCtx, name)
+			if c.existing {
+				assert.NoError(t, err, c.name)
+			} else {
+				assert.ErrorIs(t, err, ErrQueueNotFound, c.name)
+			}
+		}
+	})
+
+	t.Run("InAStepNoStepOfItsOwn", func(t *testing.T) {
+		body = func(ctx Context, name string) (string, error) {
+			return RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+				inStep := stepCtx.(Context)
+				if _, err := RegisterQueue(inStep, name); err != nil {
+					return "", err
+				}
+				queues, err := ListQueues(inStep)
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprint(len(withPrefix(queues, name))), DeleteQueue(inStep, name)
+			}, WithStepName("queueOperations"))
+		}
+		name := "operated-in-a-step"
+		result, steps, _ := run(t, name)
+		assert.Equal(t, "1", result)
+		assert.Equal(t, []string{"queueOperations"}, steps)
+		_, err := RetrieveQueue(dbosCtx, name)
+		assert.ErrorIs(t, err, ErrQueueNotFound)
+	})
+
+	t.Run("OutsideAWorkflowUnchanged", func(t *testing.T) {
+		name := "operated-outside-a-workflow"
+		q, err := RegisterQueue(dbosCtx, name, WithGlobalConcurrency(2))
+		require.NoError(t, err)
+		assert.Equal(t, 2, *q.GetGlobalConcurrency())
+		queues, err := ListQueues(dbosCtx)
+		require.NoError(t, err)
+		assert.Len(t, withPrefix(queues, name), 1)
+		require.NoError(t, DeleteQueue(dbosCtx, name))
+		_, err = RetrieveQueue(dbosCtx, name)
+		assert.ErrorIs(t, err, ErrQueueNotFound)
+	})
+
+	t.Run("RetrieveQueueAndSettersRecordNothing", func(t *testing.T) {
+		body = func(ctx Context, name string) (string, error) {
+			for i, c := range []Client{ctx, BindWorkflowContext(client, ctx)} {
+				q, err := RetrieveQueue(c, name)
+				if err != nil {
+					return "", err
+				}
+				if err := q.SetGlobalConcurrency(c, intPtr(4+i)); err != nil {
+					return "", err
+				}
+			}
+			return "set", nil
+		}
+		name := "retrieved-in-a-workflow"
+		_, err := RegisterQueue(dbosCtx, name)
+		require.NoError(t, err)
+		result, steps, _ := run(t, name)
+		assert.Equal(t, "set", result)
+		assert.Empty(t, steps)
+		stored, err := RetrieveQueue(dbosCtx, name)
+		require.NoError(t, err)
+		assert.Equal(t, 5, *stored.GetGlobalConcurrency())
+	})
+}

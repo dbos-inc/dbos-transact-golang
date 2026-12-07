@@ -83,6 +83,33 @@ func queueFromConfig(cfg models.QueueConfig) workflowQueue {
 	}
 }
 
+// queueCheckpoint is what a step records of a queue: its configuration, with the fields QueueConfig keeps out of its JSON.
+type queueCheckpoint struct {
+	Config              QueueConfig   `json:"config"`
+	BasePollingInterval time.Duration `json:"base_polling_interval"`
+	MaxPollingInterval  time.Duration `json:"max_polling_interval"`
+	DatabaseBacked      bool          `json:"database_backed"`
+}
+
+func checkpointOf(q Queue) queueCheckpoint {
+	cfg := q.Config()
+	return queueCheckpoint{
+		Config:              cfg,
+		BasePollingInterval: cfg.BasePollingInterval,
+		MaxPollingInterval:  cfg.MaxPollingInterval,
+		DatabaseBacked:      cfg.DatabaseBacked,
+	}
+}
+
+func (r queueCheckpoint) queue() Queue {
+	cfg := r.Config
+	cfg.BasePollingInterval = r.BasePollingInterval
+	cfg.MaxPollingInterval = r.MaxPollingInterval
+	cfg.DatabaseBacked = r.DatabaseBacked
+	q := queueFromConfig(cfg)
+	return &q
+}
+
 func queuesFromConfigs(cfgs []models.QueueConfig) []workflowQueue {
 	queues := make([]workflowQueue, 0, len(cfgs))
 	for _, cfg := range cfgs {
@@ -485,6 +512,11 @@ func RegisterQueue(ctx Client, name string, options ...QueueOption) (Queue, erro
 }
 
 func (c *dbosContext) RegisterQueue(_ Client, name string, options ...QueueOption) (Queue, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientQueueStep(host, "registerQueue", func() (Queue, error) {
+			return client.RegisterQueue(client, name, options...)
+		})
+	}
 	if c.queueRunner.isInternalQueue(name) {
 		err := models.NewInvalidOptionError(fmt.Sprintf("cannot register queue %q: the name is reserved for a DBOS internal queue", name))
 		c.logger.Error("queue name conflict", "queue_name", name, "error", err)
@@ -509,7 +541,30 @@ func (c *dbosContext) RegisterQueue(_ Client, name string, options ...QueueOptio
 	}
 	q.PartitionQueue = q.PartitionQueue || q.hasPartitionLimits()
 
-	// Resolve the conflict policy into whether an existing row should be overwritten.
+	var persisted queueCheckpoint
+	var inserted bool
+	var err error
+	if st, ok := c.Value(workflowStateKey).(*workflowState); ok && st != nil && !st.isWithinStep {
+		persisted, err = runAsTxnOrStep(c, c.systemDB.Sharded(), func(ctx context.Context, tx Tx) (queueCheckpoint, error) {
+			checkpoint, ins, upsertErr := c.upsertQueueRow(ctx, tx, q, false)
+			inserted = ins
+			return checkpoint, upsertErr
+		}, WithStepName("DBOS.registerQueue"))
+	} else {
+		persisted, inserted, err = c.upsertQueueRow(c, nil, q, true)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if inserted {
+		c.logger.Info("Registered database-backed queue", "queue_name", name)
+	}
+	return persisted.queue(), nil
+}
+
+// upsertQueueRow writes q's row under its conflict policy and reads it back, in tx when not nil.
+// With retried, each statement is retried on its own.
+func (c *dbosContext) upsertQueueRow(ctx context.Context, tx Tx, q workflowQueue, retried bool) (queueCheckpoint, bool, error) {
 	var updateExisting bool
 	switch q.onConflict {
 	case QueueConflictAlwaysUpdate:
@@ -517,8 +572,8 @@ func (c *dbosContext) RegisterQueue(_ Client, name string, options ...QueueOptio
 	case QueueConflictNeverUpdate:
 		updateExisting = false
 	default: // QueueConflictUpdateIfLatestVersion
-		latest, err := sysdb.RetryWithResult(c, func() (*VersionInfo, error) {
-			return c.systemDB.GetLatestApplicationVersion(c, nil, "")
+		latest, err := retryIf(ctx, retried, func() (*VersionInfo, error) {
+			return c.systemDB.GetLatestApplicationVersion(ctx, tx, "")
 		}, sysdb.WithRetrierLogger(c.logger))
 		switch {
 		case errors.Is(err, ErrNoApplicationVersions):
@@ -526,33 +581,38 @@ func (c *dbosContext) RegisterQueue(_ Client, name string, options ...QueueOptio
 			updateExisting = true
 		case err != nil:
 			// Don't silently overwrite on an unknown failure.
-			c.logger.Error("failed to look up latest application version", "queue_name", name, "error", err)
-			return nil, fmt.Errorf("failed to look up latest application version for queue %s: %w", name, err)
+			c.logger.Error("failed to look up latest application version", "queue_name", q.Name, "error", err)
+			return queueCheckpoint{}, false, fmt.Errorf("failed to look up latest application version for queue %s: %w", q.Name, err)
 		default:
 			updateExisting = latest.Name == c.applicationVersion
 		}
 	}
 
-	inserted, err := sysdb.RetryWithResult(c, func() (bool, error) {
-		return c.systemDB.UpsertQueue(c, sysdb.UpsertQueueDBInput{Queue: q.toConfig(), UpdateExisting: updateExisting, ApplicationName: c.requestedOwner(q.ApplicationName)})
+	inserted, err := retryIf(ctx, retried, func() (bool, error) {
+		return c.systemDB.UpsertQueue(ctx, sysdb.UpsertQueueDBInput{Queue: q.toConfig(), UpdateExisting: updateExisting, ApplicationName: c.requestedOwner(q.ApplicationName), Tx: tx})
 	}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction))
 	if err != nil {
-		return nil, err
+		return queueCheckpoint{}, false, err
 	}
-	persistedCfg, err := sysdb.RetryWithResult(c, func() (*models.QueueConfig, error) {
-		return c.systemDB.GetQueue(c, name)
+	persistedCfg, err := retryIf(ctx, retried, func() (*models.QueueConfig, error) {
+		return c.systemDB.GetQueue(ctx, tx, q.Name)
 	}, sysdb.WithRetrierLogger(c.logger))
 	if err != nil {
-		return nil, err
+		return queueCheckpoint{}, false, err
 	}
 	if persistedCfg == nil {
-		return nil, fmt.Errorf("queue %s missing from database after upsert", name)
-	}
-	if inserted {
-		c.logger.Info("Registered database-backed queue", "queue_name", name)
+		return queueCheckpoint{}, false, fmt.Errorf("queue %s missing from database after upsert", q.Name)
 	}
 	persisted := queueFromConfig(*persistedCfg)
-	return &persisted, nil
+	return checkpointOf(&persisted), inserted, nil
+}
+
+// retryIf runs fn with retries when retried is set, and once otherwise.
+func retryIf[R any](ctx context.Context, retried bool, fn func() (R, error), opts ...sysdb.RetryOption) (R, error) {
+	if !retried {
+		return fn()
+	}
+	return sysdb.RetryWithResult(ctx, fn, opts...)
 }
 
 // RetrieveQueue returns the queue with the given name. If no such queue
@@ -566,7 +626,7 @@ func RetrieveQueue(ctx Client, name string) (Queue, error) {
 
 func (c *dbosContext) RetrieveQueue(_ Client, name string) (Queue, error) {
 	cfg, err := sysdb.RetryWithResult(c, func() (*models.QueueConfig, error) {
-		return c.systemDB.GetQueue(c, name)
+		return c.systemDB.GetQueue(c, nil, name)
 	}, sysdb.WithRetrierLogger(c.logger))
 	if err != nil {
 		return nil, err
@@ -605,21 +665,42 @@ func ListQueues(ctx Client, opts ...ListQueuesOption) ([]Queue, error) {
 }
 
 func (c *dbosContext) ListQueues(_ Client, opts ...ListQueuesOption) ([]Queue, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientQueuesStep(host, "listQueues", func() ([]Queue, error) {
+			return client.ListQueues(client, opts...)
+		})
+	}
 	var options listQueuesOptions
 	for _, opt := range opts {
 		opt(&options)
 	}
-	cfgs, err := sysdb.RetryWithResult(c, func() ([]models.QueueConfig, error) {
-		return c.systemDB.ListQueues(c, options.applicationNames)
-	}, sysdb.WithRetrierLogger(c.logger))
-	queues := queuesFromConfigs(cfgs)
+	list := func(ctx context.Context) ([]queueCheckpoint, error) {
+		cfgs, err := sysdb.RetryWithResult(ctx, func() ([]models.QueueConfig, error) {
+			return c.systemDB.ListQueues(ctx, options.applicationNames)
+		}, sysdb.WithRetrierLogger(c.logger))
+		if err != nil {
+			return nil, err
+		}
+		queues := queuesFromConfigs(cfgs)
+		checkpoints := make([]queueCheckpoint, len(queues))
+		for i := range queues {
+			checkpoints[i] = checkpointOf(&queues[i])
+		}
+		return checkpoints, nil
+	}
+	var checkpoints []queueCheckpoint
+	var err error
+	if st, ok := c.Value(workflowStateKey).(*workflowState); ok && st != nil {
+		checkpoints, err = RunAsStep(c, list, WithStepName("DBOS.listQueues"))
+	} else {
+		checkpoints, err = list(c)
+	}
 	if err != nil {
 		return nil, err
 	}
-	result := make([]Queue, len(queues))
-	for i := range queues {
-		q := queues[i]
-		result[i] = &q
+	result := make([]Queue, len(checkpoints))
+	for i, checkpoint := range checkpoints {
+		result[i] = checkpoint.queue()
 	}
 	return result, nil
 }
@@ -635,8 +716,19 @@ func DeleteQueue(ctx Client, name string) error {
 }
 
 func (c *dbosContext) DeleteQueue(_ Client, name string) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "deleteQueue", func() error {
+			return client.DeleteQueue(client, name)
+		})
+	}
+	if st, ok := c.Value(workflowStateKey).(*workflowState); ok && st != nil && !st.isWithinStep {
+		_, err := runAsTxnOrStep(c, c.systemDB.Sharded(), func(ctx context.Context, tx Tx) (any, error) {
+			return nil, c.systemDB.DeleteQueue(ctx, tx, name)
+		}, WithStepName("DBOS.deleteQueue"))
+		return err
+	}
 	return sysdb.Retry(c, func() error {
-		return c.systemDB.DeleteQueue(c, name)
+		return c.systemDB.DeleteQueue(c, nil, name)
 	}, sysdb.WithRetrierLogger(c.logger))
 }
 

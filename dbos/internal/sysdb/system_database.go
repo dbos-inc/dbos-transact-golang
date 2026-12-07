@@ -128,11 +128,11 @@ type SystemDatabase interface {
 	GetQueuePartitions(ctx context.Context, queueName string) ([]string, error)
 
 	// Database-backed queue registry (the queues table)
-	GetQueue(ctx context.Context, name string) (*models.QueueConfig, error) // returns nil if the queue does not exist
+	GetQueue(ctx context.Context, tx Tx, name string) (*models.QueueConfig, error) // returns nil if the queue does not exist
 	ListQueues(ctx context.Context, applicationNames []string) ([]models.QueueConfig, error)
 	UpsertQueue(ctx context.Context, input UpsertQueueDBInput) (bool, error)
 	UpdateQueueConfig(ctx context.Context, name string, mutate func(*models.QueueConfig) error) (*models.QueueConfig, error)
-	DeleteQueue(ctx context.Context, name string) error
+	DeleteQueue(ctx context.Context, tx Tx, name string) error
 
 	// Schedules
 	CreateSchedule(ctx context.Context, input CreateScheduleDBInput) error
@@ -4565,17 +4565,17 @@ func (s *SysDB) CheckOperationExecution(ctx context.Context, input CheckOperatio
 	return result, nil
 }
 
-// StepInfo contains information about a workflow step execution.
+// StepRow is a workflow step as stored in operation_outputs.
 type StepRow struct {
 	StepID          int       `json:"function_id"`                 // The sequential ID of the step within the workflow
 	StepName        string    `json:"function_name"`               // The name of the step function
 	Output          *string   `json:"output,omitempty"`            // The output returned by the step (if any)
-	Error           error     `json:"error,omitempty"`             // The error returned by the step (if any)
 	ChildWorkflowID string    `json:"child_workflow_id,omitempty"` // The ID of a child workflow spawned by this step (if applicable)
 	ChildShardKey   string    `json:"child_shard_key,omitempty"`   // That child workflow's shard key; empty on an unsharded system database
 	StartedAt       time.Time `json:"started_at,omitzero"`         // When the step execution started
 	CompletedAt     time.Time `json:"completed_at,omitzero"`       // When the step execution completed
 	Serialization   string    `json:"serialization,omitempty"`     // The serialization format used for this step
+	Error           *string   `json:"error,omitempty"`             // The stored, still-encoded error (if any)
 }
 
 type GetWorkflowStepsInput struct {
@@ -4658,9 +4658,9 @@ func (s *SysDB) GetWorkflowSteps(ctx context.Context, input GetWorkflowStepsInpu
 			storedSerialization = *serialization
 		}
 		step.Serialization = storedSerialization
-		// Convert error string to error if present
+		// Keep the stored error, if any, still encoded
 		if errorString != nil && *errorString != "" {
-			step.Error = errors.New(*errorString)
+			step.Error = errorString
 		}
 
 		// Set child workflow ID if present
@@ -7039,6 +7039,7 @@ type UpsertQueueDBInput struct {
 	Queue           models.QueueConfig
 	UpdateExisting  bool
 	ApplicationName *string
+	Tx              Tx // Run in this transaction instead of a new one
 }
 
 // scanQueueRow builds a database-backed models.QueueConfig from a row selecting
@@ -7105,8 +7106,11 @@ func rateLimitToColumns(rl *models.RateLimiter) (*int, *float64) {
 }
 
 // GetQueue returns the database-backed queue with the given name, or nil (with a
-// nil error) when no such queue exists.
-func (s *SysDB) GetQueue(ctx context.Context, name string) (*models.QueueConfig, error) {
+// nil error) when no such queue exists. It reads in tx when tx is not nil.
+func (s *SysDB) GetQueue(ctx context.Context, tx Tx, name string) (*models.QueueConfig, error) {
+	if tx != nil {
+		return s.getQueueRow(ctx, tx, name)
+	}
 	return s.getQueueRow(ctx, s.pool, name)
 }
 
@@ -7158,11 +7162,15 @@ func (s *SysDB) ListQueues(ctx context.Context, applicationNames []string) ([]mo
 }
 
 // DeleteQueue removes a database-backed queue's row, if it exists. Workflows
-// still enqueued on it become unrecoverable.
-func (s *SysDB) DeleteQueue(ctx context.Context, name string) error {
+// still enqueued on it become unrecoverable. It deletes in tx when tx is not nil.
+func (s *SysDB) DeleteQueue(ctx context.Context, tx Tx, name string) error {
 	args := []any{name}
 	query := s.RenderSQL(`DELETE FROM %squeues WHERE name = $1`+andKey(s.globalKey(), &args), s.dialect.SchemaPrefix(s.schema))
-	if _, err := s.pool.Exec(ctx, s.dialect.RewriteQuery(query), args...); err != nil {
+	var db Querier = s.pool
+	if tx != nil {
+		db = tx
+	}
+	if _, err := db.Exec(ctx, s.dialect.RewriteQuery(query), args...); err != nil {
 		return fmt.Errorf("failed to delete queue %s: %w", name, err)
 	}
 	return nil
@@ -7180,11 +7188,15 @@ func (s *SysDB) UpsertQueue(ctx context.Context, input UpsertQueueDBInput) (bool
 	}
 	schemaPrefix := s.dialect.SchemaPrefix(s.schema)
 
-	tx, err := s.pool.BeginTx(ctx, TxOptions{})
-	if err != nil {
-		return false, fmt.Errorf("failed to begin transaction: %w", err)
+	tx := input.Tx
+	if tx == nil {
+		var err error
+		tx, err = s.pool.BeginTx(ctx, TxOptions{})
+		if err != nil {
+			return false, fmt.Errorf("failed to begin transaction: %w", err)
+		}
+		defer tx.Rollback(ctx)
 	}
-	defer tx.Rollback(ctx)
 
 	owner, err := s.resolveRowOwner(ctx, tx, "queues", "name", q.Name, input.ApplicationName, "Queue")
 	if err != nil {
@@ -7235,8 +7247,10 @@ func (s *SysDB) UpsertQueue(ctx context.Context, input UpsertQueueDBInput) (bool
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("failed to commit transaction: %w", err)
+	if input.Tx == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return false, fmt.Errorf("failed to commit transaction: %w", err)
+		}
 	}
 	return inserted, nil
 }

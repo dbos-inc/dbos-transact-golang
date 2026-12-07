@@ -42,6 +42,7 @@ TestNotificationsReachOtherProcesses
 TestOnlineMigrationsAreIdempotent
 TestPortableInterop
 TestQueueApplicationName
+TestQueueOperationsInAWorkflow
 TestQueueRateLimiter
 TestRecoverWorkflows
 TestRenameApplication
