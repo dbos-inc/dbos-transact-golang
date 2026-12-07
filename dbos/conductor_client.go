@@ -184,35 +184,16 @@ func (c *dbosContext) enqueueThroughConductor(queueName, workflowName string, in
 	if workflowID == "" {
 		workflowID = uuid.New().String()
 	}
-	request := ConductorEnqueueInput{
-		WorkflowName:          workflowName,
-		QueueName:             queueName,
-		WorkflowID:            workflowID,
-		WorkflowIDReusePolicy: params.WorkflowIDReuse,
-		ApplicationVersion:    params.ApplicationVersion,
-		Timeout:               params.WorkflowTimeout,
-		Delay:                 params.DelayDuration,
-		DeduplicationID:       params.DeduplicationID,
-		DeduplicationPolicy:   params.DeduplicationPolicy,
-		Priority:              params.Priority,
-		QueuePartitionKey:     params.QueuePartitionKey,
-		AuthenticatedUser:     params.AuthenticatedUser,
-		AuthenticatedRoles:    params.AuthenticatedRoles,
-		ClassName:             params.ClassName,
-		ConfigName:            params.ConfigName,
-		Attributes:            params.Attributes,
-		ApplicationName:       params.ApplicationName,
-		ShardKey:              shardKey,
-		Input:                 encodedInput,
-		Serialization:         serialization,
-		CreatorXID:            uuid.New().String(),
-	}
+	options := *params
+	options.WorkflowName = workflowName
+	options.WorkflowID = workflowID
+	options.Serialized = &models.EnqueueSerializedInput{Input: encodedInput, Serialization: serialization, CreatorXID: uuid.New().String()}
 	if params.Parent != nil {
-		request.ParentWorkflowID = params.Parent.WorkflowID
-		request.ParentShardKey = params.Parent.ShardKey
-		request.CreatorXID = params.Parent.CreatorXID
+		options.Serialized.ParentWorkflowID = params.Parent.WorkflowID
+		options.Serialized.ParentShardKey = params.Parent.ShardKey
+		options.Serialized.CreatorXID = params.Parent.CreatorXID
 	}
-	enqueuedID, err := c.conductorClient.Enqueue(c, request)
+	enqueuedID, err := c.conductorClient.Enqueue(c, queueName, options)
 	if err != nil {
 		return nil, err
 	}

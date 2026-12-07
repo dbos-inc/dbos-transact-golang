@@ -85,38 +85,11 @@ type ConductorClient interface {
 	ResumeWorkflows(ctx context.Context, input sysdb.ResumeWorkflowsDBInput, shardKeys []string) error
 	ForkWorkflow(ctx context.Context, input ForkWorkflowInput, shardKey string) (string, error)
 	RewindWorkflow(ctx context.Context, input models.RewindWorkflowInput, shardKey string) error
-	Enqueue(ctx context.Context, input ConductorEnqueueInput) (string, error)
+	Enqueue(ctx context.Context, queueName string, options models.EnqueueOptions) (string, error) // Input encoded, workflow ID chosen
 	Send(ctx context.Context, input sysdb.WorkflowSendInput) error
 	GetEvent(ctx context.Context, workflowID, key, shardKey string) (value *string, serialization string, err error) // Reads once; nil while unset
 	SetWorkflowAttributes(ctx context.Context, input sysdb.SetWorkflowAttributesDBInput, shardKey string) error
 	SetWorkflowDelay(ctx context.Context, workflowID string, delay time.Duration, delayUntil time.Time, shardKey string) error // A delay runs from the executor's clock
-}
-
-// ConductorEnqueueInput is an enqueue with its input already encoded.
-type ConductorEnqueueInput struct {
-	WorkflowName          string
-	QueueName             string
-	WorkflowID            string
-	WorkflowIDReusePolicy WorkflowIDReusePolicy
-	ApplicationVersion    string
-	Timeout               time.Duration
-	Delay                 time.Duration
-	DeduplicationID       string
-	DeduplicationPolicy   DeduplicationPolicy
-	Priority              uint
-	QueuePartitionKey     string
-	AuthenticatedUser     string
-	AuthenticatedRoles    []string
-	ClassName             string
-	ConfigName            *string
-	Attributes            map[string]any
-	ApplicationName       string
-	ShardKey              string
-	Input                 *string
-	Serialization         string
-	ParentWorkflowID      string
-	ParentShardKey        string
-	CreatorXID            string
 }
 
 type ConductorClientFactory func(opts ConductorClientOptions) (ConductorClient, error)

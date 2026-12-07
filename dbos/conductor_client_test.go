@@ -114,8 +114,14 @@ func (f *conductorStandIn) RewindWorkflow(_ context.Context, input models.Rewind
 	return f.record("RewindWorkflow", []any{input, shardKey})
 }
 
-func (f *conductorStandIn) Enqueue(_ context.Context, input ConductorEnqueueInput) (string, error) {
-	return input.WorkflowID, f.record("Enqueue", input)
+func (f *conductorStandIn) Enqueue(_ context.Context, queueName string, options models.EnqueueOptions) (string, error) {
+	return options.WorkflowID, f.record("Enqueue", []any{queueName, options})
+}
+
+// enqueued is a recorded Enqueue's queue name and options.
+func enqueued(request any) (string, models.EnqueueOptions) {
+	recorded := request.([]any)
+	return recorded[0].(string), recorded[1].(models.EnqueueOptions)
 }
 
 func (f *conductorStandIn) Send(_ context.Context, input sysdb.WorkflowSendInput) error {
@@ -465,23 +471,24 @@ func TestConductorClientRequests(t *testing.T) {
 		handle, err := Enqueue[string, int](client, "queue", "workflow", 7, WithEnqueuePriority(3), WithEnqueueDelay(2*time.Second), WithEnqueueTimeout(time.Minute))
 		require.NoError(t, err)
 		_, request := fake.last()
-		enqueue := request.(ConductorEnqueueInput)
+		queueName, enqueue := enqueued(request)
 		assert.NotEmpty(t, enqueue.WorkflowID)
 		assert.Equal(t, handle.GetWorkflowID(), enqueue.WorkflowID)
-		assert.NotEmpty(t, enqueue.CreatorXID)
+		assert.NotEmpty(t, enqueue.Serialized.CreatorXID)
 		assert.Equal(t, "workflow", enqueue.WorkflowName)
-		assert.Equal(t, "queue", enqueue.QueueName)
+		assert.Equal(t, "queue", queueName)
 		assert.Equal(t, uint(3), enqueue.Priority)
-		assert.Equal(t, 2*time.Second, enqueue.Delay)
-		assert.Equal(t, time.Minute, enqueue.Timeout)
-		assert.Equal(t, encodedJSON(t, 7), enqueue.Input)
-		assert.Equal(t, "DBOS_JSON", enqueue.Serialization)
+		assert.Equal(t, 2*time.Second, enqueue.DelayDuration)
+		assert.Equal(t, time.Minute, enqueue.WorkflowTimeout)
+		assert.Equal(t, encodedJSON(t, 7), enqueue.Serialized.Input)
+		assert.Equal(t, "DBOS_JSON", enqueue.Serialized.Serialization)
 		assert.Empty(t, enqueue.ApplicationVersion, "a client leaves the version to the application")
 
 		_, err = Enqueue[string, int](client, "queue", "workflow", 7, WithEnqueueWorkflowID("given"))
 		require.NoError(t, err)
 		_, request = fake.last()
-		assert.Equal(t, "given", request.(ConductorEnqueueInput).WorkflowID)
+		_, given := enqueued(request)
+		assert.Equal(t, "given", given.WorkflowID)
 	})
 
 	t.Run("enqueue refuses the options Conductor does not carry", func(t *testing.T) {
@@ -499,7 +506,8 @@ func TestConductorClientRequests(t *testing.T) {
 		_, err := Enqueue[string](client, "queue", "workflow", PortableWorkflowArgs{PositionalArgs: []any{1}})
 		require.NoError(t, err)
 		_, request := fake.last()
-		assert.Equal(t, PortableSerializerName, request.(ConductorEnqueueInput).Serialization)
+		_, portable := enqueued(request)
+		assert.Equal(t, PortableSerializerName, portable.Serialized.Serialization)
 	})
 
 	t.Run("send gives each message an idempotency key", func(t *testing.T) {
@@ -838,13 +846,13 @@ func conductorClientFromWorkflow(t *testing.T, serializer Serializer[any]) {
 	first, err := handle.GetResult()
 	require.NoError(t, err)
 	_, request := fake.last()
-	enqueue := request.(ConductorEnqueueInput)
+	_, enqueue := enqueued(request)
 	childID := handle.GetWorkflowID() + "-1"
 	assert.Equal(t, "listed 1 "+childID, first)
 	assert.Equal(t, childID, enqueue.WorkflowID, "the child's ID is derived from the parent's step")
-	assert.Equal(t, handle.GetWorkflowID(), enqueue.ParentWorkflowID, "the enqueue sends the parent")
-	assert.Empty(t, enqueue.ParentShardKey, "an unsharded parent sends no shard key")
-	assert.Equal(t, fmt.Sprintf("test-app::%s:1", handle.GetWorkflowID()), enqueue.CreatorXID, "the creator is the parent's step")
+	assert.Equal(t, handle.GetWorkflowID(), enqueue.Serialized.ParentWorkflowID, "the enqueue sends the parent")
+	assert.Empty(t, enqueue.Serialized.ParentShardKey, "an unsharded parent sends no shard key")
+	assert.Equal(t, fmt.Sprintf("test-app::%s:1", handle.GetWorkflowID()), enqueue.Serialized.CreatorXID, "the creator is the parent's step")
 
 	steps, err := GetWorkflowSteps(serverCtx, handle.GetWorkflowID())
 	require.NoError(t, err)
