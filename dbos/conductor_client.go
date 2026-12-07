@@ -133,38 +133,7 @@ func (c *dbosContext) listThroughConductor(ctx context.Context, input sysdb.List
 			input.ShardKeys = slices.Compact(keys)
 		}
 	}
-	return c.conductorClient.ListWorkflows(ctx, ConductorListInput{
-		WorkflowIDs:        input.WorkflowIDs,
-		WorkflowName:       input.WorkflowName,
-		QueueName:          input.QueueName,
-		QueuesOnly:         input.QueuesOnly,
-		WorkflowIDPrefix:   input.WorkflowIDPrefix,
-		AuthenticatedUser:  input.AuthenticatedUser,
-		StartTime:          input.StartTime,
-		EndTime:            input.EndTime,
-		Status:             input.Status,
-		ApplicationVersion: input.ApplicationVersion,
-		ExecutorIDs:        input.ExecutorIDs,
-		ForkedFrom:         input.ForkedFrom,
-		ParentWorkflowID:   input.ParentWorkflowID,
-		CompletedAfter:     input.CompletedAfter,
-		CompletedBefore:    input.CompletedBefore,
-		DequeuedAfter:      input.DequeuedAfter,
-		DequeuedBefore:     input.DequeuedBefore,
-		WasForkedFrom:      input.WasForkedFrom,
-		IsFork:             input.IsFork,
-		HasParent:          input.HasParent,
-		Attributes:         input.Attributes,
-		ScheduleName:       input.ScheduleName,
-		ApplicationName:    input.ApplicationName,
-		ShardKeys:          input.ShardKeys,
-		ParentShardKeys:    input.ParentShardKeys,
-		Limit:              input.Limit,
-		Offset:             input.Offset,
-		SortDesc:           input.SortDesc,
-		LoadInput:          input.LoadInput,
-		LoadOutput:         input.LoadOutput,
-	})
+	return c.conductorClient.ListWorkflows(ctx, input)
 }
 
 // enqueueThroughConductor sends an enqueue, its input encoded as an enqueue into the system database encodes it.
@@ -431,22 +400,29 @@ func retrieveError(what string, err error) error {
 	return fmt.Errorf("%s: %w", what, err)
 }
 
-// workflowsThroughConductor is the request of a cancel, delete or resume; an empty ID list sends nothing.
-func (c *dbosContext) workflowsThroughConductor(workflowIDs []string, input ConductorWorkflowsInput, send func(context.Context, ConductorWorkflowsInput) error) error {
+// cancelThroughConductor, deleteThroughConductor and resumeThroughConductor send each ID with its bound shard key; an empty ID list sends nothing.
+func (c *dbosContext) cancelThroughConductor(workflowIDs []string, cancelChildren bool) error {
 	if len(workflowIDs) == 0 {
 		return nil
 	}
-	input.WorkflowIDs = workflowIDs
-	input.ShardKeys = c.conductorShardKeys(workflowIDs)
-	return send(c, input)
+	return c.conductorClient.CancelWorkflows(c, sysdb.CancelWorkflowsDBInput{WorkflowIDs: workflowIDs, CancelChildren: cancelChildren}, c.conductorShardKeys(workflowIDs))
+}
+
+func (c *dbosContext) deleteThroughConductor(workflowIDs []string, deleteChildren bool) error {
+	if len(workflowIDs) == 0 {
+		return nil
+	}
+	return c.conductorClient.DeleteWorkflows(c, sysdb.DeleteWorkflowsDBInput{WorkflowIDs: workflowIDs, DeleteChildren: deleteChildren}, c.conductorShardKeys(workflowIDs))
 }
 
 func (c *dbosContext) resumeThroughConductor(workflowIDs []string, queueName, queuePartitionKey string) ([]WorkflowHandle[any], error) {
-	err := c.workflowsThroughConductor(workflowIDs, ConductorWorkflowsInput{QueueName: queueName, QueuePartitionKey: queuePartitionKey}, c.conductorClient.ResumeWorkflows)
-	if err != nil {
-		return nil, err
-	}
 	keys := c.conductorShardKeys(workflowIDs)
+	if len(workflowIDs) > 0 {
+		input := sysdb.ResumeWorkflowsDBInput{WorkflowIDs: workflowIDs, QueueName: queueName, QueuePartitionKey: queuePartitionKey}
+		if err := c.conductorClient.ResumeWorkflows(c, input, keys); err != nil {
+			return nil, err
+		}
+	}
 	handles := make([]WorkflowHandle[any], len(workflowIDs))
 	for i, id := range workflowIDs {
 		handles[i] = newWorkflowPollingHandle[any](c, id, keys[i])
@@ -459,12 +435,7 @@ func (c *dbosContext) setDelayThroughConductor(workflowID string, opts []SetWork
 	if err != nil {
 		return err
 	}
-	return c.conductorClient.SetWorkflowDelay(c, ConductorDelayInput{
-		WorkflowID: workflowID,
-		Delay:      params.delay,
-		DelayUntil: params.delayUntil,
-		ShardKey:   sysdb.BoundShardKey(c, workflowID),
-	})
+	return c.conductorClient.SetWorkflowDelay(c, workflowID, params.delay, params.delayUntil, sysdb.BoundShardKey(c, workflowID))
 }
 
 func (c *dbosContext) rewindThroughConductor(params *models.RewindWorkflowInput) (WorkflowHandle[any], error) {
@@ -475,15 +446,7 @@ func (c *dbosContext) rewindThroughConductor(params *models.RewindWorkflowInput)
 		return nil, models.NewInvalidOptionError(fmt.Sprintf("startStep %d exceeds maximum allowed value %d", params.StartStep, math.MaxInt))
 	}
 	shardKey := sysdb.BoundShardKey(c, params.WorkflowID)
-	err := c.conductorClient.RewindWorkflow(c, ConductorRewindInput{
-		WorkflowID:         params.WorkflowID,
-		StartStep:          int(params.StartStep),
-		ApplicationVersion: params.ApplicationVersion,
-		QueueName:          params.QueueName,
-		QueuePartitionKey:  params.QueuePartitionKey,
-		ShardKey:           shardKey,
-	})
-	if err != nil {
+	if err := c.conductorClient.RewindWorkflow(c, *params, shardKey); err != nil {
 		return nil, err
 	}
 	return newWorkflowPollingHandle[any](c, params.WorkflowID, shardKey), nil
@@ -503,21 +466,12 @@ func (c *dbosContext) forkThroughConductor(input ForkWorkflowInput) (WorkflowHan
 		return nil, models.NewInvalidOptionError(fmt.Sprintf("start step too large: %d", input.StartStep))
 	}
 	// Chosen here, so a fork Conductor relays twice forks once.
-	newID := input.ForkedWorkflowID
-	if newID == "" {
-		newID = uuid.New().String()
+	if input.ForkedWorkflowID == "" {
+		input.ForkedWorkflowID = uuid.New().String()
 	}
 	// Forks live under their originals' shard key.
 	shardKey := sysdb.BoundShardKey(c, input.OriginalWorkflowID)
-	forkedID, err := c.conductorClient.ForkWorkflow(c, ConductorForkInput{
-		WorkflowID:         input.OriginalWorkflowID,
-		StartStep:          int(input.StartStep),
-		ApplicationVersion: input.ApplicationVersion,
-		NewWorkflowID:      newID,
-		QueueName:          input.QueueName,
-		QueuePartitionKey:  input.QueuePartitionKey,
-		ShardKey:           shardKey,
-	})
+	forkedID, err := c.conductorClient.ForkWorkflow(c, input, shardKey)
 	if err != nil {
 		return nil, err
 	}

@@ -22,7 +22,7 @@ type conductorStandIn struct {
 	mu        sync.Mutex
 	calls     []string
 	requests  []any
-	listed    func(input ConductorListInput) []WorkflowStatus
+	listed    func(input sysdb.ListWorkflowsDBInput) []WorkflowStatus
 	steps     []sysdb.StepRow
 	event     func(call int) (*string, string)
 	eventRuns int
@@ -77,7 +77,7 @@ func (f *conductorStandIn) Shutdown(time.Duration) error {
 	return nil
 }
 
-func (f *conductorStandIn) ListWorkflows(_ context.Context, input ConductorListInput) ([]WorkflowStatus, error) {
+func (f *conductorStandIn) ListWorkflows(_ context.Context, input sysdb.ListWorkflowsDBInput) ([]WorkflowStatus, error) {
 	if err := f.record("ListWorkflows", input); err != nil {
 		return nil, err
 	}
@@ -94,24 +94,24 @@ func (f *conductorStandIn) ListSteps(_ context.Context, input sysdb.GetWorkflowS
 	return f.steps, nil
 }
 
-func (f *conductorStandIn) CancelWorkflows(_ context.Context, input ConductorWorkflowsInput) error {
-	return f.record("CancelWorkflows", input)
+func (f *conductorStandIn) CancelWorkflows(_ context.Context, input sysdb.CancelWorkflowsDBInput, shardKeys []string) error {
+	return f.record("CancelWorkflows", []any{input, shardKeys})
 }
 
-func (f *conductorStandIn) DeleteWorkflows(_ context.Context, input ConductorWorkflowsInput) error {
-	return f.record("DeleteWorkflows", input)
+func (f *conductorStandIn) DeleteWorkflows(_ context.Context, input sysdb.DeleteWorkflowsDBInput, shardKeys []string) error {
+	return f.record("DeleteWorkflows", []any{input, shardKeys})
 }
 
-func (f *conductorStandIn) ResumeWorkflows(_ context.Context, input ConductorWorkflowsInput) error {
-	return f.record("ResumeWorkflows", input)
+func (f *conductorStandIn) ResumeWorkflows(_ context.Context, input sysdb.ResumeWorkflowsDBInput, shardKeys []string) error {
+	return f.record("ResumeWorkflows", []any{input, shardKeys})
 }
 
-func (f *conductorStandIn) ForkWorkflow(_ context.Context, input ConductorForkInput) (string, error) {
-	return input.NewWorkflowID, f.record("ForkWorkflow", input)
+func (f *conductorStandIn) ForkWorkflow(_ context.Context, input ForkWorkflowInput, shardKey string) (string, error) {
+	return input.ForkedWorkflowID, f.record("ForkWorkflow", []any{input, shardKey})
 }
 
-func (f *conductorStandIn) RewindWorkflow(_ context.Context, input ConductorRewindInput) error {
-	return f.record("RewindWorkflow", input)
+func (f *conductorStandIn) RewindWorkflow(_ context.Context, input models.RewindWorkflowInput, shardKey string) error {
+	return f.record("RewindWorkflow", []any{input, shardKey})
 }
 
 func (f *conductorStandIn) Enqueue(_ context.Context, input ConductorEnqueueInput) (string, error) {
@@ -137,12 +137,12 @@ func (f *conductorStandIn) GetEvent(_ context.Context, workflowID, key, shardKey
 	return value, serialization, nil
 }
 
-func (f *conductorStandIn) SetWorkflowAttributes(_ context.Context, input ConductorAttributesInput) error {
-	return f.record("SetWorkflowAttributes", input)
+func (f *conductorStandIn) SetWorkflowAttributes(_ context.Context, input sysdb.SetWorkflowAttributesDBInput, shardKey string) error {
+	return f.record("SetWorkflowAttributes", []any{input, shardKey})
 }
 
-func (f *conductorStandIn) SetWorkflowDelay(_ context.Context, input ConductorDelayInput) error {
-	return f.record("SetWorkflowDelay", input)
+func (f *conductorStandIn) SetWorkflowDelay(_ context.Context, workflowID string, delay time.Duration, delayUntil time.Time, shardKey string) error {
+	return f.record("SetWorkflowDelay", []any{workflowID, delay, delayUntil, shardKey})
 }
 
 // useConductorFactory registers factory for the test, and the previous one again after it.
@@ -235,7 +235,7 @@ func TestConductorClientConfig(t *testing.T) {
 // or return the refusal, and none may reach the missing system database.
 func TestConductorClientEveryMethod(t *testing.T) {
 	fake := &conductorStandIn{
-		listed: func(input ConductorListInput) []WorkflowStatus {
+		listed: func(input sysdb.ListWorkflowsDBInput) []WorkflowStatus {
 			return []WorkflowStatus{{ID: "wf", Status: WorkflowStatusSuccess, Output: encodedJSON(t, "out")}}
 		},
 		event: func(int) (*string, string) { return encodedJSON(t, "value"), "" },
@@ -443,7 +443,7 @@ func TestConductorClientEveryMethod(t *testing.T) {
 func TestConductorClientRequests(t *testing.T) {
 	stored := map[string]WorkflowStatus{}
 	var listedMu sync.Mutex
-	fake := &conductorStandIn{listed: func(input ConductorListInput) []WorkflowStatus {
+	fake := &conductorStandIn{listed: func(input sysdb.ListWorkflowsDBInput) []WorkflowStatus {
 		listedMu.Lock()
 		defer listedMu.Unlock()
 		var out []WorkflowStatus
@@ -525,10 +525,10 @@ func TestConductorClientRequests(t *testing.T) {
 		handle, err := ForkWorkflow[string](client, ForkWorkflowInput{OriginalWorkflowID: "wf", StartStep: 2, QueueName: "q"})
 		require.NoError(t, err)
 		_, request := fake.last()
-		fork := request.(ConductorForkInput)
-		assert.NotEmpty(t, fork.NewWorkflowID)
-		assert.Equal(t, handle.GetWorkflowID(), fork.NewWorkflowID)
-		assert.Equal(t, 2, fork.StartStep)
+		fork := request.([]any)[0].(ForkWorkflowInput)
+		assert.NotEmpty(t, fork.ForkedWorkflowID)
+		assert.Equal(t, handle.GetWorkflowID(), fork.ForkedWorkflowID)
+		assert.Equal(t, uint(2), fork.StartStep)
 		assert.Equal(t, "q", fork.QueueName)
 
 		_, err = ForkWorkflow[string](client, ForkWorkflowInput{OriginalWorkflowID: "wf", Timeout: time.Second})
@@ -541,22 +541,22 @@ func TestConductorClientRequests(t *testing.T) {
 		keyed := BindShardKeys(client, map[string]string{"a": "ka"})
 		require.NoError(t, CancelWorkflows(keyed, []string{"a", "b"}, WithCancelChildren()))
 		_, request := fake.last()
-		assert.Equal(t, ConductorWorkflowsInput{WorkflowIDs: []string{"a", "b"}, ShardKeys: []string{"ka", ""}, Children: true}, request)
+		assert.Equal(t, []any{sysdb.CancelWorkflowsDBInput{WorkflowIDs: []string{"a", "b"}, CancelChildren: true}, []string{"ka", ""}}, request)
 
 		require.NoError(t, DeleteWorkflows(client, []string{"a"}, WithDeleteChildren()))
 		_, request = fake.last()
-		assert.Equal(t, ConductorWorkflowsInput{WorkflowIDs: []string{"a"}, ShardKeys: []string{""}, Children: true}, request)
+		assert.Equal(t, []any{sysdb.DeleteWorkflowsDBInput{WorkflowIDs: []string{"a"}, DeleteChildren: true}, []string{""}}, request)
 
 		handles, err := ResumeWorkflows[string](keyed, []string{"a"}, WithResumeQueue("q"))
 		require.NoError(t, err)
 		require.Len(t, handles, 1)
 		_, request = fake.last()
-		assert.Equal(t, ConductorWorkflowsInput{WorkflowIDs: []string{"a"}, ShardKeys: []string{"ka"}, QueueName: "q"}, request)
+		assert.Equal(t, []any{sysdb.ResumeWorkflowsDBInput{WorkflowIDs: []string{"a"}, QueueName: "q"}, []string{"ka"}}, request)
 
 		_, err = ResumeWorkflow[string](client, "b", WithResumeQueue("q"), WithResumeQueuePartitionKey("p"))
 		require.NoError(t, err)
 		_, request = fake.last()
-		assert.Equal(t, ConductorWorkflowsInput{WorkflowIDs: []string{"b"}, ShardKeys: []string{""}, QueueName: "q", QueuePartitionKey: "p"}, request)
+		assert.Equal(t, []any{sysdb.ResumeWorkflowsDBInput{WorkflowIDs: []string{"b"}, QueueName: "q", QueuePartitionKey: "p"}, []string{""}}, request)
 
 		before := fake.callCount()
 		require.NoError(t, CancelWorkflows(client, nil))
@@ -575,8 +575,8 @@ func TestConductorClientRequests(t *testing.T) {
 		listed, err := ListWorkflows(client, WithFilterWorkflowIDs("listed"))
 		require.NoError(t, err)
 		_, request := fake.last()
-		assert.True(t, request.(ConductorListInput).LoadInput)
-		assert.True(t, request.(ConductorListInput).LoadOutput)
+		assert.True(t, request.(sysdb.ListWorkflowsDBInput).LoadInput)
+		assert.True(t, request.(sysdb.ListWorkflowsDBInput).LoadOutput)
 		require.Len(t, listed, 1)
 		assert.Equal(t, `"in"`, listed[0].Input)
 		assert.Equal(t, `"out"`, listed[0].Output)
@@ -603,7 +603,7 @@ func TestConductorClientRequests(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 42, result)
 		_, request := fake.last()
-		assert.False(t, request.(ConductorListInput).LoadInput, "polling lists without input")
+		assert.False(t, request.(sysdb.ListWorkflowsDBInput).LoadInput, "polling lists without input")
 
 		stepErr := serializeWorkflowError(nil, invalidOptionError("stored failure"), "")
 		setStored(WorkflowStatus{ID: "failed", Status: WorkflowStatusError, Error: errors.New(stepErr)})
@@ -720,13 +720,13 @@ func TestConductorClientRequests(t *testing.T) {
 		assert.Equal(t, before, fake.callCount())
 		require.NoError(t, SetWorkflowAttributes(client, "wf", map[string]any{"a": 1}, WithMergeAttributes()))
 		_, request := fake.last()
-		assert.Equal(t, ConductorAttributesInput{WorkflowID: "wf", Attributes: map[string]any{"a": 1}, Merge: true}, request)
+		assert.Equal(t, []any{sysdb.SetWorkflowAttributesDBInput{WorkflowID: "wf", Attributes: map[string]any{"a": 1}, Merge: true}, ""}, request)
 	})
 
 	t.Run("a delay is sent as given", func(t *testing.T) {
 		require.NoError(t, SetWorkflowDelay(client, "wf", WithDelayDuration(3*time.Second)))
 		_, request := fake.last()
-		assert.Equal(t, ConductorDelayInput{WorkflowID: "wf", Delay: 3 * time.Second}, request)
+		assert.Equal(t, []any{"wf", 3 * time.Second, time.Time{}, ""}, request)
 	})
 }
 
@@ -744,7 +744,7 @@ func TestConductorClientFromWorkflow(t *testing.T) {
 
 func conductorClientFromWorkflow(t *testing.T, serializer Serializer[any]) {
 	serverCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: false, serializer: serializer})
-	fake := &conductorStandIn{listed: func(ConductorListInput) []WorkflowStatus {
+	fake := &conductorStandIn{listed: func(sysdb.ListWorkflowsDBInput) []WorkflowStatus {
 		return []WorkflowStatus{{ID: "remote", Status: WorkflowStatusSuccess}}
 	}}
 	var client Client
@@ -992,7 +992,7 @@ func TestListWorkflowsAsStored(t *testing.T) {
 
 	t.Run("through Conductor", func(t *testing.T) {
 		stored := serializeWorkflowError(nil, invalidOptionError("stored failure"), "")
-		fake := &conductorStandIn{listed: func(ConductorListInput) []WorkflowStatus {
+		fake := &conductorStandIn{listed: func(sysdb.ListWorkflowsDBInput) []WorkflowStatus {
 			return []WorkflowStatus{{ID: "a", Status: WorkflowStatusError, Input: encodedJSON(t, "in"), Error: errors.New(stored)}}
 		}}
 		client := newFakeConductorClient(t, fake)

@@ -5684,7 +5684,7 @@ func (c *dbosContext) CancelWorkflow(_ Client, workflowID string, opts ...Cancel
 		opt(&cwo)
 	}
 	if c.conductorClient != nil {
-		return c.workflowsThroughConductor([]string{workflowID}, ConductorWorkflowsInput{Children: cwo.CancelChildren}, c.conductorClient.CancelWorkflows)
+		return c.cancelThroughConductor([]string{workflowID}, cwo.CancelChildren)
 	}
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && workflowState != nil
@@ -5767,12 +5767,8 @@ func (c *dbosContext) SetWorkflowAttributes(_ Client, workflowID string, attribu
 		if err := checkAttributes(attributes); err != nil {
 			return err
 		}
-		return c.conductorClient.SetWorkflowAttributes(c, ConductorAttributesInput{
-			WorkflowID: workflowID,
-			Attributes: attributes,
-			Merge:      params.Merge,
-			ShardKey:   sysdb.BoundShardKey(c, workflowID),
-		})
+		input := sysdb.SetWorkflowAttributesDBInput{WorkflowID: workflowID, Attributes: attributes, Merge: params.Merge}
+		return c.conductorClient.SetWorkflowAttributes(c, input, sysdb.BoundShardKey(c, workflowID))
 	}
 
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
@@ -5836,7 +5832,7 @@ func (c *dbosContext) CancelWorkflows(_ Client, workflowIDs []string, opts ...Ca
 		opt(&cwo)
 	}
 	if c.conductorClient != nil {
-		return c.workflowsThroughConductor(workflowIDs, ConductorWorkflowsInput{Children: cwo.CancelChildren}, c.conductorClient.CancelWorkflows)
+		return c.cancelThroughConductor(workflowIDs, cwo.CancelChildren)
 	}
 
 	if isWithinWorkflow {
@@ -5976,7 +5972,7 @@ func (c *dbosContext) DeleteWorkflows(_ Client, workflowIDs []string, opts ...De
 		opt(params)
 	}
 	if c.conductorClient != nil {
-		return c.workflowsThroughConductor(workflowIDs, ConductorWorkflowsInput{Children: params.deleteChildren}, c.conductorClient.DeleteWorkflows)
+		return c.deleteThroughConductor(workflowIDs, params.deleteChildren)
 	}
 
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)

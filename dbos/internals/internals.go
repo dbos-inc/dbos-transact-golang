@@ -63,10 +63,14 @@ type (
 
 	// These are internal types, not importable from outside the OSS package
 	// We alias them publicly for the commercial package to use
+	ListWorkflowsInput         = sysdb.ListWorkflowsDBInput
+	CancelWorkflowsInput       = sysdb.CancelWorkflowsDBInput
 	DeleteWorkflowsInput       = sysdb.DeleteWorkflowsDBInput
+	ResumeWorkflowsInput       = sysdb.ResumeWorkflowsDBInput
 	BackfillScheduleInput      = sysdb.BackfillScheduleDBInput
 	GetWorkflowChildrenInput   = sysdb.GetWorkflowChildrenDBInput
 	RewindWorkflowsInput       = sysdb.RewindWorkflowsDBInput
+	RewindWorkflowInput        = models.RewindWorkflowInput // One workflow's rewind, as RewindWorkflow's options set it
 	EnqueueWorkflowsInput      = sysdb.EnqueueWorkflowsDBInput
 	SetWorkflowAttributesInput = sysdb.SetWorkflowAttributesDBInput
 	GetWorkflowStepsInput      = sysdb.GetWorkflowStepsInput
