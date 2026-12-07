@@ -128,6 +128,28 @@ func (j *jsonSerializer[T]) Decode(data *string) (T, error) {
 type gobSerializer struct{}
 
 // NewGobSerializer returns a new gob-based serializer.
+//
+// The SDK registers these types with gob; an application must not register them,
+// or these names, differently:
+//   - *Error as "*dbos.DBOSError"
+//   - *PortableWorkflowError as "*dbos.PortableWorkflowError"
+//   - time.Time as "time.Time"
+//   - ScheduledWorkflowInput as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.ScheduledWorkflowInput"
+//   - WorkflowStatus as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.WorkflowStatus"
+//   - []WorkflowStatus as "[]models.WorkflowStatus"
+//   - *WorkflowSchedule as "*models.WorkflowSchedule"
+//   - []WorkflowSchedule as "[]models.WorkflowSchedule"
+//   - VersionInfo as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.VersionInfo"
+//   - []VersionInfo as "[]sysdb.VersionInfo"
+//   - ApplicationRowCounts as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts"
+//   - []WorkflowAggregateRow as "[]sysdb.WorkflowAggregateRow"
+//   - []StepAggregateRow as "[]sysdb.StepAggregateRow"
+//   - map[string]any as "map[string]interface {}"
+//   - []any as "[]interface {}"
+//   - internal types, under "*sysdb.DebounceResult", "*dbos.plainError" and "dbos.jsonRecord"
+//
+// Plain gob drops a pointer to a zero value: a WorkflowStatus's ConfigName pointing to "" replays as nil,
+// and so does a zero in aggregate rows nested in a listed workflow's input or output, where a NULL group fails to encode.
 func NewGobSerializer() Serializer[any] {
 	return &gobSerializer{}
 }

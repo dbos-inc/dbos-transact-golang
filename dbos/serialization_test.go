@@ -8,8 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -3613,6 +3620,79 @@ func requireSameTime(t *testing.T, want, got time.Time) {
 	_, wantOffset := want.Zone()
 	_, gotOffset := got.Zone()
 	require.Equal(t, wantOffset, gotOffset)
+}
+
+func TestTheSDKsGobRegistrations(t *testing.T) {
+	registered := []struct {
+		call  string
+		name  string
+		value any
+	}{
+		{`gob.RegisterName("*dbos.DBOSError", &Error{})`, "*dbos.DBOSError", &Error{}},
+		{`gob.Register(&PortableWorkflowError{})`, "*dbos.PortableWorkflowError", &PortableWorkflowError{}},
+		{`gob.Register(time.Time{})`, "time.Time", time.Time{}},
+		{`gob.Register(ScheduledWorkflowInput{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.ScheduledWorkflowInput", ScheduledWorkflowInput{}},
+		{`gob.Register(&sysdb.DebounceResult{})`, "*sysdb.DebounceResult", &sysdb.DebounceResult{}},
+		{`gob.RegisterName("*dbos.plainError", &plainError{})`, "*dbos.plainError", &plainError{}},
+		{`gob.RegisterName("dbos.jsonRecord", jsonRecord{})`, "dbos.jsonRecord", jsonRecord{}},
+		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.WorkflowStatus", WorkflowStatus{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.WorkflowStatus", WorkflowStatus{}},
+		{`gob.RegisterName("[]models.WorkflowStatus", []WorkflowStatus{})`, "[]models.WorkflowStatus", []WorkflowStatus{}},
+		{`gob.RegisterName("*models.WorkflowSchedule", &WorkflowSchedule{})`, "*models.WorkflowSchedule", &WorkflowSchedule{}},
+		{`gob.RegisterName("[]models.WorkflowSchedule", []WorkflowSchedule{})`, "[]models.WorkflowSchedule", []WorkflowSchedule{}},
+		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.VersionInfo", VersionInfo{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.VersionInfo", VersionInfo{}},
+		{`gob.RegisterName("[]sysdb.VersionInfo", []VersionInfo{})`, "[]sysdb.VersionInfo", []VersionInfo{}},
+		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", ApplicationRowCounts{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", ApplicationRowCounts{}},
+		{`gob.RegisterName("[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{})`, "[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{}},
+		{`gob.RegisterName("[]sysdb.StepAggregateRow", []StepAggregateRow{})`, "[]sysdb.StepAggregateRow", []StepAggregateRow{}},
+		{`gob.RegisterName("map[string]interface {}", map[string]any{})`, "map[string]interface {}", map[string]any{}},
+		{`gob.RegisterName("[]interface {}", []any{})`, "[]interface {}", []any{}},
+	}
+
+	t.Run("each type is registered under its name", func(t *testing.T) {
+		// gob sends an interface value under the name its type was registered with.
+		for _, r := range registered {
+			var buf bytes.Buffer
+			value := r.value
+			require.NoError(t, gob.NewEncoder(&buf).Encode(&value), r.name)
+			assert.Contains(t, buf.String(), r.name)
+		}
+	})
+
+	t.Run("the SDK registers nothing else", func(t *testing.T) {
+		var want, got []string
+		for _, r := range registered {
+			want = append(want, r.call)
+		}
+		fset := token.NewFileSet()
+		err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return err
+			}
+			src, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			file, err := parser.ParseFile(fset, path, src, 0)
+			if err != nil {
+				return err
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+					if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "gob" && strings.HasPrefix(sel.Sel.Name, "Register") {
+						got = append(got, string(src[fset.Position(call.Pos()).Offset:fset.Position(call.End()).Offset]))
+					}
+				}
+				return true
+			})
+			return nil
+		})
+		require.NoError(t, err)
+		assert.ElementsMatch(t, want, got)
+	})
 }
 
 func TestGobSerializerPublicRecordsOutsideTheWrapper(t *testing.T) {
