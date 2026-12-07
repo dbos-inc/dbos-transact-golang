@@ -69,7 +69,6 @@ type (
 	RewindWorkflowsInput       = sysdb.RewindWorkflowsDBInput
 	EnqueueWorkflowsInput      = sysdb.EnqueueWorkflowsDBInput
 	SetWorkflowAttributesInput = sysdb.SetWorkflowAttributesDBInput
-	ListWorkflowsInput         = sysdb.ListWorkflowsDBInput
 	GetWorkflowStepsInput      = sysdb.GetWorkflowStepsInput
 	StepRow                    = sysdb.StepRow
 	WorkflowSendInput          = sysdb.WorkflowSendInput
@@ -86,6 +85,11 @@ type (
 	ShardingBackendFactory = sysdb.ShardingBackendFactory
 	HeldLock               = sysdb.HeldLock // A lock its holder renews in place and releases
 )
+
+// WithSkipSerialization lists each workflow's input, output and error as stored, not decoded.
+func WithSkipSerialization() dbos.ListWorkflowsOption {
+	return func(input *models.ListWorkflowsInput) { input.SkipSerialization = true }
+}
 
 // GlobalShardKey is the shard key of every row in a global table: queues, schedules,
 // application versions, and the migration version row.

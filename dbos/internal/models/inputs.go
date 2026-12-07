@@ -37,6 +37,8 @@ type ListWorkflowsInput struct {
 	IsDebounced      *bool
 	ShardKeys        []string
 	ParentShardKeys  []string
+
+	SkipSerialization bool // Input, output and error as stored, not decoded
 }
 
 // Docs for the exported option and input types below live on their public

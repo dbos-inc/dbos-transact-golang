@@ -6879,6 +6879,9 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 		ParentShardKeys:    params.ParentShardKeys,
 	}
 
+	decodeInput := params.LoadInput && !params.SkipSerialization
+	decodeOutput := params.LoadOutput && !params.SkipSerialization
+
 	// Call the context method to list workflows
 	var workflows []WorkflowStatus
 	var err error
@@ -6895,7 +6898,7 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 			if err != nil {
 				return nil, err
 			}
-			if err := c.decodeWorkflowsInputOutput(listed, params.LoadInput, params.LoadOutput); err != nil {
+			if err := c.decodeWorkflowsInputOutput(listed, decodeInput, decodeOutput); err != nil {
 				return nil, err
 			}
 			return listed, nil
@@ -6914,7 +6917,7 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 	}
 
 	// Deserialize Input and Output fields if they were loaded
-	if err := c.decodeWorkflowsInputOutput(workflows, params.LoadInput, params.LoadOutput); err != nil {
+	if err := c.decodeWorkflowsInputOutput(workflows, decodeInput, decodeOutput); err != nil {
 		return nil, err
 	}
 
