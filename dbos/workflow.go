@@ -5681,7 +5681,8 @@ func (c *dbosContext) CancelWorkflow(_ Client, workflowID string, opts ...Cancel
 	return nil
 }
 
-// CancelWorkflow cancels a running or enqueued workflow by setting its status to CANCELLED and removing it from the queue.
+// CancelWorkflow cancels a running or enqueued workflow by setting its status to CANCELLED.
+// It keeps its queue and partition key, which a later ResumeWorkflow puts it back on.
 // Once cancelled, the workflow will stop executing at the start of the next step. Executing steps will not be interrupted.
 //
 // Parameters:
@@ -5803,9 +5804,9 @@ func (c *dbosContext) CancelWorkflows(_ Client, workflowIDs []string, opts ...Ca
 
 // CancelWorkflows cancels multiple workflows. With WithCancelChildren, it also cancels all their descendants.
 // Each workflow that exists and is not already in a terminal state (SUCCESS, ERROR, CANCELLED)
-// is moved to CANCELLED and removed from its queue. Missing or already-terminal IDs are silently
-// skipped. Unlike the singular CancelWorkflow, this function does not return
-// ErrorCodeNonExistentWorkflow when some IDs are missing.
+// is moved to CANCELLED, keeping its queue and partition key for a later resume. Missing or
+// already-terminal IDs are silently skipped. Unlike the singular CancelWorkflow, this function
+// does not return ErrorCodeNonExistentWorkflow when some IDs are missing.
 //
 // Example:
 //

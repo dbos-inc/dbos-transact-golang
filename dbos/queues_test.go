@@ -446,7 +446,7 @@ func TestWorkflowQueues(t *testing.T) {
 			setWorkflowStatusPending(t, dbosCtx, workflowID)
 		}
 
-		// Next recover should clear the queue assignment, no error should be returned
+		// The next recovery exhausts the attempts, no error should be returned
 		recoveredHandles, err := recoverPendingWorkflows(dbosCtx.(*dbosContext), []string{"local"})
 		require.NoError(t, err, "expected no error when recovering pending workflows")
 		require.Len(t, recoveredHandles, 1, "expected 1 recovered handle")
@@ -457,8 +457,12 @@ func TestWorkflowQueues(t *testing.T) {
 			status, err := recoveredHandles[0].GetStatus()
 			return err == nil && status.Status == WorkflowStatusMaxRecoveryAttemptsExceeded
 		}, 10*time.Second, 100*time.Millisecond, "expected workflow status to become MAX_RECOVERY_ATTEMPTS_EXCEEDED")
+		// Dead-lettering keeps the workflow's queue.
+		deadLettered, err := recoveredHandles[0].GetStatus()
+		require.NoError(t, err, "failed to get status of the dead-lettered workflow")
+		assert.Equal(t, dlqEnqueueQueue.GetName(), deadLettered.QueueName, "expected the dead-lettered workflow to keep its queue")
 
-		// Resume the workflow (clears DLQ status), wait for result, then verify it completes with SUCCESS
+		// Resume the workflow (clears DLQ status) back onto its queue, wait for result, then verify it completes with SUCCESS
 		resumedHandle, err := ResumeWorkflow[string](dbosCtx, workflowID)
 		require.NoError(t, err, "failed to resume workflow")
 		resumedResult, err := resumedHandle.GetResult()

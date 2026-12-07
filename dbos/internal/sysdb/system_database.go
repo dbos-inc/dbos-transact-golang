@@ -2771,7 +2771,7 @@ func (s *SysDB) cancelWorkflowIDs(ctx context.Context, tx Tx, workflowIDs []stri
 	if !s.dialect.SupportsDataModifyingCTE() {
 		updateQuery := s.RenderSQL(`UPDATE %sworkflow_status
 			SET status = $1, updated_at = %s, completed_at = %s, started_at_epoch_ms = NULL,
-			    queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
+			    deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
 			WHERE %s AND status NOT IN ($3, $4, $5)%s`, schemaPrefix, nowMs, nowMs, anyClause, ownerClause)
 		selectAnyClause := dialectAnyClause(s.dialect, "workflow_uuid", 1)
 		selectQuery := s.RenderSQL(`SELECT workflow_uuid FROM %sworkflow_status WHERE %s`, schemaPrefix, selectAnyClause)
@@ -2814,7 +2814,7 @@ func (s *SysDB) cancelWorkflowIDs(ctx context.Context, tx Tx, workflowIDs []stri
 		), updated AS (
 			UPDATE %sworkflow_status
 			SET status = $1, updated_at = %s, completed_at = %s, started_at_epoch_ms = NULL,
-			    queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
+			    deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
 			WHERE %s AND status NOT IN ($3, $4, $5)%s
 			RETURNING workflow_uuid
 		)
@@ -2826,7 +2826,7 @@ func (s *SysDB) cancelWorkflowIDs(ctx context.Context, tx Tx, workflowIDs []stri
 		), updated AS (
 			UPDATE %sworkflow_status
 			SET status = $1, updated_at = %s, completed_at = %s, started_at_epoch_ms = NULL,
-			    queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
+			    deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
 			WHERE %s AND status NOT IN ($3, $4, $5)%s
 			RETURNING workflow_uuid, result_waiter_ids
 		)
@@ -6192,7 +6192,7 @@ func (s *SysDB) CancelTimedOutWorkflows(ctx context.Context, input CancelTimedOu
 	// Status literals: bound parameters would stop a generic plan from proving idx_workflow_status_deadline_v2's predicate.
 	query := s.RenderSQL(`UPDATE %sworkflow_status
 		SET status = $1, updated_at = `+nowMs+`, completed_at = `+nowMs+`,
-		    started_at_epoch_ms = NULL, queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
+		    started_at_epoch_ms = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
 		WHERE workflow_uuid IN (
 		    SELECT workflow_uuid FROM %sworkflow_status
 		    WHERE status IN ('`+string(models.WorkflowStatusEnqueued)+`', '`+string(models.WorkflowStatusPending)+`', '`+string(models.WorkflowStatusDelayed)+`', '`+string(models.WorkflowStatusSuspended)+`')
@@ -6272,7 +6272,7 @@ func (s *SysDB) cancelTimedOutShardedWorkflows(ctx context.Context, input Cancel
 	}
 	cancelQuery := s.RenderSQL(`UPDATE %sworkflow_status
 		SET status = $1, updated_at = $2, completed_at = $2,
-		    started_at_epoch_ms = NULL, queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
+		    started_at_epoch_ms = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
 		WHERE shard_key = $3 AND workflow_uuid = ANY($4)
 		  AND status IN `+active+` AND workflow_deadline_epoch_ms <= $2
 		RETURNING workflow_uuid`, s.dialect.SchemaPrefix(s.schema))
@@ -6784,7 +6784,7 @@ func (s *SysDB) dequeueWorkflows(ctx context.Context, input DequeueWorkflowsInpu
 	return claimedIDs, false, nil
 }
 
-// DeadLetterWorkflows moves claimed workflows that exhausted their attempts off the queue.
+// DeadLetterWorkflows dead-letters claimed workflows that exhausted their attempts, keeping their queue.
 // Guarded on PENDING like every other claim-owning write, and on the attempt count the
 // decision was read from, so a row someone else already moved on, or resume gave a fresh
 // budget, is left alone.
@@ -6808,7 +6808,7 @@ func (s *SysDB) DeadLetterWorkflows(ctx context.Context, workflowIDs []string, m
 		minAttempts,
 	}
 	query := s.RenderSQL(`UPDATE %sworkflow_status
-		SET status = $1, deduplication_id = NULL, started_at_epoch_ms = NULL, queue_name = NULL, owner_xid = NULL,
+		SET status = $1, deduplication_id = NULL, started_at_epoch_ms = NULL, owner_xid = NULL,
 		    updated_at = `+nowMs+`, completed_at = `+nowMs+`
 		WHERE `+dialectAnyClause(s.dialect, "workflow_uuid", 2)+` AND status = $3 AND recovery_attempts >= $4`+andKey(key, &args), s.dialect.SchemaPrefix(s.schema))
 	if s.wakesResultWaiters() {

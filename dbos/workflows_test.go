@@ -4956,7 +4956,6 @@ func TestCancelWorkflows(t *testing.T) {
 			status, err := handle.GetStatus()
 			require.NoError(t, err, "failed to get status for workflow %s", id)
 			assert.Equal(t, WorkflowStatusCancelled, status.Status, "workflow %s should be CANCELLED", id)
-			assert.Empty(t, status.QueueName, "workflow %s queue should be cleared", id)
 		}
 	})
 
@@ -5424,7 +5423,7 @@ func TestResumeWorkflows(t *testing.T) {
 	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
 
 	// Queues for the queue-keeping subtests: a busy queue, a busy partition, and a
-	// partitioned queue whose workflows wait out a delay unless resumed.
+	// partitioned queue whose workflows are cancelled before their delay ends.
 	ownQueue, err := RegisterQueue(dbosCtx, "resume-own-queue",
 		WithGlobalConcurrency(1), WithQueueBasePollingInterval(50*time.Millisecond))
 	require.NoError(t, err, "failed to register queue")
@@ -5450,6 +5449,15 @@ func TestResumeWorkflows(t *testing.T) {
 		return x, nil
 	}
 	RegisterWorkflow(dbosCtx, echoWorkflow)
+	delayedChildParent := func(ctx Context, _ string) (string, error) {
+		child, err := RunWorkflow(ctx, echoWorkflow, 0, WithQueue(keepQueue),
+			WithQueuePartitionKey("p0"), WithPriority(3), WithDelay(time.Hour))
+		if err != nil {
+			return "", err
+		}
+		return child.GetWorkflowID(), nil
+	}
+	RegisterWorkflow(dbosCtx, delayedChildParent)
 
 	err = Launch(dbosCtx)
 	require.NoError(t, err, "failed to launch DBOS instance")
@@ -5468,8 +5476,8 @@ func TestResumeWorkflows(t *testing.T) {
 		require.Len(t, workflows, 1)
 		require.Equal(t, status, workflows[0].Status, workflowID)
 	}
-	// Delayed workflows on the partitioned queue, which only a resume runs before the delay.
-	delayedOnKeepQueue := func(t *testing.T, n int) []string {
+	// Delayed workflows on the partitioned queue, cancelled before they run.
+	cancelledOnKeepQueue := func(t *testing.T, n int) []string {
 		t.Helper()
 		ids := make([]string, n)
 		for i := range ids {
@@ -5478,6 +5486,10 @@ func TestResumeWorkflows(t *testing.T) {
 			require.NoError(t, err)
 			ids[i] = h.GetWorkflowID()
 			requireStatus(t, ids[i], WorkflowStatusDelayed)
+		}
+		require.NoError(t, CancelWorkflows(dbosCtx, ids))
+		for _, id := range ids {
+			requireStatus(t, id, WorkflowStatusCancelled)
 		}
 		return ids
 	}
@@ -5691,22 +5703,30 @@ func TestResumeWorkflows(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	t.Run("ResumeChangesOnlyWhatIsGiven", func(t *testing.T) {
+	t.Run("ManagementKeepsQueue", func(t *testing.T) {
 		client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: databaseURL})
 		require.NoError(t, err)
 		t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
 
-		// A plain resume puts it back where it was.
-		ids := delayedOnKeepQueue(t, 1)
-		handle, err := ResumeWorkflow[int](dbosCtx, ids[0])
+		// Cancelling children keeps their queue, partition key, and priority.
+		parent, err := RunWorkflow(dbosCtx, delayedChildParent, "")
 		require.NoError(t, err)
-		require.Equal(t, [3]any{keepQueue.GetName(), "p0", 3}, queueColumns(t, ids[0]))
+		childID, err := parent.GetResult()
+		require.NoError(t, err)
+		require.NoError(t, CancelWorkflow(dbosCtx, parent.GetWorkflowID(), WithCancelChildren()))
+		requireStatus(t, childID, WorkflowStatusCancelled)
+		require.Equal(t, [3]any{keepQueue.GetName(), "p0", 3}, queueColumns(t, childID))
+
+		// A plain resume puts it back where it was.
+		handle, err := ResumeWorkflow[int](dbosCtx, childID)
+		require.NoError(t, err)
+		require.Equal(t, [3]any{keepQueue.GetName(), "p0", 3}, queueColumns(t, childID))
 		result, err := handle.GetResult(WithHandleTimeout(30 * time.Second))
 		require.NoError(t, err)
 		require.Equal(t, 0, result)
 
 		// Each resume variant changes only the partition key. Columns are checked before
-		// each result, so a regression fails instead of hanging on a delayed workflow.
+		// each result, so a regression fails instead of hanging on a stuck partition.
 		each := func(ctx Client) func([]string, string) ([]WorkflowHandle[int], error) {
 			return func(ids []string, key string) ([]WorkflowHandle[int], error) {
 				handles := make([]WorkflowHandle[int], 0, len(ids))
@@ -5729,7 +5749,7 @@ func TestResumeWorkflows(t *testing.T) {
 			each(client), bulk(client), each(dbosCtx), bulk(dbosCtx),
 		}
 		for n, resume := range variants {
-			ids := delayedOnKeepQueue(t, 2)
+			ids := cancelledOnKeepQueue(t, 2)
 			key := fmt.Sprintf("k%d", n)
 			handles, err := resume(ids, key)
 			require.NoError(t, err)
@@ -5748,7 +5768,7 @@ func TestResumeWorkflows(t *testing.T) {
 
 		// A queue name changes only the queue; naming its own partitioned queue keeps the key.
 		for _, queue := range []Queue{keepQueue, otherQueue} {
-			ids := delayedOnKeepQueue(t, 1)
+			ids := cancelledOnKeepQueue(t, 1)
 			handle, err := ResumeWorkflow[int](dbosCtx, ids[0], WithResumeQueue(queue.GetName()))
 			require.NoError(t, err)
 			require.Equal(t, [3]any{queue.GetName(), "p0", 3}, queueColumns(t, ids[0]))
@@ -5758,10 +5778,29 @@ func TestResumeWorkflows(t *testing.T) {
 		}
 
 		// A queue and a key given together both change.
-		ids = delayedOnKeepQueue(t, 1)
+		ids := cancelledOnKeepQueue(t, 1)
 		handle, err = ResumeWorkflow[int](dbosCtx, ids[0], WithResumeQueue(ownPartitionedQueue.GetName()), WithResumeQueuePartitionKey("both"))
 		require.NoError(t, err)
 		require.Equal(t, [3]any{ownPartitionedQueue.GetName(), "both", 3}, queueColumns(t, ids[0]))
+		result, err = handle.GetResult(WithHandleTimeout(30 * time.Second))
+		require.NoError(t, err)
+		require.Equal(t, 0, result)
+
+		// The timeout sweep's cancel keeps the queue too. The background sweep may get there first.
+		timedOut, err := RunWorkflow(dbosCtx, echoWorkflow, 0, WithQueue(keepQueue),
+			WithQueuePartitionKey("p0"), WithPriority(3), WithDelay(time.Hour))
+		require.NoError(t, err)
+		expire := sysDB.Dialect().RewriteQuery(fmt.Sprintf(`UPDATE %sworkflow_status SET workflow_deadline_epoch_ms = 1 WHERE workflow_uuid = $1`,
+			sysDB.Dialect().SchemaPrefix(sysDB.Schema())))
+		_, err = sysDB.Pool().Exec(context.Background(), expire, timedOut.GetWorkflowID())
+		require.NoError(t, err)
+		_, err = sysDB.CancelTimedOutWorkflows(context.Background(), sysdb.CancelTimedOutWorkflowsDBInput{Limit: 100})
+		require.NoError(t, err)
+		requireStatus(t, timedOut.GetWorkflowID(), WorkflowStatusCancelled)
+		require.Equal(t, [3]any{keepQueue.GetName(), "p0", 3}, queueColumns(t, timedOut.GetWorkflowID()))
+		handle, err = ResumeWorkflow[int](dbosCtx, timedOut.GetWorkflowID())
+		require.NoError(t, err)
+		require.Equal(t, [3]any{keepQueue.GetName(), "p0", 3}, queueColumns(t, timedOut.GetWorkflowID()))
 		result, err = handle.GetResult(WithHandleTimeout(30 * time.Second))
 		require.NoError(t, err)
 		require.Equal(t, 0, result)
