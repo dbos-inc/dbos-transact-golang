@@ -235,13 +235,8 @@ func prepareResultSuspend(ctx Context, options *getResultOptions) (*dbosContext,
 // A Context not launched yet does not load input and outputs; a Client does.
 func (h *baseWorkflowHandle) GetStatus() (WorkflowStatus, error) {
 	c := h.dbosContext.(*dbosContext)
-	loadInput := false
-	loadOutput := false
-	if c.launched.Load() || c.config.isClient {
-		loadInput = true
-		loadOutput = true
-	}
-	input := sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{h.workflowID}, LoadInput: loadInput, LoadOutput: loadOutput}
+	load := c.launched.Load() || c.config.isClient
+	input := sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{h.workflowID}, LoadInput: load, LoadOutput: load}
 	if host, client := c.boundWorkflow(); host != nil {
 		// Record the stored row; decode it, and wrap an error, as a direct call on the client does.
 		stored, err := clientStep(host, "getStatus", func() (storedWorkflow, error) {
@@ -257,68 +252,42 @@ func (h *baseWorkflowHandle) GetStatus() (WorkflowStatus, error) {
 		if err != nil {
 			return WorkflowStatus{}, retrieveError("failed to get workflow status", err)
 		}
-		statuses, err := c.decodeStoredWorkflows([]storedWorkflow{stored}, loadInput, loadOutput)
+		statuses, err := c.decodeStoredWorkflows([]storedWorkflow{stored}, load, load)
 		if err != nil {
 			return WorkflowStatus{}, fmt.Errorf("failed to get workflow status: %w", err)
 		}
 		return statuses[0], nil
 	}
-	if c.conductorClient != nil {
-		statuses, err := c.listStoredWorkflows(c, input)
-		if err == nil {
-			err = c.decodeWorkflowsInputOutput(statuses, loadInput, loadOutput)
-		}
+	// Lists from this context's own source: Conductor for a Conductor-mode client, else its system database.
+	list := func(ctx context.Context) ([]WorkflowStatus, error) {
+		statuses, err := c.listStoredWorkflows(ctx, input)
 		if err != nil {
-			return WorkflowStatus{}, fmt.Errorf("failed to get workflow status: %w", err)
+			return nil, err
 		}
-		if len(statuses) == 0 {
-			return WorkflowStatus{}, models.NewNonExistentWorkflowError(h.workflowID)
+		if err := c.decodeWorkflowsInputOutput(statuses, load, load); err != nil {
+			return nil, err
 		}
-		return statuses[0], nil
+		return statuses, nil
 	}
-	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
-	isWithinWorkflow := ok && workflowState != nil
-	var workflowStatuses []WorkflowStatus
+
+	var statuses []WorkflowStatus
 	var err error
-	if isWithinWorkflow {
+	state, _ := c.Value(workflowStateKey).(*workflowState)
+	if state != nil && c.conductorClient == nil {
 		// Decode inside the step so the checkpoint records decoded values: a
 		// recovery replay returns the recorded output as-is, and the raw
 		// encoded *string columns do not survive checkpoint serialization.
-		workflowStatuses, err = RunAsStep(c, func(ctx context.Context) ([]WorkflowStatus, error) {
-			statuses, err := sysdb.RetryWithResult(ctx, func() ([]WorkflowStatus, error) {
-				return c.systemDB.ListWorkflows(ctx, sysdb.ListWorkflowsDBInput{
-					WorkflowIDs: []string{h.workflowID},
-					LoadInput:   loadInput,
-					LoadOutput:  loadOutput,
-				})
-			}, sysdb.WithRetrierLogger(c.logger))
-			if err != nil {
-				return nil, err
-			}
-			if err := c.decodeWorkflowsInputOutput(statuses, loadInput, loadOutput); err != nil {
-				return nil, err
-			}
-			return statuses, nil
-		}, WithStepName("DBOS.getStatus"))
+		statuses, err = RunAsStep(c, list, WithStepName("DBOS.getStatus"))
 	} else {
-		workflowStatuses, err = sysdb.RetryWithResult(c, func() ([]WorkflowStatus, error) {
-			return c.systemDB.ListWorkflows(c, sysdb.ListWorkflowsDBInput{
-				WorkflowIDs: []string{h.workflowID},
-				LoadInput:   loadInput,
-				LoadOutput:  loadOutput,
-			})
-		})
-		if err == nil {
-			err = c.decodeWorkflowsInputOutput(workflowStatuses, loadInput, loadOutput)
-		}
+		statuses, err = list(c)
 	}
 	if err != nil {
 		return WorkflowStatus{}, fmt.Errorf("failed to get workflow status: %w", err)
 	}
-	if len(workflowStatuses) == 0 {
+	if len(statuses) == 0 {
 		return WorkflowStatus{}, models.NewNonExistentWorkflowError(h.workflowID)
 	}
-	return workflowStatuses[0], nil
+	return statuses[0], nil
 }
 
 func (h *baseWorkflowHandle) GetWorkflowID() string {
@@ -6940,8 +6909,9 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 		}
 		return c.decodeStoredWorkflows(stored, decodeInput, decodeOutput)
 	}
-	if c.conductorClient != nil {
-		workflows, err := c.listStoredWorkflows(c, dbInput)
+	// Lists from this context's own source: Conductor for a Conductor-mode client, else its system database.
+	list := func(ctx context.Context) ([]WorkflowStatus, error) {
+		workflows, err := c.listStoredWorkflows(ctx, dbInput)
 		if err != nil {
 			return nil, err
 		}
@@ -6951,12 +6921,11 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 		return workflows, nil
 	}
 
-	// Call the context method to list workflows
-	var workflows []WorkflowStatus
-	var err error
-	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
-	isWithinWorkflow := ok && workflowState != nil
-	if isWithinWorkflow && params.SkipSerialization {
+	state, _ := c.Value(workflowStateKey).(*workflowState)
+	if state == nil || c.conductorClient != nil {
+		return list(c)
+	}
+	if params.SkipSerialization {
 		// Record the stored rows, which a listing's own record does not carry through every serializer.
 		stored, err := RunAsStep(c, func(ctx context.Context) ([]storedWorkflow, error) {
 			listed, err := c.listStoredWorkflows(ctx, dbInput)
@@ -6967,40 +6936,13 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 		}
 		return c.decodeStoredWorkflows(stored, false, false)
 	}
-	if isWithinWorkflow {
-		// Decode inside the step so the checkpoint records decoded values: a
-		// recovery replay returns the recorded output as-is, and the raw
-		// encoded *string columns do not survive checkpoint serialization.
-		workflows, err = RunAsStep(c, func(ctx context.Context) ([]WorkflowStatus, error) {
-			listed, err := sysdb.RetryWithResult(ctx, func() ([]WorkflowStatus, error) {
-				return c.systemDB.ListWorkflows(ctx, dbInput)
-			}, sysdb.WithRetrierLogger(c.logger))
-			if err != nil {
-				return nil, err
-			}
-			if err := c.decodeWorkflowsInputOutput(listed, decodeInput, decodeOutput); err != nil {
-				return nil, err
-			}
-			return listed, nil
-		}, WithStepName("DBOS.listWorkflows"))
-		if err != nil {
-			return nil, err
-		}
-		return workflows, nil
-	}
-
-	workflows, err = sysdb.RetryWithResult(c, func() ([]WorkflowStatus, error) {
-		return c.systemDB.ListWorkflows(c, dbInput)
-	}, sysdb.WithRetrierLogger(c.logger))
+	// Decode inside the step so the checkpoint records decoded values: a
+	// recovery replay returns the recorded output as-is, and the raw
+	// encoded *string columns do not survive checkpoint serialization.
+	workflows, err := RunAsStep(c, list, WithStepName("DBOS.listWorkflows"))
 	if err != nil {
 		return nil, err
 	}
-
-	// Deserialize Input and Output fields if they were loaded
-	if err := c.decodeWorkflowsInputOutput(workflows, decodeInput, decodeOutput); err != nil {
-		return nil, err
-	}
-
 	return workflows, nil
 }
 
