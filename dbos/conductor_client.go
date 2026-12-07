@@ -445,22 +445,33 @@ func (c *dbosContext) resumeThroughConductor(workflowIDs []string, queueName, qu
 		return handles, nil
 	}
 	listed, err := c.listThroughConductor(c, sysdb.ListWorkflowsDBInput{WorkflowIDs: workflowIDs})
-	if err != nil || len(listed) == 0 {
-		return handles, err
+	if err != nil {
+		return nil, err
 	}
 	exists := make(map[string]bool, len(listed))
 	for _, workflow := range listed {
 		exists[workflow.ID] = true
 	}
-	keys := c.conductorShardKeys(workflowIDs)
-	input := sysdb.ResumeWorkflowsDBInput{WorkflowIDs: workflowIDs, QueueName: queueName, QueuePartitionKey: queuePartitionKey}
-	if err := c.conductorClient.ResumeWorkflows(c, input, keys); err != nil {
-		return nil, err
-	}
-	for i, id := range workflowIDs {
-		if exists[id] {
-			handles = append(handles, newWorkflowPollingHandle[any](c, id, keys[i]))
+	if len(listed) > 0 {
+		keys := c.conductorShardKeys(workflowIDs)
+		input := sysdb.ResumeWorkflowsDBInput{WorkflowIDs: workflowIDs, QueueName: queueName, QueuePartitionKey: queuePartitionKey}
+		if err := c.conductorClient.ResumeWorkflows(c, input, keys); err != nil {
+			return nil, err
 		}
+		for i, id := range workflowIDs {
+			if exists[id] {
+				handles = append(handles, newWorkflowPollingHandle[any](c, id, keys[i]))
+			}
+		}
+	}
+	if len(handles) < len(workflowIDs) {
+		var missing []string
+		for _, id := range workflowIDs {
+			if !exists[id] {
+				missing = append(missing, id)
+			}
+		}
+		c.logger.Warn("Some workflows were not resumed: they do not exist", "workflow_ids", missing)
 	}
 	return handles, nil
 }
