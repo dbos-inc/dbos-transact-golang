@@ -178,3 +178,12 @@ type SetWorkflowAttributesInput struct {
 }
 
 type SetWorkflowAttributesOption func(*SetWorkflowAttributesInput)
+
+// EnqueueSerializedInput is an enqueue whose input arrives already serialized.
+type EnqueueSerializedInput struct {
+	Input            *string
+	Serialization    string
+	ParentWorkflowID string
+	ParentShardKey   string
+	CreatorXID       string // Empty draws a fresh one
+}

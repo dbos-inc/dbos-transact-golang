@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -276,6 +277,22 @@ func (c *dbosContext) ResolveWorkflowName(workflowFn any) (string, error) {
 		return "", models.NewInvalidOptionError(err.Error())
 	}
 	return name, nil
+}
+
+// EnqueueSerialized enqueues as Enqueue does, the input already serialized, and returns the enqueued ID.
+func (c *dbosContext) EnqueueSerialized(queueName, workflowName string, input models.EnqueueSerializedInput, opts ...EnqueueOption) (string, error) {
+	opts = append(slices.Clone(opts), func(o *enqueueOptions) { o.serialized = &input })
+	handle, err := c.Enqueue(c, queueName, workflowName, nil, opts...)
+	if err != nil {
+		return "", err
+	}
+	return handle.GetWorkflowID(), nil
+}
+
+// CheckSerialization errors unless this application can read values stored in serialization.
+func (c *dbosContext) CheckSerialization(serialization string) error {
+	_, err := resolveDecoder[any](serialization, getCustomSerializerFromCtx(c))
+	return err
 }
 
 func (c *dbosContext) DecodeStoredValue(value, serialization string) (any, error) {

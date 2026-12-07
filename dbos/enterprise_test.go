@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
+	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -223,4 +225,124 @@ func TestEnterpriseRuntimeReportsTheBackgroundJobsLock(t *testing.T) {
 
 	require.NoError(t, Shutdown(ctx, 10*time.Second))
 	assert.False(t, c.HoldsBackgroundJobsLock())
+}
+
+// EnqueueSerialized enqueues as Enqueue does, with the input and parent a client sent.
+func TestEnterpriseEnqueueSerialized(t *testing.T) {
+	ctx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	echo := func(_ Context, in string) (string, error) { return "echo-" + in, nil }
+	RegisterWorkflow(ctx, echo, WithWorkflowName("serialized-echo"))
+	_, err := RegisterQueue(ctx, "serialized-queue")
+	require.NoError(t, err)
+	require.NoError(t, Launch(ctx))
+	c := ctx.(*dbosContext)
+
+	portable, err := c.EncodeWorkflowInput("hello", PortableSerializerName)
+	require.NoError(t, err)
+	native, err := newJSONSerializer[any]().Encode("hello")
+	require.NoError(t, err)
+	status := func(t *testing.T, workflowID string) WorkflowStatus {
+		t.Helper()
+		listed, err := ListWorkflows(ctx, WithFilterWorkflowIDs(workflowID), WithFilterLoadInput(false))
+		require.NoError(t, err)
+		require.Len(t, listed, 1)
+		return listed[0]
+	}
+
+	t.Run("StoresTheInputAsGiven", func(t *testing.T) {
+		// Enqueue would store this workflow's input natively; the client chose portable.
+		id, err := c.EnqueueSerialized("serialized-queue", "serialized-echo",
+			models.EnqueueSerializedInput{Input: portable, Serialization: PortableSerializerName},
+			WithEnqueueWorkflowID("as-given"))
+		require.NoError(t, err)
+		assert.Equal(t, "as-given", id)
+		result, err := RetrieveWorkflow[string](ctx, id)
+		require.NoError(t, err)
+		out, err := result.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, "echo-hello", out)
+		assert.Equal(t, PortableSerializerName, status(t, id).Serialization)
+	})
+
+	t.Run("LeavesTheVersionUnsetAndRecordsTheParent", func(t *testing.T) {
+		id, err := c.EnqueueSerialized("serialized-queue", "serialized-echo",
+			models.EnqueueSerializedInput{Input: native, Serialization: "DBOS_JSON", ParentWorkflowID: "remote-parent", CreatorXID: "remote-creator"},
+			WithEnqueueWorkflowID("from-a-client"), WithEnqueueDelay(time.Hour))
+		require.NoError(t, err)
+		got := status(t, id)
+		assert.Equal(t, WorkflowStatusDelayed, got.Status)
+		assert.Empty(t, got.ApplicationVersion)
+		assert.Equal(t, "remote-parent", got.ParentWorkflowID)
+		assert.Equal(t, "test-app", got.ApplicationName)
+		assert.Equal(t, "DBOS_JSON", got.Serialization)
+
+		// Enqueue itself still stamps this context's version.
+		handle, err := Enqueue[string](ctx, "serialized-queue", "serialized-echo", "hello",
+			WithEnqueueWorkflowID("from-the-app"), WithEnqueueDelay(time.Hour))
+		require.NoError(t, err)
+		assert.Equal(t, c.GetApplicationVersion(), status(t, handle.GetWorkflowID()).ApplicationVersion)
+		assert.Empty(t, status(t, handle.GetWorkflowID()).ParentWorkflowID)
+	})
+
+	t.Run("RecognizesItsOwnRowUnderReject", func(t *testing.T) {
+		enqueue := func(creatorXID string) (string, error) {
+			return c.EnqueueSerialized("serialized-queue", "serialized-echo",
+				models.EnqueueSerializedInput{Input: native, Serialization: "DBOS_JSON", CreatorXID: creatorXID},
+				WithEnqueueWorkflowID("rejecting"), WithEnqueueWorkflowIDReusePolicy(WorkflowIDReusePolicyReject),
+				WithEnqueueDelay(time.Hour))
+		}
+		id, err := enqueue("first-creator")
+		require.NoError(t, err)
+		assert.Equal(t, "rejecting", id)
+		// The same request delivered again is its own row.
+		id, err = enqueue("first-creator")
+		require.NoError(t, err)
+		assert.Equal(t, "rejecting", id)
+		_, err = enqueue("another-creator")
+		assert.ErrorIs(t, err, ErrWorkflowIDInUse)
+	})
+
+	t.Run("ReturnsTheDeduplicatedHolder", func(t *testing.T) {
+		enqueue := func(workflowID string) (string, error) {
+			return c.EnqueueSerialized("serialized-queue", "serialized-echo",
+				models.EnqueueSerializedInput{Input: native, Serialization: "DBOS_JSON"},
+				WithEnqueueWorkflowID(workflowID), WithEnqueueDeduplicationID("dedup"),
+				WithEnqueueDeduplicationPolicy(DeduplicationPolicyReturnExisting), WithEnqueueDelay(time.Hour))
+		}
+		first, err := enqueue("dedup-first")
+		require.NoError(t, err)
+		assert.Equal(t, "dedup-first", first)
+		second, err := enqueue("dedup-second")
+		require.NoError(t, err)
+		assert.Equal(t, "dedup-first", second)
+	})
+
+	t.Run("StoresNullInputs", func(t *testing.T) {
+		id, err := c.EnqueueSerialized("serialized-queue", "serialized-echo",
+			models.EnqueueSerializedInput{Serialization: "DBOS_JSON"},
+			WithEnqueueWorkflowID("null-inputs"), WithEnqueueDelay(time.Hour))
+		require.NoError(t, err)
+		// As stored: NULL, not an encoded null.
+		listed, err := c.systemDB.ListWorkflows(c, sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{id}, LoadInput: true})
+		require.NoError(t, err)
+		require.Len(t, listed, 1)
+		assert.Nil(t, listed[0].Input.(*string))
+	})
+}
+
+// CheckSerialization accepts the formats the application reads, its own serializer's included.
+func TestEnterpriseCheckSerialization(t *testing.T) {
+	ctx, err := NewContext(context.Background(), Config{AppName: "test-app", DatabaseURL: sqliteURL(t), Serializer: &chickenSerializer{}})
+	require.NoError(t, err)
+	t.Cleanup(func() { Shutdown(ctx, 5*time.Second) })
+	c := ctx.(*dbosContext)
+	for _, readable := range []string{"", "DBOS_JSON", PortableSerializerName, "chicken"} {
+		assert.NoError(t, c.CheckSerialization(readable), readable)
+	}
+	assert.Error(t, c.CheckSerialization("custom_serializer"))
+
+	plain, err := NewContext(context.Background(), Config{AppName: "test-app", DatabaseURL: sqliteURL(t)})
+	require.NoError(t, err)
+	t.Cleanup(func() { Shutdown(plain, 5*time.Second) })
+	assert.Error(t, plain.(*dbosContext).CheckSerialization("chicken"))
 }

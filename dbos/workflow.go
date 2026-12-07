@@ -2468,6 +2468,7 @@ type enqueueOptions struct {
 	txSet               bool
 	shardKey            *string
 	parent              *enqueueParent
+	serialized          *models.EnqueueSerializedInput // set by EnqueueSerialized
 }
 
 // enqueueParent is the workflow a bound client enqueues from, in another system database.
@@ -2569,7 +2570,8 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	// Default the version to this context's own only when the enqueueing context runs
 	// workflows (not a client) and the workflow is aimed at the enqueueing context's application;
 	// otherwise leave it unset, to be dequeued at the owning application's latest version.
-	if params.applicationVersion == "" && !c.config.isClient &&
+	// A serialized enqueue comes from a client, so it is left unset as a client leaves it.
+	if params.applicationVersion == "" && !c.config.isClient && params.serialized == nil &&
 		(params.applicationName == "" || params.applicationName == c.ownerAppName()) {
 		params.applicationVersion = c.GetApplicationVersion()
 	}
@@ -2647,15 +2649,22 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 
 	// Encode input and determine serialization format. The format is the enqueued
 	// workflow's own, never inherited from a portable workflow doing the enqueue.
-	_, isPortableArgs := input.(PortableWorkflowArgs)
-	var configName string
-	if params.configName != nil {
-		configName = *params.configName
-	}
-	portable := params.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, configName)
-	encodedInput, serialization, err := encodeWorkflowInput(c, input, portable)
-	if err != nil {
-		return nil, err
+	var encodedInput *string
+	var serialization string
+	if params.serialized != nil {
+		encodedInput, serialization = params.serialized.Input, params.serialized.Serialization
+	} else {
+		_, isPortableArgs := input.(PortableWorkflowArgs)
+		var configName string
+		if params.configName != nil {
+			configName = *params.configName
+		}
+		portable := params.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, configName)
+		var err error
+		encodedInput, serialization, err = encodeWorkflowInput(c, input, portable)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// A debounced enqueue is always DELAYED, even with a zero delay: the debounce key
@@ -2707,6 +2716,17 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 			status.ParentShardKey = params.parent.shardKey
 		}
 		creatorXID = params.parent.creatorXID
+	}
+	if s := params.serialized; s != nil {
+		if s.ParentWorkflowID != "" {
+			status.ParentWorkflowID = s.ParentWorkflowID
+			if c.systemDB.Sharded() {
+				status.ParentShardKey = s.ParentShardKey
+			}
+		}
+		if s.CreatorXID != "" {
+			creatorXID = s.CreatorXID
+		}
 	}
 
 	for {

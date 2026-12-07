@@ -48,4 +48,12 @@ func TestTheRootContextIsARuntime(t *testing.T) {
 
 	// The batch enqueue the commercial module inserts its rows with.
 	var _ func(context.Context, EnqueueWorkflowsInput) ([]string, error) = rt.SystemDB().EnqueueWorkflows
+
+	// What the executor's answers to a client read and write as stored.
+	var _ func(context.Context, ListWorkflowsInput) ([]dbos.WorkflowStatus, error) = rt.SystemDB().ListWorkflows
+	var _ func(context.Context, GetWorkflowStepsInput) ([]StepRow, error) = rt.SystemDB().GetWorkflowSteps
+	var _ func(context.Context, WorkflowSendInput) error = rt.SystemDB().Send
+	var _ []WorkflowSendRow = WorkflowSendInput{}.Messages
+	assert.NoError(t, rt.CheckSerialization(serialization))
+	var _ func(string, string, EnqueueSerializedInput, ...dbos.EnqueueOption) (string, error) = rt.EnqueueSerialized
 }

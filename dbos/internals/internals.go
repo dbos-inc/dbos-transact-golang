@@ -39,6 +39,10 @@ type Runtime interface {
 	RegisterKafkaConsumer(consumer any) error
 	// ConfigureKafka sets the configuration handed to the Kafka integration factory at launch; refused after launch.
 	ConfigureKafka(config any) error
+	// EnqueueSerialized enqueues as Enqueue does, the input already serialized, and returns the enqueued ID.
+	EnqueueSerialized(queueName, workflowName string, input EnqueueSerializedInput, opts ...dbos.EnqueueOption) (string, error)
+	// CheckSerialization errors unless this application can read values stored in serialization.
+	CheckSerialization(serialization string) error
 }
 
 // RuntimeOf returns the Runtime "view" of a Context created by dbos.NewContext.
@@ -65,6 +69,12 @@ type (
 	RewindWorkflowsInput       = sysdb.RewindWorkflowsDBInput
 	EnqueueWorkflowsInput      = sysdb.EnqueueWorkflowsDBInput
 	SetWorkflowAttributesInput = sysdb.SetWorkflowAttributesDBInput
+	ListWorkflowsInput         = sysdb.ListWorkflowsDBInput
+	GetWorkflowStepsInput      = sysdb.GetWorkflowStepsInput
+	StepRow                    = sysdb.StepRow
+	WorkflowSendInput          = sysdb.WorkflowSendInput
+	WorkflowSendRow            = sysdb.WorkflowSendRow
+	EnqueueSerializedInput     = models.EnqueueSerializedInput
 
 	Tx        = sysdb.Tx        // A transaction on the system database pool
 	TxOptions = sysdb.TxOptions // Options for Pool().BeginTx
