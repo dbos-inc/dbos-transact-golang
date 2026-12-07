@@ -1865,6 +1865,11 @@ func (s *SysDB) ListWorkflows(ctx context.Context, input ListWorkflowsDBInput) (
 	if err != nil {
 		return nil, err
 	}
+	return MergedPage(rows, input), nil
+}
+
+// MergedPage orders rows listed under several shard keys as one listing does, and cuts input's page from them.
+func MergedPage(rows []models.WorkflowStatus, input ListWorkflowsDBInput) []models.WorkflowStatus {
 	sort.SliceStable(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
 		if !a.CreatedAt.Equal(b.CreatedAt) {
@@ -1872,14 +1877,18 @@ func (s *SysDB) ListWorkflows(ctx context.Context, input ListWorkflowsDBInput) (
 		}
 		return (a.ID < b.ID) != input.SortDesc
 	})
+	offset := 0
+	if input.Offset != nil {
+		offset = *input.Offset
+	}
 	if offset >= len(rows) {
-		return []models.WorkflowStatus{}, nil
+		return []models.WorkflowStatus{}
 	}
 	rows = rows[offset:]
 	if input.Limit != nil && *input.Limit < len(rows) {
 		rows = rows[:*input.Limit]
 	}
-	return rows, nil
+	return rows
 }
 
 func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, idGroups map[string][]string) ([]models.WorkflowStatus, error) {

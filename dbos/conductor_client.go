@@ -124,16 +124,58 @@ func (c *dbosContext) conductorShardKeys(workflowIDs []string) []string {
 	return keys
 }
 
-// listThroughConductor lists workflows as stored; IDs all bound to shard keys narrow the listing to those keys.
+// listThroughConductor lists workflows as stored. Workflow IDs bound to shard keys are listed under their own key, one listing per key.
 func (c *dbosContext) listThroughConductor(ctx context.Context, input sysdb.ListWorkflowsDBInput) ([]WorkflowStatus, error) {
-	if len(input.WorkflowIDs) > 0 && input.ShardKeys == nil {
-		keys := c.conductorShardKeys(input.WorkflowIDs)
-		if !slices.Contains(keys, "") {
-			slices.Sort(keys)
-			input.ShardKeys = slices.Compact(keys)
+	var keys []string
+	idsByKey := make(map[string][]string)
+	for _, id := range input.WorkflowIDs {
+		key := sysdb.BoundShardKey(c, id)
+		if _, seen := idsByKey[key]; !seen {
+			keys = append(keys, key)
 		}
+		idsByKey[key] = append(idsByKey[key], id)
 	}
-	return c.conductorClient.ListWorkflows(ctx, input)
+	if len(keys) == 0 || (len(keys) == 1 && keys[0] == "") {
+		return c.conductorClient.ListWorkflows(ctx, input)
+	}
+	var listings []sysdb.ListWorkflowsDBInput
+	for _, key := range keys {
+		listing := input
+		listing.WorkflowIDs = idsByKey[key]
+		if key != "" {
+			// A shard key filter still applies: a workflow bound to a key outside it is not listed.
+			if input.ShardKeys != nil && !slices.Contains(input.ShardKeys, key) {
+				continue
+			}
+			listing.ShardKeys = []string{key}
+		}
+		listings = append(listings, listing)
+	}
+	switch len(listings) {
+	case 0:
+		return []WorkflowStatus{}, nil
+	case 1:
+		return c.conductorClient.ListWorkflows(ctx, listings[0])
+	}
+	// Each listing returns up to offset + limit rows; the page is cut from their merge.
+	var upTo *int
+	if input.Limit != nil {
+		n := *input.Limit
+		if input.Offset != nil {
+			n += *input.Offset
+		}
+		upTo = &n
+	}
+	var merged []WorkflowStatus
+	for _, listing := range listings {
+		listing.Offset, listing.Limit = nil, upTo
+		listed, err := c.conductorClient.ListWorkflows(ctx, listing)
+		if err != nil {
+			return nil, err
+		}
+		merged = append(merged, listed...)
+	}
+	return sysdb.MergedPage(merged, input), nil
 }
 
 // enqueueThroughConductor sends an enqueue, its input encoded as an enqueue into the system database encodes it.

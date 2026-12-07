@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -735,6 +736,138 @@ func TestConductorClientRequests(t *testing.T) {
 		require.NoError(t, SetWorkflowDelay(client, "wf", WithDelayDuration(3*time.Second)))
 		_, request := fake.last()
 		assert.Equal(t, []any{"wf", 3 * time.Second, time.Time{}, ""}, request)
+	})
+}
+
+// TestConductorClientListsPerShardKey: workflow IDs bound to shard keys are listed under their own key, one
+// listing per key, and the listings are merged into one page.
+func TestConductorClientListsPerShardKey(t *testing.T) {
+	at := func(seconds int64) time.Time { return time.Unix(1_800_000_000+seconds, 0) }
+	stored := []WorkflowStatus{
+		{ID: "order-1", ShardKey: "tenant-a", Status: WorkflowStatusSuccess, CreatedAt: at(1)},
+		{ID: "order-1", ShardKey: "tenant-b", Status: WorkflowStatusPending, CreatedAt: at(2)},
+		{ID: "order-2", ShardKey: "tenant-b", Status: WorkflowStatusSuccess, CreatedAt: at(3)},
+		{ID: "order-3", ShardKey: "tenant-c", Status: WorkflowStatusSuccess, CreatedAt: at(4)},
+	}
+	fake := &conductorStandIn{listed: func(input sysdb.ListWorkflowsDBInput) []WorkflowStatus {
+		var out []WorkflowStatus
+		for _, workflow := range stored {
+			if !slices.Contains(input.WorkflowIDs, workflow.ID) || (input.ShardKeys != nil && !slices.Contains(input.ShardKeys, workflow.ShardKey)) {
+				continue
+			}
+			out = append(out, workflow)
+		}
+		if input.Offset != nil {
+			out = out[min(*input.Offset, len(out)):]
+		}
+		if input.Limit != nil && *input.Limit < len(out) {
+			out = out[:*input.Limit]
+		}
+		return out
+	}}
+	client := newFakeConductorClient(t, fake)
+	// listings is what was listed since the call count was before: each listing's IDs, shard keys, limit and offset.
+	type listing struct {
+		ids, keys     []string
+		limit, offset *int
+	}
+	listings := func(before int) []listing {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		var out []listing
+		for _, request := range fake.requests[before:] {
+			input := request.(sysdb.ListWorkflowsDBInput)
+			out = append(out, listing{input.WorkflowIDs, input.ShardKeys, input.Limit, input.Offset})
+		}
+		return out
+	}
+	placed := func(workflows []WorkflowStatus) []string {
+		out := make([]string, len(workflows))
+		for i, workflow := range workflows {
+			out[i] = workflow.ID + "@" + workflow.ShardKey
+		}
+		return out
+	}
+	intPtr := func(n int) *int { return &n }
+
+	t.Run("each bound ID is listed under its key", func(t *testing.T) {
+		keyed := BindShardKeys(client, map[string]string{"order-1": "tenant-a", "order-2": "tenant-b"})
+		before := fake.callCount()
+		listed, err := ListWorkflows(keyed, WithFilterWorkflowIDs("order-1", "order-2"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"order-1@tenant-a", "order-2@tenant-b"}, placed(listed), "not tenant-b's order-1")
+		assert.Equal(t, []listing{
+			{ids: []string{"order-1"}, keys: []string{"tenant-a"}},
+			{ids: []string{"order-2"}, keys: []string{"tenant-b"}},
+		}, listings(before))
+	})
+
+	t.Run("IDs bound to one key share a listing", func(t *testing.T) {
+		keyed := BindShardKeys(client, map[string]string{"order-1": "tenant-b", "order-2": "tenant-b"})
+		before := fake.callCount()
+		listed, err := ListWorkflows(keyed, WithFilterWorkflowIDs("order-1", "order-2"), WithFilterLimit(1), WithFilterOffset(1))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"order-2@tenant-b"}, placed(listed))
+		assert.Equal(t, []listing{{ids: []string{"order-1", "order-2"}, keys: []string{"tenant-b"}, limit: intPtr(1), offset: intPtr(1)}}, listings(before), "one listing pages as given")
+	})
+
+	t.Run("an unbound ID is listed under any key, beside the bound ones", func(t *testing.T) {
+		keyed := BindShardKey(client, "order-1", "tenant-a")
+		before := fake.callCount()
+		listed, err := ListWorkflows(keyed, WithFilterWorkflowIDs("order-1", "order-2"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"order-1@tenant-a", "order-2@tenant-b"}, placed(listed))
+		assert.Equal(t, []listing{
+			{ids: []string{"order-1"}, keys: []string{"tenant-a"}},
+			{ids: []string{"order-2"}},
+		}, listings(before))
+
+		before = fake.callCount()
+		listed, err = ListWorkflows(client, WithFilterWorkflowIDs("order-1"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"order-1@tenant-a", "order-1@tenant-b"}, placed(listed))
+		assert.Equal(t, []listing{{ids: []string{"order-1"}}}, listings(before), "no binding, one listing as given")
+	})
+
+	t.Run("the page is cut from the merged listings", func(t *testing.T) {
+		keyed := BindShardKeys(client, map[string]string{"order-3": "tenant-c", "order-2": "tenant-b", "order-1": "tenant-a"})
+		before := fake.callCount()
+		listed, err := ListWorkflows(keyed, WithFilterWorkflowIDs("order-3", "order-2", "order-1"), WithFilterLimit(1), WithFilterOffset(1))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"order-2@tenant-b"}, placed(listed), "the second workflow by creation time")
+		assert.Equal(t, []listing{
+			{ids: []string{"order-3"}, keys: []string{"tenant-c"}, limit: intPtr(2)},
+			{ids: []string{"order-2"}, keys: []string{"tenant-b"}, limit: intPtr(2)},
+			{ids: []string{"order-1"}, keys: []string{"tenant-a"}, limit: intPtr(2)},
+		}, listings(before), "each listing returns up to offset + limit rows")
+
+		listed, err = ListWorkflows(keyed, WithFilterWorkflowIDs("order-3", "order-2", "order-1"), WithFilterSortDesc())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"order-3@tenant-c", "order-2@tenant-b", "order-1@tenant-a"}, placed(listed))
+	})
+
+	t.Run("a shard key filter still applies", func(t *testing.T) {
+		keyed := BindShardKeys(client, map[string]string{"order-1": "tenant-a", "order-2": "tenant-b"})
+		before := fake.callCount()
+		listed, err := ListWorkflows(keyed, WithFilterWorkflowIDs("order-1", "order-2"), WithFilterShardKeys("tenant-b"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"order-2@tenant-b"}, placed(listed))
+		assert.Equal(t, []listing{{ids: []string{"order-2"}, keys: []string{"tenant-b"}}}, listings(before))
+
+		before = fake.callCount()
+		listed, err = ListWorkflows(keyed, WithFilterWorkflowIDs("order-1"), WithFilterShardKeys("tenant-b"))
+		require.NoError(t, err)
+		assert.Empty(t, listed)
+		assert.Equal(t, before, fake.callCount(), "nothing to list")
+	})
+
+	t.Run("a handle reads the workflow under its key", func(t *testing.T) {
+		handle, err := RetrieveWorkflow[string](BindShardKey(client, "order-1", "tenant-b"), "order-1")
+		require.NoError(t, err)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, "tenant-b", status.ShardKey)
+		assert.Equal(t, WorkflowStatusPending, status.Status)
 	})
 }
 
