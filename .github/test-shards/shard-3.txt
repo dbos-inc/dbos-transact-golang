@@ -50,6 +50,7 @@ TestSkipMigrationsVersionComparison
 TestSteps
 TestSuspendRequiresSuspendMode
 TestSystemDBShutdownReportsPending
+TestTheSDKsGobRegistrations
 TestTimeHostileSerializer
 TestVersionlessDequeueRequiresLatestVersion
 TestWorkerConcurrency
