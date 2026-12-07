@@ -5732,14 +5732,17 @@ func (c *dbosContext) CancelWorkflow(_ Client, workflowID string, opts ...Cancel
 			return client.CancelWorkflow(client, workflowID, opts...)
 		})
 	}
-	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
-	isWithinWorkflow := ok && workflowState != nil
-	var found []string
-	var err error
 	cwo := models.CancelWorkflowInput{}
 	for _, opt := range opts {
 		opt(&cwo)
 	}
+	if c.conductorClient != nil {
+		return c.workflowsThroughConductor([]string{workflowID}, ConductorWorkflowsInput{Children: cwo.CancelChildren}, c.conductorClient.CancelWorkflows)
+	}
+	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
+	isWithinWorkflow := ok && workflowState != nil
+	var found []string
+	var err error
 
 	if isWithinWorkflow {
 		found, err = runAsTxnOrStep(c, c.systemDB.Sharded(), func(ctx context.Context, tx Tx) ([]string, error) {
@@ -5874,6 +5877,9 @@ func (c *dbosContext) CancelWorkflows(_ Client, workflowIDs []string, opts ...Ca
 	for _, opt := range opts {
 		opt(&cwo)
 	}
+	if c.conductorClient != nil {
+		return c.workflowsThroughConductor(workflowIDs, ConductorWorkflowsInput{Children: cwo.CancelChildren}, c.conductorClient.CancelWorkflows)
+	}
 
 	if isWithinWorkflow {
 		_, err := runAsTxnOrStep(c, c.systemDB.Sharded(), func(ctx context.Context, tx Tx) ([]string, error) {
@@ -5999,6 +6005,9 @@ func (c *dbosContext) DeleteWorkflows(_ Client, workflowIDs []string, opts ...De
 	for _, opt := range opts {
 		opt(params)
 	}
+	if c.conductorClient != nil {
+		return c.workflowsThroughConductor(workflowIDs, ConductorWorkflowsInput{Children: params.deleteChildren}, c.conductorClient.DeleteWorkflows)
+	}
 
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && workflowState != nil
@@ -6107,6 +6116,9 @@ func (c *dbosContext) ResumeWorkflows(_ Client, workflowIDs []string, opts ...Re
 	params := &models.ResumeWorkflowInput{}
 	for _, opt := range opts {
 		opt(params)
+	}
+	if c.conductorClient != nil {
+		return c.resumeThroughConductor(workflowIDs, params.QueueName, params.QueuePartitionKey)
 	}
 
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)

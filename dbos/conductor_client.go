@@ -273,3 +273,26 @@ func retrieveError(what string, err error) error {
 	}
 	return fmt.Errorf("%s: %w", what, err)
 }
+
+// workflowsThroughConductor is the request of a cancel, delete or resume; an empty ID list sends nothing.
+func (c *dbosContext) workflowsThroughConductor(workflowIDs []string, input ConductorWorkflowsInput, send func(context.Context, ConductorWorkflowsInput) error) error {
+	if len(workflowIDs) == 0 {
+		return nil
+	}
+	input.WorkflowIDs = workflowIDs
+	input.ShardKeys = c.conductorShardKeys(workflowIDs)
+	return send(c, input)
+}
+
+func (c *dbosContext) resumeThroughConductor(workflowIDs []string, queueName, queuePartitionKey string) ([]WorkflowHandle[any], error) {
+	err := c.workflowsThroughConductor(workflowIDs, ConductorWorkflowsInput{QueueName: queueName, QueuePartitionKey: queuePartitionKey}, c.conductorClient.ResumeWorkflows)
+	if err != nil {
+		return nil, err
+	}
+	keys := c.conductorShardKeys(workflowIDs)
+	handles := make([]WorkflowHandle[any], len(workflowIDs))
+	for i, id := range workflowIDs {
+		handles[i] = newWorkflowPollingHandle[any](c, id, keys[i])
+	}
+	return handles, nil
+}
