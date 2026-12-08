@@ -261,6 +261,12 @@ func clientMethodsFunction(ctx dbos.Context) error {
 		return fmt.Errorf("DeleteWorkflows failed: %w", err)
 	}
 
+	// DeleteWorkflow
+	err = dbos.DeleteWorkflow(ctx, "wf-to-delete")
+	if err != nil {
+		return fmt.Errorf("DeleteWorkflow failed: %w", err)
+	}
+
 	// RunAsTransaction
 	txnResult, err := dbos.RunAsTransaction(ctx, &dbos.DataSource{}, func(ctx context.Context, tx dbos.Tx) (int, error) {
 		return 21, nil
@@ -438,6 +444,9 @@ func TestMocks(t *testing.T) {
 
 	// DeleteWorkflows
 	mockCtx2.On("DeleteWorkflows", mockCtx2, []string{"wf-to-delete"}, mock.Anything).Return(nil).Once()
+
+	// DeleteWorkflow
+	mockCtx2.On("DeleteWorkflow", mockCtx2, "wf-to-delete", mock.Anything).Return(nil).Once()
 
 	// RunAsTransaction (args: ds, fn, WithStepName option appended by the generic)
 	mockCtx2.On("RunAsTransaction", mockCtx2, mock.Anything, mock.Anything, mock.Anything).Return(21, nil).Once()

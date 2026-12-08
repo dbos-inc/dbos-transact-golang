@@ -5933,10 +5933,19 @@ func SetWorkflowDelay(ctx Client, workflowID string, opts ...SetWorkflowDelayOpt
 	return ctx.SetWorkflowDelay(ctx, workflowID, opts...)
 }
 
+func (c *dbosContext) DeleteWorkflow(_ Client, workflowID string, opts ...DeleteWorkflowOption) error {
+	return c.deleteWorkflows("deleteWorkflow", []string{workflowID}, opts)
+}
+
 func (c *dbosContext) DeleteWorkflows(_ Client, workflowIDs []string, opts ...DeleteWorkflowOption) error {
+	return c.deleteWorkflows("deleteWorkflows", workflowIDs, opts)
+}
+
+// deleteWorkflows records its step as DBOSClient.<name> on a bound client and DBOS.<name> in a workflow.
+func (c *dbosContext) deleteWorkflows(name string, workflowIDs []string, opts []DeleteWorkflowOption) error {
 	if host, client := c.boundWorkflow(); host != nil {
-		return clientStepErr(host, "deleteWorkflows", func() error {
-			return client.DeleteWorkflows(client, workflowIDs, opts...)
+		return clientStepErr(host, name, func() error {
+			return client.deleteWorkflows(name, workflowIDs, opts)
 		})
 	}
 	// Process options
@@ -5958,7 +5967,7 @@ func (c *dbosContext) DeleteWorkflows(_ Client, workflowIDs []string, opts ...De
 				Tx:             tx,
 			})
 			return "", err
-		}, WithStepName("DBOS.deleteWorkflows"))
+		}, WithStepName("DBOS."+name))
 		return err
 	} else {
 		return sysdb.Retry(c, func() error {
@@ -5985,6 +5994,14 @@ func WithDeleteChildren() DeleteWorkflowOption {
 	return func(o *deleteWorkflowOptions) {
 		o.deleteChildren = true
 	}
+}
+
+// DeleteWorkflow permanently deletes a workflow and all its associated data, like DeleteWorkflows with one ID.
+func DeleteWorkflow(ctx Client, workflowID string, opts ...DeleteWorkflowOption) error {
+	if ctx == nil {
+		return errors.New("ctx cannot be nil")
+	}
+	return ctx.DeleteWorkflow(ctx, workflowID, opts...)
 }
 
 // DeleteWorkflows permanently deletes one or more workflows and all their associated data

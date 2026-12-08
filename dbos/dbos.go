@@ -250,6 +250,7 @@ type Client interface {
 	GetWorkflowSteps(_ Client, workflowID string, opts ...GetWorkflowStepsOption) ([]StepInfo, error)                        // Get the execution steps of a workflow
 	GetWorkflowAggregates(_ Client, input GetWorkflowAggregatesInput) ([]WorkflowAggregateRow, error)                        // Aggregate counts of workflows by one or more grouping columns
 	GetStepAggregates(_ Client, input GetStepAggregatesInput) ([]StepAggregateRow, error)                                    // Aggregate counts/durations of steps by function name and/or status
+	DeleteWorkflow(_ Client, workflowID string, opts ...DeleteWorkflowOption) error                                          // Delete a workflow and all its associated data
 	DeleteWorkflows(_ Client, workflowIDs []string, opts ...DeleteWorkflowOption) error                                      // Delete workflows and all their associated data
 	BindShardKeys(_ Client, keys map[string]string) Client                                                                   // Bind workflow IDs to their shard keys, for the operations run on the returned copy (sharded only)
 	BindShardKey(_ Client, workflowID, key string) Client                                                                    // Bind one workflow ID to its shard key, for the operations run on the returned copy (sharded only)

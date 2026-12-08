@@ -817,6 +817,23 @@ func TestDeleteWorkflow(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, ErrorCodeNonExistentWorkflow, dbosErr.Code)
 	})
+
+	t.Run("DeleteSingleWorkflow", func(t *testing.T) {
+		workflowID := "test-delete-single-workflow"
+
+		handle, err := Enqueue[string, string](client, queue.GetName(), "SimpleDeleteWorkflow", "test",
+			WithEnqueueWorkflowID(workflowID),
+			WithEnqueueApplicationVersion(serverCtx.GetApplicationVersion()))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+
+		require.NoError(t, DeleteWorkflow(client, workflowID))
+		_, err = client.RetrieveWorkflow(client, workflowID)
+		require.ErrorIs(t, err, ErrNonExistentWorkflow)
+
+		require.NoError(t, DeleteWorkflow(client, workflowID), "deleting a missing workflow is a no-op")
+	})
 }
 
 func TestForkWorkflow(t *testing.T) {
