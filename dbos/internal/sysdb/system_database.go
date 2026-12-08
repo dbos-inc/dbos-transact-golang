@@ -71,7 +71,7 @@ type SystemDatabase interface {
 	RewindWorkflows(ctx context.Context, input RewindWorkflowsDBInput) error
 	CheckRewindable(ctx context.Context, workflowIDs []string, tx Tx) error
 
-	GetDeduplicatedWorkflow(ctx context.Context, queueName, deduplicationID string) (*string, error)
+	GetDeduplicatedWorkflow(ctx context.Context, tx Tx, queueName, deduplicationID string) (*string, error)
 	// EnqueueWorkflows inserts ENQUEUED workflows in one transaction, skipping existing IDs, and returns the IDs inserted.
 	EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBInput) ([]string, error)
 
@@ -4443,7 +4443,8 @@ func (s *SysDB) CheckChildWorkflow(ctx context.Context, workflowID string, funct
 
 // GetDeduplicatedWorkflow returns the ID of the workflow currently holding the
 // deduplication slot for (queueName, deduplicationID), or nil if the slot is free.
-func (s *SysDB) GetDeduplicatedWorkflow(ctx context.Context, queueName, deduplicationID string) (*string, error) {
+// It reads in tx when tx is not nil.
+func (s *SysDB) GetDeduplicatedWorkflow(ctx context.Context, tx Tx, queueName, deduplicationID string) (*string, error) {
 	if s.sharded {
 		return nil, unsupportedWhenSharded("Deduplication (a deduplication ID could only be unique within one shard key)")
 	}
@@ -4451,8 +4452,12 @@ func (s *SysDB) GetDeduplicatedWorkflow(ctx context.Context, queueName, deduplic
               FROM %sworkflow_status
               WHERE queue_name = $1 AND deduplication_id = $2`, s.dialect.SchemaPrefix(s.schema))
 
+	var db Querier = s.pool
+	if tx != nil {
+		db = tx
+	}
 	var workflowID *string
-	err := s.pool.QueryRow(ctx, query, queueName, deduplicationID).Scan(&workflowID)
+	err := db.QueryRow(ctx, query, queueName, deduplicationID).Scan(&workflowID)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, nil

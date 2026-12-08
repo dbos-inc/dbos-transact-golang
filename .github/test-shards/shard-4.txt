@@ -30,6 +30,7 @@ TestDetectDialect
 TestDuplicateStartKeepsExecutorID
 TestEnqueueApplicationName
 TestEnqueueRetriesALostCommit
+TestEnqueueReturnExistingHoldsOneConnection
 TestEnqueueWithinWorkflowDeduplication
 TestEnterprise
 TestEnterpriseCheckSerialization

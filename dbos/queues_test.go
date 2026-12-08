@@ -3651,6 +3651,66 @@ func TestEnqueueRetriesALostCommit(t *testing.T) {
 	}
 }
 
+// holderLookupPool counts the lookups of a deduplication ID's holder that run on the pool, outside any transaction.
+type holderLookupPool struct {
+	Pool
+	lookups atomic.Int32
+}
+
+func (p *holderLookupPool) QueryRow(ctx context.Context, query string, args ...any) Row {
+	if strings.Contains(query, "SELECT workflow_uuid") && strings.Contains(query, "deduplication_id = ") {
+		p.lookups.Add(1)
+	}
+	return p.Pool.QueryRow(ctx, query, args...)
+}
+
+// TestEnqueueReturnExistingHoldsOneConnection checks that an enqueue colliding under
+// return-existing reads the holder in its own transaction, not on a second connection.
+func TestEnqueueReturnExistingHoldsOneConnection(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+
+	queue, err := RegisterQueue(dbosCtx, "enqueue-one-connection-queue")
+	require.NoError(t, err, "failed to register queue")
+	RegisterWorkflow(dbosCtx, enqueueDedupTarget)
+	RegisterWorkflow(dbosCtx, enqueueDedupCaller)
+	targetName := resolveWorkflowFunctionName(enqueueDedupTarget)
+
+	// Installed before Launch, so no goroutine reads the pool during the swap.
+	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	pool := &holderLookupPool{Pool: sysDB.Pool()}
+	sysDB.SetPool(pool)
+
+	require.NoError(t, Launch(dbosCtx), "failed to launch DBOS")
+
+	const dedupID = "one-connection-key"
+	holder, err := Enqueue[string](dbosCtx, queue.GetName(), targetName, "holder",
+		WithEnqueueDeduplicationID(dedupID), WithEnqueueDelay(time.Minute))
+	require.NoError(t, err, "failed to plant the deduplication holder")
+
+	t.Run("OutsideAWorkflow", func(t *testing.T) {
+		handle, err := Enqueue[string](dbosCtx, queue.GetName(), targetName, "second",
+			WithEnqueueDeduplicationID(dedupID), WithEnqueueDeduplicationPolicy(DeduplicationPolicyReturnExisting))
+		require.NoError(t, err)
+		require.Equal(t, holder.GetWorkflowID(), handle.GetWorkflowID())
+		require.Zero(t, pool.lookups.Load(), "the holder was read on the pool")
+	})
+
+	t.Run("InsideAWorkflow", func(t *testing.T) {
+		handle, err := RunWorkflow(dbosCtx, enqueueDedupCaller, enqueueDedupCallerInput{
+			Queue:          queue.GetName(),
+			WorkflowName:   targetName,
+			Input:          "caller",
+			DedupID:        dedupID,
+			ReturnExisting: true,
+		})
+		require.NoError(t, err, "failed to start the caller workflow")
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, holder.GetWorkflowID(), result)
+		require.Zero(t, pool.lookups.Load(), "the holder was read on the pool")
+	})
+}
+
 func enqueueChildCaller(ctx Context, in enqueueDedupCallerInput) (string, error) {
 	handle, err := Enqueue[string](ctx, in.Queue, in.WorkflowName, in.Input)
 	if err != nil {

@@ -1961,7 +1961,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 			return nil, err
 		}
 		existingID, lookupErr := sysdb.RetryWithResult(c, func() (*string, error) {
-			return c.systemDB.GetDeduplicatedWorkflow(uncancellableCtx, queueName, params.DeduplicationID)
+			return c.systemDB.GetDeduplicatedWorkflow(uncancellableCtx, nil, queueName, params.DeduplicationID)
 		}, sysdb.WithRetrierLogger(c.logger))
 		if lookupErr != nil {
 			return nil, models.NewWorkflowExecutionError(workflowID, fmt.Errorf("looking up deduplicated workflow: %w", lookupErr))
@@ -2830,8 +2830,8 @@ func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, 
 	return newWorkflowPollingHandle[any](c, enqueuedID, shardKey), nil
 }
 
-// Insert the enqueued workflow and lookup any existing deduplicated workflow if
-// a serialization error is raised AND the policy is return existing.
+// Insert the enqueued workflow and, under the return-existing policy, look up the workflow
+// holding its deduplication ID when the insert collides with it. The lookup reads in tx.
 func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status WorkflowStatus, creatorXID string, queueName string, params *enqueueOptions, returnExisting bool) (string, error) {
 	insertInput := sysdb.InsertWorkflowStatusDBInput{
 		Status:         status,
@@ -2839,9 +2839,18 @@ func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status 
 		CreatorXID:     &creatorXID,
 		RejectExisting: params.workflowIDReuse == WorkflowIDReusePolicyReject,
 	}
+	if returnExisting {
+		// A collision aborts a Postgres transaction: the savepoint lets it read the holder.
+		if _, err := tx.Exec(ctx, "SAVEPOINT dbos_enqueue"); err != nil {
+			return "", models.NewWorkflowExecutionError(status.ID, fmt.Errorf("failed to create savepoint: %w", err))
+		}
+	}
 	if _, err := c.systemDB.InsertWorkflowStatus(ctx, insertInput); err != nil {
 		if returnExisting && errors.Is(err, ErrQueueDeduplicated) {
-			existingID, lookupErr := c.systemDB.GetDeduplicatedWorkflow(ctx, queueName, params.deduplicationID)
+			if _, rbErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT dbos_enqueue"); rbErr != nil {
+				return "", models.NewWorkflowExecutionError(status.ID, fmt.Errorf("failed to roll back to savepoint: %w", rbErr))
+			}
+			existingID, lookupErr := c.systemDB.GetDeduplicatedWorkflow(ctx, tx, queueName, params.deduplicationID)
 			if lookupErr != nil {
 				return "", models.NewWorkflowExecutionError(status.ID, fmt.Errorf("looking up deduplicated workflow: %w", lookupErr))
 			}
