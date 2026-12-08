@@ -457,6 +457,12 @@ func TestClientSteps(t *testing.T) {
 				return none(CancelWorkflows(remote, []string{t.WorkflowID}))
 			},
 		},
+		"deleteWorkflow": {
+			steps: []string{"DBOSClient.deleteWorkflow"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(DeleteWorkflow(remote, t.WorkflowID))
+			},
+		},
 		"deleteWorkflows": {
 			steps: []string{"DBOSClient.deleteWorkflows"},
 			call: func(remote Client, t clientStepTargets) (string, error) {

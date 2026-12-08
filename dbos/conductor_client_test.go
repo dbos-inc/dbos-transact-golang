@@ -330,6 +330,7 @@ func TestConductorClientEveryMethod(t *testing.T) {
 			_, err := c.GetStepAggregates(c, GetStepAggregatesInput{GroupByFunctionName: true})
 			return err
 		}},
+		"DeleteWorkflow":  {sends, func(c Client) error { return c.DeleteWorkflow(c, "wf") }},
 		"DeleteWorkflows": {sends, func(c Client) error { return c.DeleteWorkflows(c, []string{"wf"}) }},
 		"BindShardKeys": {local, func(c Client) error {
 			c.BindShardKeys(c, map[string]string{"wf": "key"})
@@ -555,6 +556,10 @@ func TestConductorClientRequests(t *testing.T) {
 		require.NoError(t, DeleteWorkflows(client, []string{"a"}, WithDeleteChildren()))
 		_, request = fake.last()
 		assert.Equal(t, []any{sysdb.DeleteWorkflowsDBInput{WorkflowIDs: []string{"a"}, DeleteChildren: true}, ""}, request)
+
+		require.NoError(t, DeleteWorkflow(BindShardKey(client, "a", "ka"), "a", WithDeleteChildren()))
+		_, request = fake.last()
+		assert.Equal(t, []any{sysdb.DeleteWorkflowsDBInput{WorkflowIDs: []string{"a"}, DeleteChildren: true}, "ka"}, request)
 
 		setStored(WorkflowStatus{ID: "a", Status: WorkflowStatusCancelled})
 		setStored(WorkflowStatus{ID: "b", Status: WorkflowStatusCancelled})
@@ -927,6 +932,7 @@ func conductorClientFromWorkflow(t *testing.T, serializer Serializer[any]) {
 		},
 		"cancelWorkflow":  func(r Client) error { return CancelWorkflow(r, "remote") },
 		"cancelWorkflows": func(r Client) error { return CancelWorkflows(r, []string{"remote"}) },
+		"deleteWorkflow":  func(r Client) error { return DeleteWorkflow(r, "remote") },
 		"deleteWorkflows": func(r Client) error { return DeleteWorkflows(r, []string{"remote"}) },
 		"resumeWorkflow":  func(r Client) error { _, err := ResumeWorkflow[string](r, "remote"); return err },
 		"resumeWorkflows": func(r Client) error { _, err := ResumeWorkflows[string](r, []string{"remote"}); return err },

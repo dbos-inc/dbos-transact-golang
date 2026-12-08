@@ -1235,6 +1235,8 @@ func TestSteps(t *testing.T) {
 				err = SetWorkflowAttributes(dbosStepCtx, input.TargetID, map[string]any{"k": "v"})
 			case "setWorkflowDelay":
 				err = SetWorkflowDelay(dbosStepCtx, input.TargetID, WithDelayDuration(time.Second))
+			case "deleteWorkflow":
+				err = DeleteWorkflow(dbosStepCtx, input.TargetID)
 			case "deleteWorkflows":
 				err = DeleteWorkflows(dbosStepCtx, []string{input.TargetID})
 			case "resumeWorkflow":
@@ -1716,6 +1718,7 @@ func TestSteps(t *testing.T) {
 			{"cancelWorkflows", "DBOS.cancelWorkflows"},
 			{"setWorkflowAttributes", "DBOS.updateWorkflowAttributes"},
 			{"setWorkflowDelay", "DBOS.setWorkflowDelay"},
+			{"deleteWorkflow", "DBOS.deleteWorkflow"},
 			{"deleteWorkflows", "DBOS.deleteWorkflows"},
 			{"resumeWorkflow", "DBOS.resumeWorkflow"},
 			{"forkWorkflow", "DBOS.forkWorkflow"},
@@ -3567,6 +3570,7 @@ func TestChildWorkflow(t *testing.T) {
 	t.Run("DeleteNonExistentWorkflowIsNoOp", func(t *testing.T) {
 		err := DeleteWorkflows(dbosCtx, []string{"non-existent-delete-wf-id"})
 		require.NoError(t, err, "expected no error when deleting non-existent workflow")
+		require.NoError(t, DeleteWorkflow(dbosCtx, "non-existent-delete-wf-id"), "expected no error when deleting non-existent workflow")
 	})
 
 	t.Run("DeleteCascadesRelatedData", func(t *testing.T) {
@@ -9117,7 +9121,7 @@ func runPayloadWorkflow(t *testing.T, ctx Context, input string) string {
 
 // TestSpecialSteps tests that special workflow functions (ListWorkflows, CancelWorkflow,
 // CancelWorkflows, ResumeWorkflow, ForkWorkflow, GetWorkflowSteps, WriteStream,
-// SetWorkflowDelay, DeleteWorkflows) work correctly as durable steps
+// SetWorkflowDelay, DeleteWorkflows, DeleteWorkflow) work correctly as durable steps
 func TestSpecialSteps(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
 
@@ -9269,6 +9273,11 @@ func TestSpecialSteps(t *testing.T) {
 			return "", fmt.Errorf("SetWorkflowDelay failed: %w", err)
 		}
 
+		// Step 14: Use DeleteWorkflow on the delayed workflow
+		if err := DeleteWorkflow(dbosCtx, delayedHandle.GetWorkflowID()); err != nil {
+			return "", fmt.Errorf("DeleteWorkflow failed: %w", err)
+		}
+
 		// Unblock the children
 		childEvent.Set()
 		child2Event.Set()
@@ -9320,7 +9329,7 @@ func TestSpecialSteps(t *testing.T) {
 		// Check the steps are as expected
 		steps, err := GetWorkflowSteps(dbosCtx, workflowID)
 		require.NoError(t, err, "failed to get workflow steps")
-		require.Len(t, steps, 14, "expected 14 steps")
+		require.Len(t, steps, 15, "expected 15 steps")
 		require.Equal(t, "child-workflow", steps[0].StepName, "first step should be child-workflow")
 		require.Equal(t, "DBOS.cancelWorkflow", steps[1].StepName, "second step should be DBOS.cancelWorkflow")
 		require.Equal(t, "DBOS.retrieveWorkflow", steps[2].StepName, "third step should be DBOS.retrieveWorkflow")
@@ -9335,6 +9344,7 @@ func TestSpecialSteps(t *testing.T) {
 		require.Equal(t, "DBOS.deleteWorkflows", steps[11].StepName, "twelfth step should be DBOS.deleteWorkflows")
 		require.Equal(t, "delayed-workflow", steps[12].StepName, "thirteenth step should be delayed-workflow")
 		require.Equal(t, "DBOS.setWorkflowDelay", steps[13].StepName, "fourteenth step should be DBOS.setWorkflowDelay")
+		require.Equal(t, "DBOS.deleteWorkflow", steps[14].StepName, "fifteenth step should be DBOS.deleteWorkflow")
 	})
 }
 
