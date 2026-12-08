@@ -3658,6 +3658,7 @@ func TestTheSDKsGobRegistrations(t *testing.T) {
 		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", ApplicationRowCounts{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", ApplicationRowCounts{}},
 		{`gob.RegisterName("[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{})`, "[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{}},
 		{`gob.RegisterName("[]sysdb.StepAggregateRow", []StepAggregateRow{})`, "[]sysdb.StepAggregateRow", []StepAggregateRow{}},
+		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos.ExternalObjectRef", ExternalObjectRef{})`, "github.com/dbos-inc/dbos-transact-golang/dbos.ExternalObjectRef", ExternalObjectRef{}},
 		{`gob.RegisterName("map[string]interface {}", map[string]any{})`, "map[string]interface {}", map[string]any{}},
 		{`gob.RegisterName("[]interface {}", []any{})`, "[]interface {}", []any{}},
 	}
@@ -3718,6 +3719,7 @@ func TestGobSerializerPublicRecordsOutsideTheWrapper(t *testing.T) {
 		"ApplicationRowCounts":   ApplicationRowCounts{Queues: big, Steps: 1},
 		"[]WorkflowAggregateRow": []WorkflowAggregateRow{{Group: map[string]*string{"workflow_name": &group}, Count: &big}},
 		"[]StepAggregateRow":     []StepAggregateRow{{Group: map[string]*string{"function_name": &group}, MaxDurationMs: &big}},
+		"ExternalObjectRef":      ExternalObjectRef{Version: 1, Store: "fs", Key: "wf/k", Size: big, SHA256: "ab", Serialization: "DBOS_GOB", Encoding: "utf8"},
 	}
 	serializer := NewGobSerializer()
 	for name, record := range records {
@@ -3737,6 +3739,25 @@ func TestGobSerializerPublicRecordsOutsideTheWrapper(t *testing.T) {
 			decoded, err := serializer.Decode(&stored)
 			require.NoError(t, err)
 			require.Equal(t, record, decoded)
+		})
+	}
+}
+
+func TestGobSerializerExternalObjectRefInAnInterface(t *testing.T) {
+	ref := ExternalObjectRef{Version: 1, Store: "s3://bucket", Key: "wf/k", Size: 1<<53 + 1, SHA256: "ab", Serialization: "DBOS_JSON", Encoding: "raw"}
+	values := map[string]any{
+		"in a []any":                    []any{ref, "v"},
+		"in a map[string]any":           map[string]any{"ref": ref},
+		"as a listed workflow's output": []WorkflowStatus{{ID: "wf", Output: ref}},
+	}
+	serializer := NewGobSerializer()
+	for name, value := range values {
+		t.Run(name, func(t *testing.T) {
+			encoded, err := serializer.Encode(value)
+			require.NoError(t, err)
+			decoded, err := serializer.Decode(encoded)
+			require.NoError(t, err)
+			require.Equal(t, value, decoded)
 		})
 	}
 }

@@ -145,6 +145,7 @@ type gobSerializer struct{}
 //   - ApplicationRowCounts as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts"
 //   - []WorkflowAggregateRow as "[]sysdb.WorkflowAggregateRow"
 //   - []StepAggregateRow as "[]sysdb.StepAggregateRow"
+//   - ExternalObjectRef as "github.com/dbos-inc/dbos-transact-golang/dbos.ExternalObjectRef"
 //   - map[string]any as "map[string]interface {}"
 //   - []any as "[]interface {}"
 //   - internal types, under "*sysdb.DebounceResult", "*dbos.plainError" and "dbos.jsonRecord"
@@ -549,6 +550,7 @@ func init() {
 	gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", ApplicationRowCounts{})
 	gob.RegisterName("[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{})
 	gob.RegisterName("[]sysdb.StepAggregateRow", []StepAggregateRow{})
+	gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos.ExternalObjectRef", ExternalObjectRef{})
 	// Values the SDK decodes from JSON into listings (portable inputs and outputs, attributes).
 	gob.RegisterName("map[string]interface {}", map[string]any{})
 	gob.RegisterName("[]interface {}", []any{})
