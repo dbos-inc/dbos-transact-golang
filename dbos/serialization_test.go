@@ -3545,6 +3545,7 @@ func TestGobSerializerRoundTripsTheSDKsRecords(t *testing.T) {
 	at := time.Unix(0, 1_700_000_000_123_456_789) // Local, as the system database's times
 	records := map[string]any{
 		"getEventResult":       &getEventResult{Value: str(""), Serialization: "custom"},
+		"ExternalObjectRef":    ExternalObjectRef{Version: 1, Store: "s3://bucket", Key: "wf/k", Size: big, SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", Serialization: "DBOS_JSON", Encoding: "raw"},
 		"clientHandleRecord":   clientHandleRecord{WorkflowID: "wf", ShardKey: "shard"},
 		"[]clientHandleRecord": []clientHandleRecord{{WorkflowID: "a"}, {WorkflowID: "b", ShardKey: "s"}},
 		"clientStreamRecord": clientStreamRecord{

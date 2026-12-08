@@ -39,6 +39,11 @@ TestEnterpriseRuntimeAccessors
 TestEntitlementURL
 TestEntitlements
 TestErrUnexpectedWorkflowSentinel
+TestExternalObjectCalls
+TestExternalObjectEncoding
+TestExternalObjectsWithoutStores
+TestExternalStorageFeature
+TestExternalStorageWiring
 TestForkWorkflow
 TestGetAuthenticatedUser
 TestGetWorkflowSteps
