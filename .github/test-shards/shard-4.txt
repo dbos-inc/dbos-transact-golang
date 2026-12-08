@@ -29,6 +29,7 @@ TestDeprecatePatchStepID
 TestDetectDialect
 TestDuplicateStartKeepsExecutorID
 TestEnqueueApplicationName
+TestEnqueueRetriesALostCommit
 TestEnqueueWithinWorkflowDeduplication
 TestEnterprise
 TestEnterpriseCheckSerialization

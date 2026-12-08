@@ -3599,6 +3599,58 @@ func TestEnqueueWithinWorkflowDeduplication(t *testing.T) {
 	})
 }
 
+// TestEnqueueRetriesALostCommit loses the reply to the enqueue's commit: the retry must
+// return its own workflow, whatever would refuse a second workflow under the same options.
+func TestEnqueueRetriesALostCommit(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+
+	queue, err := RegisterQueue(dbosCtx, "enqueue-lost-commit-queue")
+	require.NoError(t, err, "failed to register queue")
+	RegisterWorkflow(dbosCtx, enqueueDedupTarget)
+	targetName := resolveWorkflowFunctionName(enqueueDedupTarget)
+
+	// Installed before Launch, so no goroutine reads the pool during the swap.
+	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	pool := &lostCommitPool{Pool: sysDB.Pool(), prefix: "enqueue-lost-commit-"}
+	sysDB.SetPool(pool)
+
+	require.NoError(t, Launch(dbosCtx), "failed to launch DBOS")
+
+	cases := []struct {
+		name string
+		opts []EnqueueOption
+	}{
+		{name: "plain"},
+		{name: "deduplication-id", opts: []EnqueueOption{WithEnqueueDeduplicationID("lost-commit-reject")}},
+		{name: "return-existing", opts: []EnqueueOption{
+			WithEnqueueDeduplicationID("lost-commit-return-existing"),
+			WithEnqueueDeduplicationPolicy(DeduplicationPolicyReturnExisting),
+		}},
+		{name: "reject-id-reuse", opts: []EnqueueOption{WithEnqueueWorkflowIDReusePolicy(WorkflowIDReusePolicyReject)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The workflow of the case before has completed, so only this enqueue inserts under the prefix.
+			pool.lost.Store(false)
+			workflowID := pool.prefix + tc.name
+			opts := append([]EnqueueOption{WithEnqueueWorkflowID(workflowID)}, tc.opts...)
+
+			handle, err := Enqueue[string](dbosCtx, queue.GetName(), targetName, tc.name, opts...)
+			require.NoError(t, err)
+			require.True(t, pool.lost.Load(), "the enqueue's commit was reported lost")
+			require.Equal(t, workflowID, handle.GetWorkflowID())
+
+			result, err := handle.GetResult()
+			require.NoError(t, err)
+			require.Equal(t, tc.name+"-done", result)
+
+			enqueued, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDPrefix(workflowID))
+			require.NoError(t, err)
+			require.Len(t, enqueued, 1, "the retry enqueued nothing new")
+		})
+	}
+}
+
 func enqueueChildCaller(ctx Context, in enqueueDedupCallerInput) (string, error) {
 	handle, err := Enqueue[string](ctx, in.Queue, in.WorkflowName, in.Input)
 	if err != nil {

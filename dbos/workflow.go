@@ -2758,8 +2758,9 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 			// The caller owns the transaction: no commit, no retry.
 			enqueuedID, err = c.insertEnqueuedWorkflow(uncancellableCtx, userTx, status, creatorXID, queueName, params, false)
 		} else {
-			// Outside of a workflow.
-			enqueuedID, err = func() (string, error) {
+			// Outside of a workflow. The ID and creator token are the same on every attempt, so a
+			// retry after a commit whose reply was lost finds its own row.
+			enqueuedID, err = sysdb.RetryWithResult(c, func() (string, error) {
 				tx, err := c.systemDB.Pool().BeginTx(uncancellableCtx, TxOptions{})
 				if err != nil {
 					return "", models.NewWorkflowExecutionError(workflowID, fmt.Errorf("failed to begin transaction: %w", err))
@@ -2773,7 +2774,7 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 					return "", fmt.Errorf("failed to commit transaction: %w", err)
 				}
 				return enqueuedID, nil
-			}()
+			}, sysdb.WithRetrierLogger(c.logger))
 		}
 		if err != nil {
 			if returnExisting && errors.Is(err, ErrQueueDeduplicated) {
