@@ -195,6 +195,7 @@ func TestConductorClientConfig(t *testing.T) {
 		"a URL without a key":           {ConductorURL: "wss://example.com", AppName: "app"},
 		"a key without an app name":     {ConductorAPIKey: "key"},
 		"a key with a sharded database": {ConductorAPIKey: "key", AppName: "app", Sharding: true},
+		"a key with external stores":    {ConductorAPIKey: "key", AppName: "app", ExternalStores: []ExternalStore{&memoryExternalStore{id: "s"}}},
 	}
 	for name, config := range refused {
 		t.Run(name, func(t *testing.T) {
@@ -277,6 +278,14 @@ func TestConductorClientEveryMethod(t *testing.T) {
 		}},
 		"ReadStreamAsync": {refuses, func(c Client) error {
 			_, err := c.ReadStreamAsync(c, "wf", "key")
+			return err
+		}},
+		"StoreExternalObject": {refuses, func(c Client) error {
+			_, err := c.StoreExternalObject(c, "value", WithExternalObjectOwner("wf-id"))
+			return err
+		}},
+		"LoadExternalObject": {refuses, func(c Client) error {
+			_, err := c.LoadExternalObject(c, ExternalObjectRef{Version: 1, Store: "s3://bucket", Key: "key"})
 			return err
 		}},
 		"RetrieveWorkflow": {sends, func(c Client) error {

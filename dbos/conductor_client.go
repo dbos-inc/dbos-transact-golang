@@ -45,6 +45,8 @@ func newConductorClient(ctx context.Context, config ClientConfig) (Client, error
 		return nil, models.NewInitializationError("a Client with a ConductorAPIKey requires the AppName of the application it reaches")
 	case config.Sharding:
 		return nil, models.NewInitializationError("Sharding is not supported with a ConductorAPIKey")
+	case len(config.ExternalStores) > 0:
+		return nil, models.NewInitializationError("ExternalStores are not supported with a ConductorAPIKey")
 	}
 	factory := registeredConductorClientFactory()
 	if factory == nil {

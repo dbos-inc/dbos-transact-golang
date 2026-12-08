@@ -361,3 +361,25 @@ func LoadExternalObject[R any](ctx Client, ref ExternalObjectRef, opts ...LoadEx
 	}
 	return mocked, nil
 }
+
+// checkExternalStores errors unless each configured store is set and has its own ID.
+func checkExternalStores(stores []ExternalStore) error {
+	counts := make(map[string]int, len(stores))
+	for i, store := range stores {
+		if store == nil {
+			return fmt.Errorf("externalStores[%d] is nil", i)
+		}
+		counts[store.StoreID()]++
+	}
+	var repeated []string
+	for id, n := range counts {
+		if n > 1 {
+			repeated = append(repeated, id)
+		}
+	}
+	if len(repeated) > 0 {
+		slices.Sort(repeated)
+		return fmt.Errorf("Each external store needs its own store ID, but these repeat: %s", strings.Join(repeated, ", "))
+	}
+	return nil
+}
