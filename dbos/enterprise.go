@@ -9,7 +9,7 @@ package dbos
 //
 // The commercial module's init() function registers a Conductor constructor, an
 // auto-upgrade pass constructor, a sharded system database backend, a suspend
-// mode backend, and a Kafka integration constructor.
+// mode backend, an external storage constructor, and a Kafka integration constructor.
 //
 // The other direction, what the enterprise module may use from OSS beyond the
 // public API, is declared in package dbos/internals.

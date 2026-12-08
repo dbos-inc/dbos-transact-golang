@@ -149,6 +149,8 @@ type gobSerializer struct{}
 //   - []any as "[]interface {}"
 //   - internal types, under "*sysdb.DebounceResult", "*dbos.plainError" and "dbos.jsonRecord"
 //
+// It stores an ExternalObjectRef as its JSON, under the record name "ExternalObjectRef".
+//
 // Plain gob drops a pointer to a zero value: a WorkflowStatus's ConfigName pointing to "" replays as nil,
 // and so does a zero in aggregate rows nested in a listed workflow's input or output, where a NULL group fails to encode.
 func NewGobSerializer() Serializer[any] {
