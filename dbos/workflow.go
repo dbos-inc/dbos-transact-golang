@@ -1162,6 +1162,13 @@ func (c *dbosContext) activeExecutionsOf(workflowID string) []activeWorkflowEntr
 	return entries
 }
 
+// releaseIfIdle drops what external storage keeps for a workflow once its last execution here has ended.
+func (c *dbosContext) releaseIfIdle(workflowID string) {
+	if c.externalStorage != nil && len(c.activeExecutionsOf(workflowID)) == 0 {
+		c.externalStorage.ReleaseWorkflow(workflowID)
+	}
+}
+
 // countActiveWorkflowsForQueue counts this executor's running workflows on a queue, across every partition.
 func (c *dbosContext) countActiveWorkflowsForQueue(queueName string) int {
 	return c.countActiveWorkflows(func(e activeWorkflowEntry) bool { return e.queueName == queueName })
@@ -2126,7 +2133,12 @@ func (c *dbosContext) executeWorkflow(fn WorkflowFunc, input any, exec workflowE
 			key := executionKey{workflowID: workflowID, ownerXID: exec.ownerXID}
 			c.activeExecutions.Store(key, activeWorkflowEntry{workflowID: workflowID, shardKey: exec.shardKey, queueName: exec.queueName, queuePartitionKey: exec.queuePartitionKey, cancel: cancelWorkflow})
 			var removeOnce sync.Once
-			removeActive = func() { removeOnce.Do(func() { c.activeExecutions.Delete(key) }) }
+			removeActive = func() {
+				removeOnce.Do(func() {
+					c.activeExecutions.Delete(key)
+					c.releaseIfIdle(workflowID)
+				})
+			}
 		}
 		defer removeActive()
 
