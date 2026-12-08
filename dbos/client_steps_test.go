@@ -438,6 +438,15 @@ func TestClientSteps(t *testing.T) {
 				return fmt.Sprintf("%v|%t", values, closed), err
 			},
 		},
+		"storeExternalObject": {
+			// A client with no store records the refusal as its step's error.
+			steps: []string{"DBOSClient.storeExternalObject"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				ref, err := StoreExternalObject(remote, "value", WithExternalObjectOwner(t.WorkflowID))
+				return ref.Key, err
+			},
+			err: "External objects require ExternalStores",
+		},
 		"cancelWorkflow": {
 			steps: []string{"DBOSClient.cancelWorkflow"},
 			call: func(remote Client, t clientStepTargets) (string, error) {
@@ -1110,6 +1119,13 @@ func TestClientSteps(t *testing.T) {
 				return SendBulk(remote, []SendMessage{{DestinationID: t.WorkflowID, Message: "tx", Topic: "topic"}}, WithSendTransaction(struct{}{}))
 			},
 		},
+		"loadExternalObject": {
+			message: "DBOSClient.loadExternalObject cannot be called from a workflow; call it from a step",
+			call: func(remote Client, t clientStepTargets) error {
+				_, err := LoadExternalObject[string](remote, ExternalObjectRef{Version: 1, Store: "s3://bucket", Key: "key"})
+				return err
+			},
+		},
 		"getResult with suspend": {
 			message: "DBOSClient.getResult cannot suspend",
 			call: func(remote Client, t clientStepTargets) error {
@@ -1149,6 +1165,23 @@ func TestClientSteps(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("LoadExternalObjectIsAllowedInAStep", func(t *testing.T) {
+		targets := newTargets(t)
+		// In a step the load is allowed, and gets as far as the client's missing store.
+		stepCall = func(remote Client, t clientStepTargets) (string, error) {
+			_, err := LoadExternalObject[string](remote, ExternalObjectRef{Version: 1, Store: "s3://bucket", Key: "key"})
+			if err == nil {
+				return "", errors.New("loaded without a store")
+			}
+			return err.Error(), nil
+		}
+		handle, err := RunWorkflow(serverCtx, steppingWorkflow, targets)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.Contains(t, result, "External objects require ExternalStores")
+	})
 
 	t.Run("AFailedEnqueueRecordsItsErrorAndNoChild", func(t *testing.T) {
 		targets := newTargets(t)

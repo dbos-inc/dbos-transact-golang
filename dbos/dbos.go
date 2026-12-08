@@ -234,6 +234,8 @@ type Client interface {
 	GetEvent(_ Client, targetWorkflowID string, key string, timeout time.Duration) (any, error)                             // Get a key-value event from a target workflow. Returns an opaque envelope; call dbos.GetEvent[R] instead to receive the decoded value
 	ReadStream(_ Client, workflowID string, key string, opts ...ReadStreamOption) ([]any, bool, error)                      // Read values from a durable stream (blocks until workflow inactive or stream closed)
 	ReadStreamAsync(_ Client, workflowID string, key string) (<-chan StreamValue[any], error)                               // Read values from a durable stream asynchronously
+	StoreExternalObject(_ Client, value any, opts ...StoreExternalObjectOption) (ExternalObjectRef, error)                  // Upload a value to an external store and return a ref to it; call dbos.StoreExternalObject instead
+	LoadExternalObject(_ Client, ref ExternalObjectRef, opts ...LoadExternalObjectOption) (any, error)                      // Load the value a ref points to; returns an opaque envelope, call dbos.LoadExternalObject[R] instead
 
 	// Workflow management
 	RetrieveWorkflow(_ Client, workflowID string) (WorkflowHandle[any], error)                                               // Get a handle to an existing workflow

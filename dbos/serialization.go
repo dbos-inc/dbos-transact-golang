@@ -164,6 +164,7 @@ type jsonRecord struct {
 // jsonRecordTypes are the SDK's own records that the gob serializer stores as a jsonRecord, by record name.
 var jsonRecordTypes = map[string]reflect.Type{
 	"getEventResult":         reflect.TypeFor[*getEventResult](),
+	"ExternalObjectRef":      reflect.TypeFor[ExternalObjectRef](),
 	"clientHandleRecord":     reflect.TypeFor[clientHandleRecord](),
 	"[]clientHandleRecord":   reflect.TypeFor[[]clientHandleRecord](),
 	"clientStreamRecord":     reflect.TypeFor[clientStreamRecord](),
