@@ -517,6 +517,9 @@ func (c *dbosContext) RegisterQueue(_ Client, name string, options ...QueueOptio
 			return client.RegisterQueue(client, name, options...)
 		})
 	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("RegisterQueue")
+	}
 	if c.queueRunner.isInternalQueue(name) {
 		err := models.NewInvalidOptionError(fmt.Sprintf("cannot register queue %q: the name is reserved for a DBOS internal queue", name))
 		c.logger.Error("queue name conflict", "queue_name", name, "error", err)
@@ -625,6 +628,9 @@ func RetrieveQueue(ctx Client, name string) (Queue, error) {
 }
 
 func (c *dbosContext) RetrieveQueue(_ Client, name string) (Queue, error) {
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("RetrieveQueue")
+	}
 	cfg, err := sysdb.RetryWithResult(c, func() (*models.QueueConfig, error) {
 		return c.systemDB.GetQueue(c, nil, name)
 	}, sysdb.WithRetrierLogger(c.logger))
@@ -669,6 +675,9 @@ func (c *dbosContext) ListQueues(_ Client, opts ...ListQueuesOption) ([]Queue, e
 		return clientQueuesStep(host, "listQueues", func() ([]Queue, error) {
 			return client.ListQueues(client, opts...)
 		})
+	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("ListQueues")
 	}
 	var options listQueuesOptions
 	for _, opt := range opts {
@@ -720,6 +729,9 @@ func (c *dbosContext) DeleteQueue(_ Client, name string) error {
 		return clientStepErr(host, "deleteQueue", func() error {
 			return client.DeleteQueue(client, name)
 		})
+	}
+	if c.conductorClient != nil {
+		return conductorRefusal("DeleteQueue")
 	}
 	if st, ok := c.Value(workflowStateKey).(*workflowState); ok && st != nil && !st.isWithinStep {
 		_, err := runAsTxnOrStep(c, c.systemDB.Sharded(), func(ctx context.Context, tx Tx) (any, error) {

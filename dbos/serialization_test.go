@@ -3565,6 +3565,11 @@ func TestGobSerializerRoundTripsTheSDKsRecords(t *testing.T) {
 			{StepID: 1, StepName: "s", Output: str(""), Error: str(""), ChildWorkflowID: "c", ChildShardKey: "k", StartedAt: at, CompletedAt: at.Add(time.Nanosecond), Serialization: "DBOS_GOB"},
 			{StepID: 2, StepName: "t"},
 		},
+		"storedWorkflow": storedWorkflow{
+			Status: WorkflowStatus{ID: "wf", Status: WorkflowStatusError, ConfigName: str(""), Timeout: 1500 * time.Millisecond, CreatedAt: at, Attributes: map[string]any{"k": "v"}, Serialization: "DBOS_GOB"},
+			Input:  str(""), Output: str("out"), Error: str("failed"),
+		},
+		"[]storedWorkflow": []storedWorkflow{{Status: WorkflowStatus{ID: "a"}}, {Status: WorkflowStatus{ID: "b"}, Error: str("")}},
 		"[]WorkflowAggregateRow": []WorkflowAggregateRow{
 			{Group: map[string]*string{"queue_name": nil, "workflow_name": str("wf"), "status": str("")}, Count: &big, MinCreatedAt: &big, MaxQueueWaitMs: &zero, MaxTotalLatencyMs: &zero},
 			{Group: map[string]*string{}, Count: &zero, MinCreatedAt: &zero},
@@ -3609,6 +3614,13 @@ func TestGobSerializerRoundTripsTheSDKsRecords(t *testing.T) {
 					got[i].StartedAt, got[i].CompletedAt = steps[i].StartedAt, steps[i].CompletedAt
 				}
 			}
+			if workflow, ok := record.(storedWorkflow); ok {
+				got, ok := decoded.(storedWorkflow)
+				require.True(t, ok, "decoded %T", decoded)
+				requireSameTime(t, workflow.Status.CreatedAt, got.Status.CreatedAt)
+				got.Status.CreatedAt = workflow.Status.CreatedAt
+				decoded = got
+			}
 			require.Equal(t, record, decoded)
 		})
 	}
@@ -3630,6 +3642,7 @@ func TestTheSDKsGobRegistrations(t *testing.T) {
 	}{
 		{`gob.RegisterName("*dbos.DBOSError", &Error{})`, "*dbos.DBOSError", &Error{}},
 		{`gob.Register(&PortableWorkflowError{})`, "*dbos.PortableWorkflowError", &PortableWorkflowError{}},
+		{`gob.RegisterName("*dbos.ConductorRequestError", &ConductorRequestError{})`, "*dbos.ConductorRequestError", &ConductorRequestError{}},
 		{`gob.Register(time.Time{})`, "time.Time", time.Time{}},
 		{`gob.Register(ScheduledWorkflowInput{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.ScheduledWorkflowInput", ScheduledWorkflowInput{}},
 		{`gob.Register(&sysdb.DebounceResult{})`, "*sysdb.DebounceResult", &sysdb.DebounceResult{}},

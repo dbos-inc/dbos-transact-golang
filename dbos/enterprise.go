@@ -66,6 +66,52 @@ func registeredConductorFactory() ConductorFactory {
 	return conductorFactory
 }
 
+// ConductorClientOptions configures the Conductor connection of a Client created with a Conductor API key.
+type ConductorClientOptions struct {
+	AppName string
+	URL     string
+	APIKey  string
+	Logger  *slog.Logger
+}
+
+// ConductorClient carries a Client's operations to its application through Conductor: each method sends one request and returns its reply.
+type ConductorClient interface {
+	CheckConnection(ctx context.Context) error
+	Shutdown(timeout time.Duration) error
+	ListWorkflows(ctx context.Context, input sysdb.ListWorkflowsDBInput) ([]WorkflowStatus, error) // Input, output and error as stored
+	ListSteps(ctx context.Context, input sysdb.GetWorkflowStepsInput, shardKey string) ([]sysdb.StepRow, error)
+	CancelWorkflows(ctx context.Context, input sysdb.CancelWorkflowsDBInput, shardKey string) error // shardKey: of every ID, "" for none
+	DeleteWorkflows(ctx context.Context, input sysdb.DeleteWorkflowsDBInput, shardKey string) error
+	ResumeWorkflows(ctx context.Context, input sysdb.ResumeWorkflowsDBInput, shardKey string) error
+	ForkWorkflow(ctx context.Context, input ForkWorkflowInput, shardKey string) (string, error)
+	RewindWorkflow(ctx context.Context, input models.RewindWorkflowInput, shardKey string) error
+	Enqueue(ctx context.Context, queueName string, options models.EnqueueOptions) (string, error) // Input encoded, workflow ID chosen
+	Send(ctx context.Context, input sysdb.WorkflowSendInput) error
+	GetEvent(ctx context.Context, workflowID, key, shardKey string) (value *string, serialization string, err error) // Reads once; nil while unset
+	SetWorkflowAttributes(ctx context.Context, input sysdb.SetWorkflowAttributesDBInput, shardKey string) error
+	SetWorkflowDelay(ctx context.Context, workflowID string, delay time.Duration, delayUntil time.Time, shardKey string) error // A delay runs from the executor's clock
+}
+
+type ConductorClientFactory func(opts ConductorClientOptions) (ConductorClient, error)
+
+var (
+	conductorClientFactoryMu sync.RWMutex
+	conductorClientFactory   ConductorClientFactory
+)
+
+// RegisterConductorClientFactory makes NewClient with a Conductor API key available. The commercial module calls it from its init function.
+func RegisterConductorClientFactory(f ConductorClientFactory) {
+	conductorClientFactoryMu.Lock()
+	defer conductorClientFactoryMu.Unlock()
+	conductorClientFactory = f
+}
+
+func registeredConductorClientFactory() ConductorClientFactory {
+	conductorClientFactoryMu.RLock()
+	defer conductorClientFactoryMu.RUnlock()
+	return conductorClientFactory
+}
+
 // AutoUpgradeOptions configures the auto-upgrade pass the commercial module builds.
 type AutoUpgradeOptions struct {
 	GracePeriod time.Duration // Config.AutoUpgradeGracePeriod
@@ -281,7 +327,7 @@ func (c *dbosContext) ResolveWorkflowName(workflowFn any) (string, error) {
 
 // EnqueueSerialized enqueues as Enqueue does, the input already serialized, and returns the enqueued ID.
 func (c *dbosContext) EnqueueSerialized(queueName, workflowName string, input models.EnqueueSerializedInput, opts ...EnqueueOption) (string, error) {
-	opts = append(slices.Clone(opts), func(o *enqueueOptions) { o.serialized = &input })
+	opts = append(slices.Clone(opts), func(o *models.EnqueueOptions) { o.Serialized = &input })
 	handle, err := c.Enqueue(c, queueName, workflowName, nil, opts...)
 	if err != nil {
 		return "", err

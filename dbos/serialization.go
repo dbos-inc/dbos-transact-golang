@@ -133,6 +133,7 @@ type gobSerializer struct{}
 // or these names, differently:
 //   - *Error as "*dbos.DBOSError"
 //   - *PortableWorkflowError as "*dbos.PortableWorkflowError"
+//   - *ConductorRequestError as "*dbos.ConductorRequestError"
 //   - time.Time as "time.Time"
 //   - ScheduledWorkflowInput as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.ScheduledWorkflowInput"
 //   - WorkflowStatus as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.WorkflowStatus"
@@ -169,6 +170,8 @@ var jsonRecordTypes = map[string]reflect.Type{
 	"queueCheckpoint":        reflect.TypeFor[queueCheckpoint](),
 	"[]queueCheckpoint":      reflect.TypeFor[[]queueCheckpoint](),
 	"[]StepRow":              reflect.TypeFor[[]sysdb.StepRow](),
+	"storedWorkflow":         reflect.TypeFor[storedWorkflow](),
+	"[]storedWorkflow":       reflect.TypeFor[[]storedWorkflow](),
 	"[]WorkflowAggregateRow": reflect.TypeFor[[]WorkflowAggregateRow](),
 	"[]StepAggregateRow":     reflect.TypeFor[[]StepAggregateRow](),
 	"VersionInfo":            reflect.TypeFor[VersionInfo](),
@@ -519,6 +522,7 @@ func init() {
 	// were encoded under it, and decode looks types up by name. Do not change this
 	// pin — it is what keeps v0-persisted error payloads decodable.
 	gob.RegisterName("*dbos.DBOSError", &Error{})
+	gob.RegisterName("*dbos.ConductorRequestError", &ConductorRequestError{})
 	gob.Register(&PortableWorkflowError{})
 	gob.Register(time.Time{})
 	// Register the scheduled workflow input so gob-serialized schedule firings
