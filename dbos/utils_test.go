@@ -334,8 +334,11 @@ func setWorkflowStatusPending(t *testing.T, dbosCtx Context, workflowID string) 
 	updateQuery := sysDB.Dialect().RewriteQuery(fmt.Sprintf(`UPDATE %sworkflow_status
 		SET status = $1, output = NULL, error = NULL, started_at_epoch_ms = NULL, updated_at = $2
 		WHERE workflow_uuid = $3`, sysDB.Dialect().SchemaPrefix(sysDB.Schema())))
-	_, err := sysDB.Pool().Exec(context.Background(), updateQuery,
-		WorkflowStatusPending, time.Now().UnixMilli(), workflowID)
+	err := sysdb.Retry(context.Background(), func() error {
+		_, err := sysDB.Pool().Exec(context.Background(), updateQuery,
+			WorkflowStatusPending, time.Now().UnixMilli(), workflowID)
+		return err
+	})
 	require.NoError(t, err, "failed to set workflow status to PENDING")
 }
 

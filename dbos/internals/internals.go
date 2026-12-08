@@ -39,6 +39,10 @@ type Runtime interface {
 	RegisterKafkaConsumer(consumer any) error
 	// ConfigureKafka sets the configuration handed to the Kafka integration factory at launch; refused after launch.
 	ConfigureKafka(config any) error
+	// EnqueueSerialized enqueues as Enqueue does, the input already serialized, and returns the enqueued ID.
+	EnqueueSerialized(queueName, workflowName string, input EnqueueSerializedInput, opts ...dbos.EnqueueOption) (string, error)
+	// CheckSerialization errors unless this application can read values stored in serialization.
+	CheckSerialization(serialization string) error
 }
 
 // RuntimeOf returns the Runtime "view" of a Context created by dbos.NewContext.
@@ -65,6 +69,11 @@ type (
 	RewindWorkflowsInput       = sysdb.RewindWorkflowsDBInput
 	EnqueueWorkflowsInput      = sysdb.EnqueueWorkflowsDBInput
 	SetWorkflowAttributesInput = sysdb.SetWorkflowAttributesDBInput
+	GetWorkflowStepsInput      = sysdb.GetWorkflowStepsInput
+	StepRow                    = sysdb.StepRow
+	WorkflowSendInput          = sysdb.WorkflowSendInput
+	WorkflowSendRow            = sysdb.WorkflowSendRow
+	EnqueueSerializedInput     = models.EnqueueSerializedInput
 
 	Tx        = sysdb.Tx        // A transaction on the system database pool
 	TxOptions = sysdb.TxOptions // Options for Pool().BeginTx
@@ -76,6 +85,11 @@ type (
 	ShardingBackendFactory = sysdb.ShardingBackendFactory
 	HeldLock               = sysdb.HeldLock // A lock its holder renews in place and releases
 )
+
+// WithSkipSerialization lists each workflow's input, output and error as stored, not decoded.
+func WithSkipSerialization() dbos.ListWorkflowsOption {
+	return func(input *models.ListWorkflowsInput) { input.SkipSerialization = true }
+}
 
 // GlobalShardKey is the shard key of every row in a global table: queues, schedules,
 // application versions, and the migration version row.

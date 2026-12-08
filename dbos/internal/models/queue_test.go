@@ -1,6 +1,7 @@
 package models
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -39,4 +40,15 @@ func TestQueueConfigResolveLimits(t *testing.T) {
 	both.PartitionQueue = true
 	require.False(t, both.IsLegacyPartitioned())
 	require.Equal(t, limited.ResolveLimits(), both.ResolveLimits())
+}
+
+func TestRateLimiterPeriodSurvivesJSON(t *testing.T) {
+	for ms := int64(0); ms <= 100_000; ms++ { // Truncation read 1.001s back as 1.000999999s, and 2.09s as 2.089999999s.
+		limiter := RateLimiter{Limit: 1, Period: time.Duration(ms) * time.Millisecond}
+		encoded, err := json.Marshal(limiter)
+		require.NoError(t, err)
+		var decoded RateLimiter
+		require.NoError(t, json.Unmarshal(encoded, &decoded))
+		require.Equal(t, limiter, decoded)
+	}
 }

@@ -1961,7 +1961,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 			return nil, err
 		}
 		existingID, lookupErr := sysdb.RetryWithResult(c, func() (*string, error) {
-			return c.systemDB.GetDeduplicatedWorkflow(uncancellableCtx, queueName, params.DeduplicationID)
+			return c.systemDB.GetDeduplicatedWorkflow(uncancellableCtx, nil, queueName, params.DeduplicationID)
 		}, sysdb.WithRetrierLogger(c.logger))
 		if lookupErr != nil {
 			return nil, models.NewWorkflowExecutionError(workflowID, fmt.Errorf("looking up deduplicated workflow: %w", lookupErr))
@@ -2468,6 +2468,7 @@ type enqueueOptions struct {
 	txSet               bool
 	shardKey            *string
 	parent              *enqueueParent
+	serialized          *models.EnqueueSerializedInput // set by EnqueueSerialized
 }
 
 // enqueueParent is the workflow a bound client enqueues from, in another system database.
@@ -2569,7 +2570,8 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	// Default the version to this context's own only when the enqueueing context runs
 	// workflows (not a client) and the workflow is aimed at the enqueueing context's application;
 	// otherwise leave it unset, to be dequeued at the owning application's latest version.
-	if params.applicationVersion == "" && !c.config.isClient &&
+	// A serialized enqueue comes from a client, so it is left unset as a client leaves it.
+	if params.applicationVersion == "" && !c.config.isClient && params.serialized == nil &&
 		(params.applicationName == "" || params.applicationName == c.ownerAppName()) {
 		params.applicationVersion = c.GetApplicationVersion()
 	}
@@ -2647,15 +2649,22 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 
 	// Encode input and determine serialization format. The format is the enqueued
 	// workflow's own, never inherited from a portable workflow doing the enqueue.
-	_, isPortableArgs := input.(PortableWorkflowArgs)
-	var configName string
-	if params.configName != nil {
-		configName = *params.configName
-	}
-	portable := params.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, configName)
-	encodedInput, serialization, err := encodeWorkflowInput(c, input, portable)
-	if err != nil {
-		return nil, err
+	var encodedInput *string
+	var serialization string
+	if params.serialized != nil {
+		encodedInput, serialization = params.serialized.Input, params.serialized.Serialization
+	} else {
+		_, isPortableArgs := input.(PortableWorkflowArgs)
+		var configName string
+		if params.configName != nil {
+			configName = *params.configName
+		}
+		portable := params.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, configName)
+		var err error
+		encodedInput, serialization, err = encodeWorkflowInput(c, input, portable)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// A debounced enqueue is always DELAYED, even with a zero delay: the debounce key
@@ -2708,6 +2717,17 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		}
 		creatorXID = params.parent.creatorXID
 	}
+	if s := params.serialized; s != nil {
+		if s.ParentWorkflowID != "" {
+			status.ParentWorkflowID = s.ParentWorkflowID
+			if c.systemDB.Sharded() {
+				status.ParentShardKey = s.ParentShardKey
+			}
+		}
+		if s.CreatorXID != "" {
+			creatorXID = s.CreatorXID
+		}
+	}
 
 	for {
 		var enqueuedID string
@@ -2738,8 +2758,9 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 			// The caller owns the transaction: no commit, no retry.
 			enqueuedID, err = c.insertEnqueuedWorkflow(uncancellableCtx, userTx, status, creatorXID, queueName, params, false)
 		} else {
-			// Outside of a workflow.
-			enqueuedID, err = func() (string, error) {
+			// Outside of a workflow. The ID and creator token are the same on every attempt, so a
+			// retry after a commit whose reply was lost finds its own row.
+			enqueuedID, err = sysdb.RetryWithResult(c, func() (string, error) {
 				tx, err := c.systemDB.Pool().BeginTx(uncancellableCtx, TxOptions{})
 				if err != nil {
 					return "", models.NewWorkflowExecutionError(workflowID, fmt.Errorf("failed to begin transaction: %w", err))
@@ -2753,7 +2774,7 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 					return "", fmt.Errorf("failed to commit transaction: %w", err)
 				}
 				return enqueuedID, nil
-			}()
+			}, sysdb.WithRetrierLogger(c.logger))
 		}
 		if err != nil {
 			if returnExisting && errors.Is(err, ErrQueueDeduplicated) {
@@ -2809,8 +2830,8 @@ func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, 
 	return newWorkflowPollingHandle[any](c, enqueuedID, shardKey), nil
 }
 
-// Insert the enqueued workflow and lookup any existing deduplicated workflow if
-// a serialization error is raised AND the policy is return existing.
+// Insert the enqueued workflow and, under the return-existing policy, look up the workflow
+// holding its deduplication ID when the insert collides with it. The lookup reads in tx.
 func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status WorkflowStatus, creatorXID string, queueName string, params *enqueueOptions, returnExisting bool) (string, error) {
 	insertInput := sysdb.InsertWorkflowStatusDBInput{
 		Status:         status,
@@ -2818,9 +2839,18 @@ func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status 
 		CreatorXID:     &creatorXID,
 		RejectExisting: params.workflowIDReuse == WorkflowIDReusePolicyReject,
 	}
+	if returnExisting {
+		// A collision aborts a Postgres transaction: the savepoint lets it read the holder.
+		if _, err := tx.Exec(ctx, "SAVEPOINT dbos_enqueue"); err != nil {
+			return "", models.NewWorkflowExecutionError(status.ID, fmt.Errorf("failed to create savepoint: %w", err))
+		}
+	}
 	if _, err := c.systemDB.InsertWorkflowStatus(ctx, insertInput); err != nil {
 		if returnExisting && errors.Is(err, ErrQueueDeduplicated) {
-			existingID, lookupErr := c.systemDB.GetDeduplicatedWorkflow(ctx, queueName, params.deduplicationID)
+			if _, rbErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT dbos_enqueue"); rbErr != nil {
+				return "", models.NewWorkflowExecutionError(status.ID, fmt.Errorf("failed to roll back to savepoint: %w", rbErr))
+			}
+			existingID, lookupErr := c.systemDB.GetDeduplicatedWorkflow(ctx, tx, queueName, params.deduplicationID)
 			if lookupErr != nil {
 				return "", models.NewWorkflowExecutionError(status.ID, fmt.Errorf("looking up deduplicated workflow: %w", lookupErr))
 			}
@@ -6859,6 +6889,9 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 		ParentShardKeys:    params.ParentShardKeys,
 	}
 
+	decodeInput := params.LoadInput && !params.SkipSerialization
+	decodeOutput := params.LoadOutput && !params.SkipSerialization
+
 	// Call the context method to list workflows
 	var workflows []WorkflowStatus
 	var err error
@@ -6875,7 +6908,7 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 			if err != nil {
 				return nil, err
 			}
-			if err := c.decodeWorkflowsInputOutput(listed, params.LoadInput, params.LoadOutput); err != nil {
+			if err := c.decodeWorkflowsInputOutput(listed, decodeInput, decodeOutput); err != nil {
 				return nil, err
 			}
 			return listed, nil
@@ -6894,7 +6927,7 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 	}
 
 	// Deserialize Input and Output fields if they were loaded
-	if err := c.decodeWorkflowsInputOutput(workflows, params.LoadInput, params.LoadOutput); err != nil {
+	if err := c.decodeWorkflowsInputOutput(workflows, decodeInput, decodeOutput); err != nil {
 		return nil, err
 	}
 

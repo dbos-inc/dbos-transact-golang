@@ -128,9 +128,61 @@ func (j *jsonSerializer[T]) Decode(data *string) (T, error) {
 type gobSerializer struct{}
 
 // NewGobSerializer returns a new gob-based serializer.
+//
+// The SDK registers these types with gob; an application must not register them,
+// or these names, differently:
+//   - *Error as "*dbos.DBOSError"
+//   - *PortableWorkflowError as "*dbos.PortableWorkflowError"
+//   - time.Time as "time.Time"
+//   - ScheduledWorkflowInput as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.ScheduledWorkflowInput"
+//   - WorkflowStatus as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.WorkflowStatus"
+//   - []WorkflowStatus as "[]models.WorkflowStatus"
+//   - *WorkflowSchedule as "*models.WorkflowSchedule"
+//   - []WorkflowSchedule as "[]models.WorkflowSchedule"
+//   - VersionInfo as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.VersionInfo"
+//   - []VersionInfo as "[]sysdb.VersionInfo"
+//   - ApplicationRowCounts as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts"
+//   - []WorkflowAggregateRow as "[]sysdb.WorkflowAggregateRow"
+//   - []StepAggregateRow as "[]sysdb.StepAggregateRow"
+//   - map[string]any as "map[string]interface {}"
+//   - []any as "[]interface {}"
+//   - internal types, under "*sysdb.DebounceResult", "*dbos.plainError" and "dbos.jsonRecord"
+//
+// Plain gob drops a pointer to a zero value: a WorkflowStatus's ConfigName pointing to "" replays as nil,
+// and so does a zero in aggregate rows nested in a listed workflow's input or output, where a NULL group fails to encode.
 func NewGobSerializer() Serializer[any] {
 	return &gobSerializer{}
 }
+
+// jsonRecord is how the gob serializer stores one of the SDK's own records: its JSON, under the record's name.
+type jsonRecord struct {
+	Record string
+	JSON   []byte
+}
+
+// jsonRecordTypes are the SDK's own records that the gob serializer stores as a jsonRecord, by record name.
+var jsonRecordTypes = map[string]reflect.Type{
+	"getEventResult":         reflect.TypeFor[*getEventResult](),
+	"clientHandleRecord":     reflect.TypeFor[clientHandleRecord](),
+	"[]clientHandleRecord":   reflect.TypeFor[[]clientHandleRecord](),
+	"clientStreamRecord":     reflect.TypeFor[clientStreamRecord](),
+	"queueCheckpoint":        reflect.TypeFor[queueCheckpoint](),
+	"[]queueCheckpoint":      reflect.TypeFor[[]queueCheckpoint](),
+	"[]StepRow":              reflect.TypeFor[[]sysdb.StepRow](),
+	"[]WorkflowAggregateRow": reflect.TypeFor[[]WorkflowAggregateRow](),
+	"[]StepAggregateRow":     reflect.TypeFor[[]StepAggregateRow](),
+	"VersionInfo":            reflect.TypeFor[VersionInfo](),
+	"[]VersionInfo":          reflect.TypeFor[[]VersionInfo](),
+	"ApplicationRowCounts":   reflect.TypeFor[sysdb.ApplicationRowCounts](),
+}
+
+var jsonRecordNames = func() map[reflect.Type]string {
+	names := make(map[reflect.Type]string, len(jsonRecordTypes))
+	for name, t := range jsonRecordTypes {
+		names[t] = name
+	}
+	return names
+}()
 
 func (g *gobSerializer) Name() string {
 	return "DBOS_GOB"
@@ -140,6 +192,13 @@ func (g *gobSerializer) Encode(data any) (*string, error) {
 	if isNilValue(data) {
 		marker := string(nilMarker)
 		return &marker, nil
+	}
+	if name, ok := jsonRecordNames[reflect.TypeOf(data)]; ok {
+		encoded, err := json.Marshal(data)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode %s record: %w", name, err)
+		}
+		data = jsonRecord{Record: name, JSON: encoded}
 	}
 
 	var buf bytes.Buffer
@@ -165,6 +224,17 @@ func (g *gobSerializer) Decode(data *string) (any, error) {
 	dec := gob.NewDecoder(bytes.NewReader(decodedBytes))
 	if err := dec.Decode(&result); err != nil {
 		return nil, fmt.Errorf("failed to gob decode data: %w", err)
+	}
+	if record, ok := result.(jsonRecord); ok {
+		recordType, known := jsonRecordTypes[record.Record]
+		if !known {
+			return nil, fmt.Errorf("failed to gob decode data: unknown record %q", record.Record)
+		}
+		decoded := reflect.New(recordType)
+		if err := json.Unmarshal(record.JSON, decoded.Interface()); err != nil {
+			return nil, fmt.Errorf("failed to decode %s record: %w", record.Record, err)
+		}
+		return decoded.Elem().Interface(), nil
 	}
 
 	return result, nil
@@ -459,23 +529,19 @@ func init() {
 	gob.Register(&sysdb.DebounceResult{})
 	// The SDK's own step records, so a workflow with the gob serializer can record and replay them.
 	// The names are part of the stored format: exported types keep the name gob.Register gives them.
+	// Records in jsonRecordTypes are stored as a jsonRecord.
 	gob.RegisterName("*dbos.plainError", &plainError{})
-	gob.RegisterName("*dbos.getEventResult", &getEventResult{})
-	gob.RegisterName("dbos.clientHandleRecord", clientHandleRecord{})
-	gob.RegisterName("[]dbos.clientHandleRecord", []clientHandleRecord{})
-	gob.RegisterName("dbos.queueCheckpoint", queueCheckpoint{})
-	gob.RegisterName("[]dbos.queueCheckpoint", []queueCheckpoint{})
-	gob.RegisterName("dbos.clientStreamRecord", clientStreamRecord{})
+	gob.RegisterName("dbos.jsonRecord", jsonRecord{})
 	gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.WorkflowStatus", WorkflowStatus{})
 	gob.RegisterName("[]models.WorkflowStatus", []WorkflowStatus{})
-	gob.RegisterName("[]sysdb.StepRow", []sysdb.StepRow{})
-	gob.RegisterName("[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{})
-	gob.RegisterName("[]sysdb.StepAggregateRow", []StepAggregateRow{})
 	gob.RegisterName("*models.WorkflowSchedule", &WorkflowSchedule{})
 	gob.RegisterName("[]models.WorkflowSchedule", []WorkflowSchedule{})
+	// Public records also stored as a jsonRecord: registered for a value nested in an interface, and rows stored without one.
 	gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.VersionInfo", VersionInfo{})
 	gob.RegisterName("[]sysdb.VersionInfo", []VersionInfo{})
-	gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", sysdb.ApplicationRowCounts{})
+	gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", ApplicationRowCounts{})
+	gob.RegisterName("[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{})
+	gob.RegisterName("[]sysdb.StepAggregateRow", []StepAggregateRow{})
 	// Values the SDK decodes from JSON into listings (portable inputs and outputs, attributes).
 	gob.RegisterName("map[string]interface {}", map[string]any{})
 	gob.RegisterName("[]interface {}", []any{})

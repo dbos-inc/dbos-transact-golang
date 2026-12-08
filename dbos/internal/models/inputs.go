@@ -37,6 +37,8 @@ type ListWorkflowsInput struct {
 	IsDebounced      *bool
 	ShardKeys        []string
 	ParentShardKeys  []string
+
+	SkipSerialization bool // Input, output and error as stored, not decoded
 }
 
 // Docs for the exported option and input types below live on their public
@@ -178,3 +180,12 @@ type SetWorkflowAttributesInput struct {
 }
 
 type SetWorkflowAttributesOption func(*SetWorkflowAttributesInput)
+
+// EnqueueSerializedInput is an enqueue whose input arrives already serialized.
+type EnqueueSerializedInput struct {
+	Input            *string
+	Serialization    string
+	ParentWorkflowID string
+	ParentShardKey   string
+	CreatorXID       string // Empty draws a fresh one
+}

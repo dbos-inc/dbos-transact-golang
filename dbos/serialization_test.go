@@ -8,8 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -3528,4 +3535,208 @@ func TestAPlainErrorReadBackIsStoredAsItsMessage(t *testing.T) {
 	require.NotNil(t, stepError)
 	assert.Equal(t, "child failed", *workflowError)
 	assert.Equal(t, "child failed", *stepError)
+}
+
+func TestGobSerializerRoundTripsTheSDKsRecords(t *testing.T) {
+	big := int64(1<<53 + 1)
+	zero := int64(0)
+	zeroInt := 0
+	str := func(s string) *string { return &s }
+	at := time.Unix(0, 1_700_000_000_123_456_789) // Local, as the system database's times
+	records := map[string]any{
+		"getEventResult":       &getEventResult{Value: str(""), Serialization: "custom"},
+		"clientHandleRecord":   clientHandleRecord{WorkflowID: "wf", ShardKey: "shard"},
+		"[]clientHandleRecord": []clientHandleRecord{{WorkflowID: "a"}, {WorkflowID: "b", ShardKey: "s"}},
+		"clientStreamRecord": clientStreamRecord{
+			Values: []streamEntryWithSerialization{{Value: "", Serialization: "DBOS_JSON"}, {Value: "v", Serialization: PortableSerializerName}},
+			Closed: true,
+		},
+		"queueCheckpoint": queueCheckpoint{
+			Config: QueueConfig{Name: "q", WorkerConcurrency: &zeroInt, GlobalConcurrency: &zeroInt, PriorityEnabled: true,
+				RateLimit: &RateLimiter{Limit: 1, Period: 2090 * time.Millisecond}, PartitionQueue: true,
+				PartitionConcurrency: &zeroInt, PartitionWorkerConcurrency: &zeroInt, PartitionRateLimit: &RateLimiter{}, ApplicationName: "app"},
+			BasePollingInterval: 2090 * time.Millisecond, MaxPollingInterval: time.Duration(big), DatabaseBacked: true,
+		},
+		"[]queueCheckpoint": []queueCheckpoint{
+			{Config: QueueConfig{Name: "a", GlobalConcurrency: &zeroInt, RateLimit: &RateLimiter{}}},
+			{Config: QueueConfig{Name: "b", RateLimit: &RateLimiter{Limit: 2, Period: 1001 * time.Millisecond}}, BasePollingInterval: time.Second},
+		},
+		"[]StepRow": []sysdb.StepRow{
+			{StepID: 1, StepName: "s", Output: str(""), Error: str(""), ChildWorkflowID: "c", ChildShardKey: "k", StartedAt: at, CompletedAt: at.Add(time.Nanosecond), Serialization: "DBOS_GOB"},
+			{StepID: 2, StepName: "t"},
+		},
+		"[]WorkflowAggregateRow": []WorkflowAggregateRow{
+			{Group: map[string]*string{"queue_name": nil, "workflow_name": str("wf"), "status": str("")}, Count: &big, MinCreatedAt: &big, MaxQueueWaitMs: &zero, MaxTotalLatencyMs: &zero},
+			{Group: map[string]*string{}, Count: &zero, MinCreatedAt: &zero},
+			{},
+		},
+		"[]StepAggregateRow": []StepAggregateRow{
+			{Group: map[string]*string{"status": nil, "function_name": str("")}, Count: &big, MaxDurationMs: &zero},
+			{},
+		},
+		"VersionInfo":          VersionInfo{ID: "id", Name: "v1", Timestamp: big, CreatedAt: big, ApplicationName: "app"},
+		"[]VersionInfo":        []VersionInfo{{ID: "a", Name: "v1", Timestamp: big, CreatedAt: big}, {ID: "b"}},
+		"ApplicationRowCounts": sysdb.ApplicationRowCounts{Queues: big, Schedules: 0, Versions: 1, Workflows: big, Steps: big},
+	}
+	require.Len(t, records, len(jsonRecordTypes), "every record the gob serializer stores as JSON has a case here")
+
+	serializer := NewGobSerializer()
+	for name, record := range records {
+		t.Run(name, func(t *testing.T) {
+			require.Contains(t, jsonRecordTypes, name)
+			encoded, err := serializer.Encode(record)
+			require.NoError(t, err)
+
+			// Stored as the record's JSON inside a jsonRecord.
+			raw, err := base64.StdEncoding.DecodeString(*encoded)
+			require.NoError(t, err)
+			var stored any
+			require.NoError(t, gob.NewDecoder(bytes.NewReader(raw)).Decode(&stored))
+			recordJSON, err := json.Marshal(record)
+			require.NoError(t, err)
+			require.Equal(t, jsonRecord{Record: name, JSON: recordJSON}, stored)
+
+			decoded, err := serializer.Decode(encoded)
+			require.NoError(t, err)
+			if steps, ok := record.([]sysdb.StepRow); ok {
+				// A time comes back as the same instant and offset; where Local is UTC its Location reads back as UTC, as through JSON.
+				got, ok := decoded.([]sysdb.StepRow)
+				require.True(t, ok, "decoded %T", decoded)
+				require.Len(t, got, len(steps))
+				for i := range steps {
+					requireSameTime(t, steps[i].StartedAt, got[i].StartedAt)
+					requireSameTime(t, steps[i].CompletedAt, got[i].CompletedAt)
+					got[i].StartedAt, got[i].CompletedAt = steps[i].StartedAt, steps[i].CompletedAt
+				}
+			}
+			require.Equal(t, record, decoded)
+		})
+	}
+}
+
+func requireSameTime(t *testing.T, want, got time.Time) {
+	t.Helper()
+	require.True(t, want.Equal(got), "want %v, got %v", want, got)
+	_, wantOffset := want.Zone()
+	_, gotOffset := got.Zone()
+	require.Equal(t, wantOffset, gotOffset)
+}
+
+func TestTheSDKsGobRegistrations(t *testing.T) {
+	registered := []struct {
+		call  string
+		name  string
+		value any
+	}{
+		{`gob.RegisterName("*dbos.DBOSError", &Error{})`, "*dbos.DBOSError", &Error{}},
+		{`gob.Register(&PortableWorkflowError{})`, "*dbos.PortableWorkflowError", &PortableWorkflowError{}},
+		{`gob.Register(time.Time{})`, "time.Time", time.Time{}},
+		{`gob.Register(ScheduledWorkflowInput{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.ScheduledWorkflowInput", ScheduledWorkflowInput{}},
+		{`gob.Register(&sysdb.DebounceResult{})`, "*sysdb.DebounceResult", &sysdb.DebounceResult{}},
+		{`gob.RegisterName("*dbos.plainError", &plainError{})`, "*dbos.plainError", &plainError{}},
+		{`gob.RegisterName("dbos.jsonRecord", jsonRecord{})`, "dbos.jsonRecord", jsonRecord{}},
+		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.WorkflowStatus", WorkflowStatus{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.WorkflowStatus", WorkflowStatus{}},
+		{`gob.RegisterName("[]models.WorkflowStatus", []WorkflowStatus{})`, "[]models.WorkflowStatus", []WorkflowStatus{}},
+		{`gob.RegisterName("*models.WorkflowSchedule", &WorkflowSchedule{})`, "*models.WorkflowSchedule", &WorkflowSchedule{}},
+		{`gob.RegisterName("[]models.WorkflowSchedule", []WorkflowSchedule{})`, "[]models.WorkflowSchedule", []WorkflowSchedule{}},
+		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.VersionInfo", VersionInfo{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.VersionInfo", VersionInfo{}},
+		{`gob.RegisterName("[]sysdb.VersionInfo", []VersionInfo{})`, "[]sysdb.VersionInfo", []VersionInfo{}},
+		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", ApplicationRowCounts{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", ApplicationRowCounts{}},
+		{`gob.RegisterName("[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{})`, "[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{}},
+		{`gob.RegisterName("[]sysdb.StepAggregateRow", []StepAggregateRow{})`, "[]sysdb.StepAggregateRow", []StepAggregateRow{}},
+		{`gob.RegisterName("map[string]interface {}", map[string]any{})`, "map[string]interface {}", map[string]any{}},
+		{`gob.RegisterName("[]interface {}", []any{})`, "[]interface {}", []any{}},
+	}
+
+	t.Run("each type is registered under its name", func(t *testing.T) {
+		// gob sends an interface value under the name its type was registered with.
+		for _, r := range registered {
+			var buf bytes.Buffer
+			value := r.value
+			require.NoError(t, gob.NewEncoder(&buf).Encode(&value), r.name)
+			assert.Contains(t, buf.String(), r.name)
+		}
+	})
+
+	t.Run("the SDK registers nothing else", func(t *testing.T) {
+		var want, got []string
+		for _, r := range registered {
+			want = append(want, r.call)
+		}
+		fset := token.NewFileSet()
+		err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return err
+			}
+			src, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			file, err := parser.ParseFile(fset, path, src, 0)
+			if err != nil {
+				return err
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+					if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "gob" && strings.HasPrefix(sel.Sel.Name, "Register") {
+						got = append(got, string(src[fset.Position(call.Pos()).Offset:fset.Position(call.End()).Offset]))
+					}
+				}
+				return true
+			})
+			return nil
+		})
+		require.NoError(t, err)
+		assert.ElementsMatch(t, want, got)
+	})
+}
+
+func TestGobSerializerPublicRecordsOutsideTheWrapper(t *testing.T) {
+	big := int64(1<<53 + 1)
+	group := "wf"
+	records := map[string]any{
+		"VersionInfo":            VersionInfo{ID: "id", Name: "v1", Timestamp: big, CreatedAt: big},
+		"[]VersionInfo":          []VersionInfo{{ID: "a", Name: "v1", Timestamp: big}},
+		"ApplicationRowCounts":   ApplicationRowCounts{Queues: big, Steps: 1},
+		"[]WorkflowAggregateRow": []WorkflowAggregateRow{{Group: map[string]*string{"workflow_name": &group}, Count: &big}},
+		"[]StepAggregateRow":     []StepAggregateRow{{Group: map[string]*string{"function_name": &group}, MaxDurationMs: &big}},
+	}
+	serializer := NewGobSerializer()
+	for name, record := range records {
+		t.Run(name+" nested in a listed workflow", func(t *testing.T) {
+			listed := []WorkflowStatus{{ID: "wf", Output: record, Input: []any{record}}}
+			encoded, err := serializer.Encode(listed)
+			require.NoError(t, err)
+			decoded, err := serializer.Decode(encoded)
+			require.NoError(t, err)
+			require.Equal(t, listed, decoded)
+		})
+		t.Run(name+" stored without the wrapper", func(t *testing.T) {
+			var buf bytes.Buffer
+			value := record
+			require.NoError(t, gob.NewEncoder(&buf).Encode(&value))
+			stored := base64.StdEncoding.EncodeToString(buf.Bytes())
+			decoded, err := serializer.Decode(&stored)
+			require.NoError(t, err)
+			require.Equal(t, record, decoded)
+		})
+	}
+}
+
+func TestGobSerializerRejectsABadRecord(t *testing.T) {
+	store := func(record jsonRecord) *string {
+		var buf bytes.Buffer
+		var value any = record
+		require.NoError(t, gob.NewEncoder(&buf).Encode(&value))
+		stored := base64.StdEncoding.EncodeToString(buf.Bytes())
+		return &stored
+	}
+	_, err := NewGobSerializer().Decode(store(jsonRecord{Record: "noSuchRecord", JSON: []byte(`{}`)}))
+	require.ErrorContains(t, err, `unknown record "noSuchRecord"`)
+	_, err = NewGobSerializer().Decode(store(jsonRecord{Record: "VersionInfo", JSON: []byte(`[1]`)}))
+	require.ErrorContains(t, err, "failed to decode VersionInfo record")
 }

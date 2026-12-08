@@ -71,7 +71,7 @@ type SystemDatabase interface {
 	RewindWorkflows(ctx context.Context, input RewindWorkflowsDBInput) error
 	CheckRewindable(ctx context.Context, workflowIDs []string, tx Tx) error
 
-	GetDeduplicatedWorkflow(ctx context.Context, queueName, deduplicationID string) (*string, error)
+	GetDeduplicatedWorkflow(ctx context.Context, tx Tx, queueName, deduplicationID string) (*string, error)
 	// EnqueueWorkflows inserts ENQUEUED workflows in one transaction, skipping existing IDs, and returns the IDs inserted.
 	EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBInput) ([]string, error)
 
@@ -4443,7 +4443,8 @@ func (s *SysDB) CheckChildWorkflow(ctx context.Context, workflowID string, funct
 
 // GetDeduplicatedWorkflow returns the ID of the workflow currently holding the
 // deduplication slot for (queueName, deduplicationID), or nil if the slot is free.
-func (s *SysDB) GetDeduplicatedWorkflow(ctx context.Context, queueName, deduplicationID string) (*string, error) {
+// It reads in tx when tx is not nil.
+func (s *SysDB) GetDeduplicatedWorkflow(ctx context.Context, tx Tx, queueName, deduplicationID string) (*string, error) {
 	if s.sharded {
 		return nil, unsupportedWhenSharded("Deduplication (a deduplication ID could only be unique within one shard key)")
 	}
@@ -4451,8 +4452,12 @@ func (s *SysDB) GetDeduplicatedWorkflow(ctx context.Context, queueName, deduplic
               FROM %sworkflow_status
               WHERE queue_name = $1 AND deduplication_id = $2`, s.dialect.SchemaPrefix(s.schema))
 
+	var db Querier = s.pool
+	if tx != nil {
+		db = tx
+	}
 	var workflowID *string
-	err := s.pool.QueryRow(ctx, query, queueName, deduplicationID).Scan(&workflowID)
+	err := db.QueryRow(ctx, query, queueName, deduplicationID).Scan(&workflowID)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, nil
@@ -7086,7 +7091,7 @@ func scanQueueRow(row Row) (*models.QueueConfig, error) {
 	if applicationName != nil {
 		q.ApplicationName = *applicationName
 	}
-	base := time.Duration(pollingIntervalSec * float64(time.Second))
+	base := time.Duration(math.Round(pollingIntervalSec * float64(time.Second)))
 	if base <= 0 {
 		base = models.DefaultBasePollingInterval
 	}
@@ -7101,7 +7106,7 @@ func rateLimitFromColumns(max *int, periodSec *float64) *models.RateLimiter {
 	}
 	var period time.Duration
 	if periodSec != nil {
-		period = time.Duration(*periodSec * float64(time.Second))
+		period = time.Duration(math.Round(*periodSec * float64(time.Second)))
 	}
 	return &models.RateLimiter{Limit: *max, Period: period}
 }
@@ -7919,9 +7924,22 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 		return "", "", errors.New("scheduled input encoder is not configured")
 	}
 
+	// One ID for every attempt, so a retry after a commit whose reply was lost enqueues nothing new.
+	now := time.Now()
+	workflowID := fmt.Sprintf("sched-%s-trigger-%s", scheduleName, now.Format(time.RFC3339Nano))
+	shardKey, err := RetryWithResult(ctx, func() (string, error) {
+		return s.triggerScheduleAs(ctx, scheduleName, workflowID, now)
+	}, WithRetrierLogger(s.logger))
+	if err != nil {
+		return "", "", err
+	}
+	return workflowID, shardKey, nil
+}
+
+func (s *SysDB) triggerScheduleAs(ctx context.Context, scheduleName, workflowID string, now time.Time) (string, error) {
 	tx, err := s.pool.BeginTx(ctx, TxOptions{})
 	if err != nil {
-		return "", "", fmt.Errorf("failed to begin transaction: %w", err)
+		return "", fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
@@ -7933,10 +7951,10 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 	}
 	schedule, err := s.GetSchedule(ctx, GetScheduleDBInput{ScheduleName: scheduleName, Tx: readTx})
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	if schedule == nil {
-		return "", "", fmt.Errorf("schedule not found: %s", scheduleName)
+		return "", fmt.Errorf("schedule not found: %s", scheduleName)
 	}
 
 	queueName := schedule.QueueName
@@ -7944,12 +7962,9 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 		queueName = models.InternalQueueName
 	}
 
-	now := time.Now()
-	workflowID := fmt.Sprintf("sched-%s-trigger-%s", scheduleName, now.Format(time.RFC3339Nano))
-
 	encodedInput, serName, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, now, schedule.Context)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to encode scheduled workflow input: %w", err)
+		return "", fmt.Errorf("failed to encode scheduled workflow input: %w", err)
 	}
 
 	// The schedule's owner routes its runs, whoever fires them; an unclaimed
@@ -7986,14 +8001,14 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 	}
 
 	if _, err := s.InsertWorkflowStatus(ctx, InsertWorkflowStatusDBInput{Status: status, Tx: tx}); err != nil {
-		return "", "", fmt.Errorf("failed to enqueue triggered workflow: %w", err)
+		return "", fmt.Errorf("failed to enqueue triggered workflow: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return "", "", fmt.Errorf("failed to commit transaction: %w", err)
+		return "", fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
-	return workflowID, schedule.ShardKey, nil
+	return schedule.ShardKey, nil
 }
 
 /*******************************/
