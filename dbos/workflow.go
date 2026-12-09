@@ -2768,7 +2768,12 @@ func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, 
 	stepID := parent.nextStepID()
 	opts = slices.Clone(opts)
 	if params.WorkflowID == "" {
-		opts = append(opts, WithEnqueueWorkflowID(sysdb.ChildWorkflowID(parent.workflowID, stepID, parent.shardKey, shardKey)))
+		childID := sysdb.ChildWorkflowID(parent.workflowID, stepID, parent.shardKey, shardKey)
+		// The client may enqueue into another application's database: scope the ID by the caller's application.
+		if appName := host.ownerAppName(); appName != "" {
+			childID = appName + ":" + childID
+		}
+		opts = append(opts, WithEnqueueWorkflowID(childID))
 	}
 	opts = append(opts, withEnqueueParent(models.EnqueueParent{
 		WorkflowID: parent.workflowID,

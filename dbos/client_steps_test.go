@@ -942,8 +942,8 @@ func TestClientSteps(t *testing.T) {
 		result, steps, workflowID := runCalling(t, targets)
 		assert.Equal(t, []string{"DBOSClient.enqueue", "DBOSClient.getResult", "aStep"}, stepNames(steps))
 
-		// The child's ID derives from the enqueuing step, and each end records the other.
-		childID := fmt.Sprintf("%s-%d", workflowID, steps[0].StepID)
+		// The child's ID derives from the enqueuing step, scoped by the caller's application, and each end records the other.
+		childID := fmt.Sprintf("test-app:%s-%d", workflowID, steps[0].StepID)
 		assert.Equal(t, childID, steps[0].ChildWorkflowID)
 		assert.Equal(t, childID+"|target:in", result)
 		children, err := ListWorkflows(serverCtx, WithFilterParentWorkflowID(workflowID))
@@ -1451,7 +1451,7 @@ func TestClientSteps(t *testing.T) {
 		childID, steps, workflowID := runCalling(t, clientStepTargets{Queue: otherQueue})
 
 		// The steps land in the workflow's database, in order.
-		assert.Equal(t, workflowID+"-0", childID)
+		assert.Equal(t, "test-app:"+workflowID+"-0", childID)
 		assert.Equal(t, []string{"DBOSClient.enqueue", "DBOSClient.send", "aStep"}, stepNames(steps))
 		assert.Equal(t, []int{0, 1, 2}, stepIDs(steps))
 		assert.Equal(t, childID, steps[0].ChildWorkflowID)

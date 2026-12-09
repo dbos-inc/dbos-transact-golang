@@ -986,7 +986,8 @@ func conductorClientFromWorkflow(t *testing.T, serializer Serializer[any]) {
 	require.NoError(t, err)
 	_, request := fake.last()
 	_, enqueue := enqueued(request)
-	childID := handle.GetWorkflowID() + "-1"
+	// Scoped by the calling workflow's application, not the client's.
+	childID := "test-app:" + handle.GetWorkflowID() + "-1"
 	assert.Equal(t, "listed 1 "+childID, first)
 	assert.Equal(t, childID, enqueue.WorkflowID, "the child's ID is derived from the parent's step")
 	assert.Equal(t, handle.GetWorkflowID(), enqueue.Serialized.ParentWorkflowID, "the enqueue sends the parent")
