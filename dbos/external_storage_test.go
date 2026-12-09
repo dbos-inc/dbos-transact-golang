@@ -196,6 +196,14 @@ func TestExternalStorageWiring(t *testing.T) {
 		_, err = NewContext(context.Background(), Config{AppName: "test-app", DatabaseURL: sqliteURL(t), ExternalStores: []ExternalStore{nil}})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "externalStores[0] is nil")
+		// "" is how a call names no store, so no store may have it as its ID.
+		unnamed := []ExternalStore{&memoryExternalStore{id: "a"}, &memoryExternalStore{}}
+		_, err = NewContext(context.Background(), Config{AppName: "test-app", DatabaseURL: sqliteURL(t), ExternalStores: unnamed})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "externalStores[1] has an empty store ID")
+		_, err = NewClient(context.Background(), ClientConfig{DatabaseURL: sqliteURL(t), ExternalStores: unnamed})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "externalStores[1] has an empty store ID")
 	})
 
 	t.Run("AClientNeedsTheModuleBeforeItConnects", func(t *testing.T) {

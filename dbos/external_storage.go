@@ -362,12 +362,15 @@ func LoadExternalObject[R any](ctx Client, ref ExternalObjectRef, opts ...LoadEx
 	return mocked, nil
 }
 
-// checkExternalStores errors unless each configured store is set and has its own ID.
+// checkExternalStores errors unless each configured store is set and has its own, non-empty ID.
 func checkExternalStores(stores []ExternalStore) error {
 	counts := make(map[string]int, len(stores))
 	for i, store := range stores {
 		if store == nil {
 			return fmt.Errorf("externalStores[%d] is nil", i)
+		}
+		if store.StoreID() == "" {
+			return fmt.Errorf("externalStores[%d] has an empty store ID", i)
 		}
 		counts[store.StoreID()]++
 	}
