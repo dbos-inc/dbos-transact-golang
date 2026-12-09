@@ -287,7 +287,7 @@ type ExternalObjectLoadInput struct {
 // ExternalStorage stores and loads external objects' bytes; ctx binds the owner's shard key.
 type ExternalStorage interface {
 	Store(ctx context.Context, input ExternalObjectStoreInput) (ExternalObjectRef, error)
-	Load(ctx context.Context, input ExternalObjectLoadInput) ([]byte, error) // The verified bytes
+	Load(ctx context.Context, input ExternalObjectLoadInput) ([]byte, error) // The verified bytes, the caller's to change only for a bytes object
 	ReleaseWorkflow(workflowID string)                                       // Called once a workflow's last execution in this process ends
 }
 
