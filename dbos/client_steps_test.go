@@ -1002,6 +1002,95 @@ func TestClientSteps(t *testing.T) {
 		assert.ErrorIs(t, err, ErrWorkflowIDInUse)
 	})
 
+	messageUUIDs := func(t *testing.T, destinationID string) map[string]string {
+		t.Helper()
+		sysDB := serverCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+		query := sysDB.Dialect().RewriteQuery(fmt.Sprintf("SELECT topic, message_uuid FROM %snotifications WHERE destination_uuid = $1",
+			sysDB.Dialect().SchemaPrefix(sysDB.Schema())))
+		rows, err := sysDB.Pool().Query(context.Background(), query, destinationID)
+		require.NoError(t, err)
+		defer rows.Close()
+		byTopic := map[string]string{}
+		for rows.Next() {
+			var topic, messageUUID string
+			require.NoError(t, rows.Scan(&topic, &messageUUID))
+			byTopic[topic] = messageUUID
+		}
+		require.NoError(t, rows.Err())
+		return byTopic
+	}
+
+	t.Run("SendDerivesItsIdempotencyKeyFromItsStep", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			if err := aStep(ctx); err != nil {
+				return "", err
+			}
+			if err := Send(remote, t.WorkflowID, "derived", "derived"); err != nil {
+				return "", err
+			}
+			return "", Send(remote, t.WorkflowID, "given", "given", WithIdempotencyKey("mine"))
+		}
+		result, steps, workflowID := runCalling(t, targets)
+		require.Empty(t, result)
+		assert.Equal(t, []string{"aStep", "DBOSClient.send", "DBOSClient.send"}, stepNames(steps))
+		assert.Equal(t, []int{0, 1, 2}, stepIDs(steps))
+		assert.Equal(t, map[string]string{
+			"derived": fmt.Sprintf("test-app:%s::1::0::%s", workflowID, targets.WorkflowID),
+			"given":   "mine::" + targets.WorkflowID,
+		}, messageUUIDs(t, targets.WorkflowID))
+	})
+
+	t.Run("ASendRunAgainDeliversOnce", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
+			if err := Send(remote, t.WorkflowID, "once", "once"); err != nil {
+				return "", err
+			}
+			return "", aStep(ctx)
+		}
+		_, _, workflowID := runCalling(t, targets)
+
+		// The message was sent, then the process died before the send step was recorded.
+		rawExec(t, serverCtx, `DELETE FROM %soperation_outputs WHERE workflow_uuid = $1 AND function_id = 0`, workflowID)
+		rerunInPlace[string](t, serverCtx, workflowID)
+		steps, err := GetWorkflowSteps(serverCtx, workflowID)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"DBOSClient.send", "aStep"}, stepNames(steps))
+		assert.Equal(t, []int{0, 1}, stepIDs(steps))
+		assert.Equal(t, 1, rawQueryInt(t, serverCtx, `SELECT COUNT(*) FROM %snotifications WHERE destination_uuid = $1`, targets.WorkflowID))
+	})
+
+	t.Run("SendBulkDerivesAKeyPerMessage", func(t *testing.T) {
+		targets := newTargets(t)
+		call = func(_ Context, remote Client, t clientStepTargets) (string, error) {
+			return none(SendBulk(remote, []SendMessage{
+				{DestinationID: t.WorkflowID, Message: 0, Topic: "first"},
+				{DestinationID: t.WorkflowID, Message: 1, Topic: "given", IdempotencyKey: "mine"},
+				{DestinationID: t.WorkflowID, Message: 2, Topic: "third"},
+			}))
+		}
+		_, steps, workflowID := runCalling(t, targets)
+		assert.Equal(t, []string{"DBOSClient.sendBulk"}, stepNames(steps))
+		assert.Equal(t, map[string]string{
+			"first": fmt.Sprintf("test-app:%s::0::0::%s", workflowID, targets.WorkflowID),
+			"given": "mine::" + targets.WorkflowID,
+			"third": fmt.Sprintf("test-app:%s::0::2::%s", workflowID, targets.WorkflowID),
+		}, messageUUIDs(t, targets.WorkflowID))
+	})
+
+	t.Run("ASendOutsideAWorkflowDerivesNoKey", func(t *testing.T) {
+		targets := newTargets(t)
+		require.NoError(t, Send(client, targets.WorkflowID, "outside", "outside"))
+		require.NoError(t, SendBulk(client, []SendMessage{{DestinationID: targets.WorkflowID, Message: 1, Topic: "outside-bulk"}}))
+		sent := messageUUIDs(t, targets.WorkflowID)
+		require.Len(t, sent, 2)
+		for topic, messageUUID := range sent {
+			_, err := uuid.Parse(messageUUID)
+			assert.NoError(t, err, "%s: %s", topic, messageUUID)
+		}
+	})
+
 	t.Run("AReplayMakesNoCall", func(t *testing.T) {
 		targets := newTargets(t)
 		call = func(ctx Context, remote Client, t clientStepTargets) (string, error) {
@@ -1614,6 +1703,18 @@ func TestClientSteps(t *testing.T) {
 		assert.Equal(t, []string{"DBOSClient.listWorkflows", "aStep"}, stepNames(steps))
 		assert.Equal(t, listed, replayAll[int](t, serverCtx, handle.GetWorkflowID()))
 	})
+}
+
+func TestClientMessageKey(t *testing.T) {
+	named := &dbosContext{config: &Config{AppName: "billing"}}
+	nameless := &dbosContext{config: &Config{namelessOwner: true}}
+	unsharded := &workflowState{workflowID: "order-123"}
+	sharded := &workflowState{workflowID: "order-123", shardKey: "eu-w1"}
+	assert.Equal(t, "billing:order-123::2::0", named.clientMessageKey(unsharded, 2, 0))
+	assert.Equal(t, "billing:5:eu-w1:order-123::2::0", named.clientMessageKey(sharded, 2, 0))
+	assert.Equal(t, "billing:order-123::2::3", named.clientMessageKey(unsharded, 2, 3))
+	assert.Equal(t, "order-123::2::0", nameless.clientMessageKey(unsharded, 2, 0))
+	assert.Equal(t, "5:eu-w1:order-123::7::1", nameless.clientMessageKey(sharded, 7, 1))
 }
 
 // TestGobHostRecordsTheSDKsSteps runs each step the SDK records with its own types in a workflow

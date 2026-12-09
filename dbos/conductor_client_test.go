@@ -888,6 +888,47 @@ func TestConductorClientFromWorkflow(t *testing.T) {
 	t.Run("gob host", func(t *testing.T) { conductorClientFromWorkflow(t, NewGobSerializer()) })
 }
 
+func TestConductorClientSendFromWorkflow(t *testing.T) {
+	serverCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: false})
+	fake := &conductorStandIn{}
+	var client Client
+	sending := func(ctx Context, _ string) (string, error) {
+		remote := BindWorkflowContext(client, ctx)
+		if err := Send(remote, "remote", "m", "t"); err != nil {
+			return "", err
+		}
+		return "", SendBulk(remote, []SendMessage{
+			{DestinationID: "remote", Message: 1},
+			{DestinationID: "remote", Message: 2, IdempotencyKey: "mine"},
+		})
+	}
+	RegisterWorkflow(serverCtx, sending, WithWorkflowName("ConductorClientSending"))
+	require.NoError(t, Launch(serverCtx))
+	client = newFakeConductorClient(t, fake)
+
+	handle, err := RunWorkflow(serverCtx, sending, "")
+	require.NoError(t, err)
+	_, err = handle.GetResult()
+	require.NoError(t, err)
+
+	fake.mu.Lock()
+	var keys []string
+	for i, name := range fake.calls {
+		if name == "Send" {
+			for _, m := range fake.requests[i].(sysdb.WorkflowSendInput).Messages {
+				keys = append(keys, m.IdempotencyKey)
+			}
+		}
+	}
+	fake.mu.Unlock()
+	workflowID := handle.GetWorkflowID()
+	assert.Equal(t, []string{
+		fmt.Sprintf("test-app:%s::0::0", workflowID),
+		fmt.Sprintf("test-app:%s::1::0", workflowID),
+		"mine",
+	}, keys, "keys derive from the host's application, workflow and send step")
+}
+
 func conductorClientFromWorkflow(t *testing.T, serializer Serializer[any]) {
 	serverCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: false, serializer: serializer})
 	fake := &conductorStandIn{listed: func(sysdb.ListWorkflowsDBInput) []WorkflowStatus {

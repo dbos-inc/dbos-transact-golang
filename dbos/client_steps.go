@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
+	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 )
 
 // BindWorkflowContext returns a copy of client whose operations, called from the body of
@@ -87,14 +88,23 @@ func (c *dbosContext) boundWorkflow() (host, client *dbosContext) {
 }
 
 // clientStep runs fn as the step DBOSClient.<name> of host.
-func clientStep[R any](host *dbosContext, name string, fn func() (R, error)) (R, error) {
-	return RunAsStep(host, func(context.Context) (R, error) { return fn() }, WithStepName("DBOSClient."+name))
+func clientStep[R any](host *dbosContext, name string, fn func() (R, error), opts ...StepOption) (R, error) {
+	return RunAsStep(host, func(context.Context) (R, error) { return fn() }, append(opts, WithStepName("DBOSClient."+name))...)
 }
 
 // clientStepErr is clientStep for an operation that returns only an error.
-func clientStepErr(host *dbosContext, name string, fn func() error) error {
-	_, err := clientStep(host, name, func() (any, error) { return nil, fn() })
+func clientStepErr(host *dbosContext, name string, fn func() error, opts ...StepOption) error {
+	_, err := clientStep(host, name, func() (any, error) { return nil, fn() }, opts...)
 	return err
+}
+
+// clientMessageKey is the idempotency key of the i-th message a client sends in step stepID of host's workflow.
+func (c *dbosContext) clientMessageKey(parent *workflowState, stepID, i int) string {
+	key := sysdb.MessageIdempotencyKey(parent.shardKey, parent.workflowID, stepID, i)
+	if app := c.ownerAppName(); app != "" {
+		return app + ":" + key
+	}
+	return key
 }
 
 // clientHandleRecord is what a client step records of a workflow handle.
