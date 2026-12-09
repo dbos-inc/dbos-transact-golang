@@ -50,7 +50,7 @@ var (
 	ErrWorkflowSuspended = &Error{Code: ErrorCodeWorkflowSuspended}
 	// ErrExternalStoreNotConfigured matches errors from external objects used with no store configured, or naming a store that is not.
 	ErrExternalStoreNotConfigured = &Error{Code: ErrorCodeExternalStoreNotConfigured}
-	// ErrExternalObjectMissing matches errors from loading an external object that no longer exists.
+	// ErrExternalObjectMissing matches errors from loading an external object that no longer exists; an ExternalStore's Get returns it when no object has the key.
 	ErrExternalObjectMissing = &Error{Code: ErrorCodeExternalObjectMissing}
 	// ErrExternalObjectIntegrity matches errors from loading an external object whose bytes do not match its ref.
 	ErrExternalObjectIntegrity = &Error{Code: ErrorCodeExternalObjectIntegrity}

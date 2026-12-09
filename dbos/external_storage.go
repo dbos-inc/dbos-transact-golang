@@ -27,12 +27,9 @@ type ExternalObjectRef struct {
 type ExternalStore interface {
 	StoreID() string // Must not change while refs to the store exist
 	Put(ctx context.Context, key string, data []byte) error
-	Get(ctx context.Context, key string) ([]byte, error) // ErrExternalObjectNotFound when no object has the key
+	Get(ctx context.Context, key string) ([]byte, error) // ErrExternalObjectMissing when no object has the key
 	Delete(ctx context.Context, keys []string) error     // Keys with no object are ignored
 }
-
-// ErrExternalObjectNotFound is what an ExternalStore's Get returns when no object has the key.
-var ErrExternalObjectNotFound = errors.New("external object not found")
 
 const (
 	externalObjectRefVersion = 1

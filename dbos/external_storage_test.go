@@ -40,7 +40,7 @@ func (s *memoryExternalStore) Get(_ context.Context, key string) ([]byte, error)
 	defer s.mu.Unlock()
 	data, ok := s.objects[key]
 	if !ok {
-		return nil, ErrExternalObjectNotFound
+		return nil, ErrExternalObjectMissing
 	}
 	return append([]byte(nil), data...), nil
 }
