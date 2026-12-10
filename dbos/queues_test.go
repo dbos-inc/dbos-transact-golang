@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"reflect"
@@ -73,7 +74,9 @@ func queueStep(_ context.Context, input string) (string, error) {
 }
 
 func TestWorkflowQueues(t *testing.T) {
-	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, logs), &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true, logger: logger})
 
 	// Database-backed queues are registered after Launch (below). Declare the
 	// handles up front so the workflow closures registered before launch can
@@ -477,7 +480,7 @@ func TestWorkflowQueues(t *testing.T) {
 		require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up after successive enqueues test")
 	})
 
-	t.Run("UnexpectedWorkflowOnDifferentQueues", func(t *testing.T) {
+	t.Run("DifferentQueueKeepsExistingWorkflow", func(t *testing.T) {
 		workflowID := "conflicting-workflow-id"
 
 		// Enqueue the same workflow ID on the first queue
@@ -489,17 +492,42 @@ func TestWorkflowQueues(t *testing.T) {
 		require.NoError(t, err, "failed to get result from first workflow")
 		assert.Equal(t, "test-input-1", result, "expected 'test-input-1'")
 
-		// Now try to enqueue the same workflow ID on a different queue
-		// This should trigger a ErrorCodeUnexpectedWorkflow
-		_, err = RunWorkflow(dbosCtx, queueWorkflow, "test-input-2", WithQueue(conflictQueue2), WithWorkflowID(workflowID))
-		require.Error(t, err, "expected ErrorCodeUnexpectedWorkflow when enqueueing same workflow ID on different queue, but got none")
+		stored, err := handle.GetStatus()
+		require.NoError(t, err)
 
-		// Check that it's the correct error type
-		require.True(t, errors.Is(err, ErrUnexpectedWorkflow), "expected error to be ErrorCodeUnexpectedWorkflow, got %T", err)
-
-		// Check that the error message contains queue information
-		expectedMsgPart := "Workflow already exists in a different queue"
-		assert.Contains(t, err.Error(), expectedMsgPart, "expected error message to contain expected part")
+		// The same workflow ID started on a different queue or on none, or enqueued by name on a different queue,
+		// logs a warning and returns the existing workflow.
+		starts := []struct {
+			loggedQueue string // as the text handler writes the provided queue name
+			start       func() (WorkflowHandle[string], error)
+		}{
+			{conflictQueue2.GetName(), func() (WorkflowHandle[string], error) {
+				return RunWorkflow(dbosCtx, queueWorkflow, "test-input-2", WithQueue(conflictQueue2), WithWorkflowID(workflowID))
+			}},
+			{`""`, func() (WorkflowHandle[string], error) {
+				return RunWorkflow(dbosCtx, queueWorkflow, "test-input-2", WithWorkflowID(workflowID))
+			}},
+			{conflictQueue2.GetName(), func() (WorkflowHandle[string], error) {
+				return Enqueue[string](dbosCtx, conflictQueue2.GetName(), stored.Name, "test-input-2", WithEnqueueWorkflowID(workflowID))
+			}},
+		}
+		for _, start := range starts {
+			logged := len(logs.String())
+			handle2, err := start.start()
+			require.NoError(t, err, "a different queue must not fail the start")
+			result, err = handle2.GetResult()
+			require.NoError(t, err)
+			assert.Equal(t, "test-input-1", result, "expected the existing workflow's result")
+			status, err := handle2.GetStatus()
+			require.NoError(t, err)
+			assert.Equal(t, conflictQueue1.GetName(), status.QueueName, "the queue must not be updated")
+			attrs := fmt.Sprintf("workflow_id=%s queue_name=%s provided_queue_name=%s", workflowID, conflictQueue1.GetName(), start.loggedQueue)
+			warned := false
+			for _, line := range strings.Split(logs.String()[logged:], "\n") {
+				warned = warned || strings.Contains(line, `msg="Workflow already exists in another queue; the queue is not updated"`) && strings.Contains(line, attrs)
+			}
+			assert.True(t, warned, "expected the warning naming both queues: %s", attrs)
+		}
 
 		require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up after conflicting workflow test")
 	})

@@ -1,8 +1,10 @@
 package dbos
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -230,6 +232,25 @@ type setupDBOSOptions struct {
 	schedulerPollingInterval time.Duration
 	databaseURL              string // share another test's database (sqlite URLs are per-*testing.T otherwise)
 	appName                  string // application name (defaults to "test-app")
+	logger                   *slog.Logger
+}
+
+// lockedBuffer collects log output that background goroutines write while a test reads it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 var testLeakIgnores = []goleak.Option{
@@ -269,6 +290,7 @@ func setupDBOS(t *testing.T, opts setupDBOSOptions) Context {
 		AppName:                  appName,
 		Serializer:               opts.serializer,
 		SchedulerPollingInterval: opts.schedulerPollingInterval,
+		Logger:                   opts.logger,
 	}
 
 	dbosCtx, err := NewContext(context.Background(), config)

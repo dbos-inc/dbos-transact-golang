@@ -7990,6 +7990,12 @@ func TestWorkflowExecutionMismatch(t *testing.T) {
 	RegisterWorkflow(dbosCtx, conflictWorkflowA)
 	RegisterWorkflow(dbosCtx, conflictWorkflowB)
 	RegisterWorkflow(dbosCtx, workflowWithMultipleSteps)
+	slack := &configuredNotifier{channel: "slack"}
+	email := &configuredNotifier{channel: "email"}
+	RegisterWorkflow(dbosCtx, slack.Send, WithInstance(slack))
+	RegisterWorkflow(dbosCtx, email.Send, WithInstance(email))
+	queue, err := RegisterQueue(dbosCtx, "execution-mismatch-queue")
+	require.NoError(t, err)
 	require.NoError(t, Launch(dbosCtx), "failed to launch DBOS")
 
 	t.Run("WorkflowNameConflict", func(t *testing.T) {
@@ -8015,6 +8021,127 @@ func TestWorkflowExecutionMismatch(t *testing.T) {
 		// Check that the error message contains the workflow names
 		expectedMsgPart := "Workflow already exists with a different name"
 		require.Contains(t, err.Error(), expectedMsgPart)
+	})
+
+	t.Run("ClassNameConflict", func(t *testing.T) {
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, slack.Send, "hi", WithWorkflowID(workflowID), WithRunInstance(slack))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		require.NotEmpty(t, status.ClassName)
+
+		_, err = Enqueue[string](dbosCtx, queue.GetName(), status.Name, "hi",
+			WithEnqueueWorkflowID(workflowID), WithEnqueueClassName("OtherClass"), WithEnqueueConfigName("slack"))
+		require.ErrorIs(t, err, ErrUnexpectedWorkflow)
+		require.Contains(t, err.Error(), "Workflow already exists with a different class name: "+status.ClassName+", but the provided class name is: OtherClass")
+	})
+
+	// RunWorkflow stores the registry's class name, Enqueue by name stores none without WithEnqueueClassName.
+	t.Run("UnsetClassNameMatchesAny", func(t *testing.T) {
+		runFirstID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, slack.Send, "first", WithWorkflowID(runFirstID), WithRunInstance(slack))
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "slack: first", result)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		require.NotEmpty(t, status.ClassName)
+
+		enqueued, err := Enqueue[string](dbosCtx, queue.GetName(), status.Name, "second",
+			WithEnqueueWorkflowID(runFirstID), WithEnqueueConfigName("slack"))
+		require.NoError(t, err)
+		result, err = enqueued.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "slack: first", result, "expected the existing workflow's result")
+
+		enqueueFirstID := uuid.NewString()
+		enqueued, err = Enqueue[string](dbosCtx, queue.GetName(), status.Name, "first",
+			WithEnqueueWorkflowID(enqueueFirstID), WithEnqueueConfigName("slack"))
+		require.NoError(t, err)
+		result, err = enqueued.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "slack: first", result)
+		enqueuedStatus, err := enqueued.GetStatus()
+		require.NoError(t, err)
+		require.Empty(t, enqueuedStatus.ClassName)
+
+		handle, err = RunWorkflow(dbosCtx, slack.Send, "second", WithWorkflowID(enqueueFirstID), WithRunInstance(slack))
+		require.NoError(t, err)
+		result, err = handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "slack: first", result, "expected the existing workflow's result")
+	})
+
+	// A stored empty class name or config name counts as unset.
+	t.Run("EmptyMatchesUnset", func(t *testing.T) {
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, conflictWorkflowA, "test-input", WithWorkflowID(workflowID))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+
+		_, err = Enqueue[string](dbosCtx, queue.GetName(), status.Name, "test-input",
+			WithEnqueueWorkflowID(workflowID), WithEnqueueConfigName(""))
+		require.NoError(t, err, "an empty config name must match an unset one")
+
+		rawExec(t, dbosCtx, `UPDATE %sworkflow_status SET class_name = '', config_name = '' WHERE workflow_uuid = $1`, workflowID)
+		_, err = RunWorkflow(dbosCtx, conflictWorkflowA, "test-input", WithWorkflowID(workflowID))
+		require.NoError(t, err, "an unset config name must match an empty one")
+		_, err = Enqueue[string](dbosCtx, queue.GetName(), status.Name, "test-input",
+			WithEnqueueWorkflowID(workflowID), WithEnqueueClassName("OtherClass"))
+		require.NoError(t, err, "a row with an empty class name must match any class name")
+	})
+
+	t.Run("ConfigNameConflict", func(t *testing.T) {
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, slack.Send, "hi", WithWorkflowID(workflowID), WithRunInstance(slack))
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "slack: hi", result)
+
+		_, err = RunWorkflow(dbosCtx, email.Send, "hi", WithWorkflowID(workflowID), WithRunInstance(email))
+		require.ErrorIs(t, err, ErrUnexpectedWorkflow)
+		require.Contains(t, err.Error(), "Workflow already exists with a different config name: slack, but the provided config name is: email")
+	})
+
+	t.Run("RejectedStartWritesNoInputs", func(t *testing.T) {
+		pool := dbosCtx.(*dbosContext).systemDB.Pool()
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, slack.Send, "hi", WithWorkflowID(workflowID), WithRunInstance(slack))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		stored, err := handle.GetStatus()
+		require.NoError(t, err)
+
+		// Without its recorded inputs, the row would keep any inputs a rejected start wrote.
+		rawExec(t, dbosCtx, `DELETE FROM %sworkflow_input WHERE workflow_uuid = $1`, workflowID)
+		// Each start differs in the field it is refused on and in every field checked after it.
+		for _, start := range []struct{ name, className, configName, refusedOn string }{
+			{"other-name", "OtherClass", "email", "name"},
+			{stored.Name, "OtherClass", "email", "class name"},
+			{stored.Name, stored.ClassName, "email", "config name"},
+		} {
+			tx, err := pool.BeginTx(dbosCtx, TxOptions{})
+			require.NoError(t, err)
+			defer tx.Rollback(dbosCtx)
+			_, err = Enqueue[string](dbosCtx, queue.GetName(), start.name, "rejected-input",
+				WithEnqueueWorkflowID(workflowID), WithEnqueueClassName(start.className), WithEnqueueConfigName(start.configName),
+				WithEnqueueTransaction(tx))
+			require.ErrorIs(t, err, ErrUnexpectedWorkflow)
+			require.Contains(t, err.Error(), "Workflow already exists with a different "+start.refusedOn+":")
+			// Commit anyway, as a caller that owns the transaction may.
+			require.NoError(t, tx.Commit(dbosCtx))
+			require.Nil(t, rawQueryString(t, dbosCtx, `SELECT MAX(inputs) FROM %sworkflow_input WHERE workflow_uuid = $1`, workflowID),
+				"a rejected start must write no inputs")
+		}
 	})
 
 	t.Run("StepNameConflict", func(t *testing.T) {
