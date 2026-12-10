@@ -8681,8 +8681,8 @@ func maskPasswordInKeyValueFormat(connStr string) string {
 	// Match password=value (case insensitive, handles spaces around =)
 	// Pattern matches: password (case insensitive), optional spaces, =, optional spaces, then the value:
 	// either single-quoted (may contain spaces) or unquoted up to the next space.
-	// A backslash escapes the following character in both forms.
-	re := regexp.MustCompile(`(?i)password\s*=\s*(?:'(?:[^'\\]|\\.)*'?|(?:[^\s\\]|\\.?)+)`)
+	// A backslash escapes the following character in both forms, a newline included.
+	re := regexp.MustCompile(`(?is)password\s*=\s*(?:'(?:[^'\\]|\\.)*'?|(?:[^\s\\]|\\.?)+)`)
 	return re.ReplaceAllString(connStr, "password=***")
 }
 

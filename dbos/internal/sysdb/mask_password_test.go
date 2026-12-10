@@ -21,6 +21,8 @@ func TestMaskPassword(t *testing.T) {
 		{"KeyValueQuotedEscapedQuote", `password='a\' b' host=h`, "password=*** host=h"},
 		{"KeyValueEscapedSpace", `password=a\ b host=h`, "password=*** host=h"},
 		{"KeyValueUnterminatedQuote", "host=h password='a b", "host=h password=***"},
+		{"KeyValueEscapedNewline", "password=a\\\nb host=h", "password=*** host=h"},
+		{"KeyValueQuotedEscapedNewline", "password='a\\\nb c' host=h", "password=*** host=h"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := MaskPassword(tc.in)
