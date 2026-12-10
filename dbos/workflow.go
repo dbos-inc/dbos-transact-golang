@@ -2768,7 +2768,12 @@ func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, 
 	stepID := parent.nextStepID()
 	opts = slices.Clone(opts)
 	if params.WorkflowID == "" {
-		opts = append(opts, WithEnqueueWorkflowID(sysdb.ChildWorkflowID(parent.workflowID, stepID, parent.shardKey, shardKey)))
+		childID := sysdb.ChildWorkflowID(parent.workflowID, stepID, parent.shardKey, shardKey)
+		// The client may enqueue into another application's database: scope the ID by the caller's application.
+		if appName := host.ownerAppName(); appName != "" {
+			childID = appName + ":" + childID
+		}
+		opts = append(opts, WithEnqueueWorkflowID(childID))
 	}
 	opts = append(opts, withEnqueueParent(models.EnqueueParent{
 		WorkflowID: parent.workflowID,
@@ -4009,9 +4014,17 @@ func (c *dbosContext) Send(_ Client, destinationID string, message any, topic st
 		if options.txSet {
 			return refusedInWorkflowBody("sendInTransaction")
 		}
+		parent := bodyStateOf(host)
+		if parent == nil {
+			return errors.New("DBOSClient.send: the bound workflow is not running its body")
+		}
+		stepID := parent.nextStepID()
+		if options.idempotencyKey == "" {
+			opts = append(slices.Clone(opts), WithIdempotencyKey(host.clientMessageKey(parent, stepID, 0)))
+		}
 		return clientStepErr(host, "send", func() error {
 			return client.Send(client, destinationID, message, topic, opts...)
-		})
+		}, withNextStepID(stepID))
 	}
 	var shardKey string
 	if options.shardKey != nil {
@@ -4038,9 +4051,20 @@ func (c *dbosContext) SendBulk(_ Client, messages []SendMessage, opts ...SendOpt
 		if options.txSet {
 			return refusedInWorkflowBody("sendBulkInTransaction")
 		}
+		parent := bodyStateOf(host)
+		if parent == nil {
+			return errors.New("DBOSClient.sendBulk: the bound workflow is not running its body")
+		}
+		stepID := parent.nextStepID()
+		messages = slices.Clone(messages)
+		for i := range messages {
+			if messages[i].IdempotencyKey == "" {
+				messages[i].IdempotencyKey = host.clientMessageKey(parent, stepID, i)
+			}
+		}
 		return clientStepErr(host, "sendBulk", func() error {
 			return client.SendBulk(client, messages, opts...)
-		})
+		}, withNextStepID(stepID))
 	}
 	if options.idempotencyKey != "" {
 		return models.NewInvalidOptionError("WithIdempotencyKey is per-message; set SendMessage.IdempotencyKey when using SendBulk")

@@ -9,6 +9,7 @@ TestBackgroundJobLockSessionHoldsNoSnapshot
 TestCancelResume
 TestCancelWorkflows
 TestClientCustomPool
+TestClientMessageKey
 TestClientReadStream
 TestClientSend
 TestClientTransactionalOps

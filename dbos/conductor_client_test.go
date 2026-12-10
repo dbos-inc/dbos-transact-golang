@@ -888,6 +888,47 @@ func TestConductorClientFromWorkflow(t *testing.T) {
 	t.Run("gob host", func(t *testing.T) { conductorClientFromWorkflow(t, NewGobSerializer()) })
 }
 
+func TestConductorClientSendFromWorkflow(t *testing.T) {
+	serverCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: false})
+	fake := &conductorStandIn{}
+	var client Client
+	sending := func(ctx Context, _ string) (string, error) {
+		remote := BindWorkflowContext(client, ctx)
+		if err := Send(remote, "remote", "m", "t"); err != nil {
+			return "", err
+		}
+		return "", SendBulk(remote, []SendMessage{
+			{DestinationID: "remote", Message: 1},
+			{DestinationID: "remote", Message: 2, IdempotencyKey: "mine"},
+		})
+	}
+	RegisterWorkflow(serverCtx, sending, WithWorkflowName("ConductorClientSending"))
+	require.NoError(t, Launch(serverCtx))
+	client = newFakeConductorClient(t, fake)
+
+	handle, err := RunWorkflow(serverCtx, sending, "")
+	require.NoError(t, err)
+	_, err = handle.GetResult()
+	require.NoError(t, err)
+
+	fake.mu.Lock()
+	var keys []string
+	for i, name := range fake.calls {
+		if name == "Send" {
+			for _, m := range fake.requests[i].(sysdb.WorkflowSendInput).Messages {
+				keys = append(keys, m.IdempotencyKey)
+			}
+		}
+	}
+	fake.mu.Unlock()
+	workflowID := handle.GetWorkflowID()
+	assert.Equal(t, []string{
+		fmt.Sprintf("test-app:%s::0::0", workflowID),
+		fmt.Sprintf("test-app:%s::1::0", workflowID),
+		"mine",
+	}, keys, "keys derive from the host's application, workflow and send step")
+}
+
 func conductorClientFromWorkflow(t *testing.T, serializer Serializer[any]) {
 	serverCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: false, serializer: serializer})
 	fake := &conductorStandIn{listed: func(sysdb.ListWorkflowsDBInput) []WorkflowStatus {
@@ -986,7 +1027,8 @@ func conductorClientFromWorkflow(t *testing.T, serializer Serializer[any]) {
 	require.NoError(t, err)
 	_, request := fake.last()
 	_, enqueue := enqueued(request)
-	childID := handle.GetWorkflowID() + "-1"
+	// Scoped by the calling workflow's application, not the client's.
+	childID := "test-app:" + handle.GetWorkflowID() + "-1"
 	assert.Equal(t, "listed 1 "+childID, first)
 	assert.Equal(t, childID, enqueue.WorkflowID, "the child's ID is derived from the parent's step")
 	assert.Equal(t, handle.GetWorkflowID(), enqueue.Serialized.ParentWorkflowID, "the enqueue sends the parent")
