@@ -38,6 +38,10 @@ const (
 	ErrorCodeStepNondeterminism
 	ErrorCodeWorkflowIDInUse
 	ErrorCodeWorkflowSuspended
+	ErrorCodeExternalStoreNotConfigured
+	ErrorCodeExternalObjectMissing
+	ErrorCodeExternalObjectIntegrity
+	ErrorCodeExternalStoreFailed
 
 	// _errorCodeSentinel must remain the last value: it bounds parseErrorCode.
 	_errorCodeSentinel
@@ -94,6 +98,14 @@ func (c ErrorCode) String() string {
 		return "WorkflowIDInUse"
 	case ErrorCodeWorkflowSuspended:
 		return "WorkflowSuspended"
+	case ErrorCodeExternalStoreNotConfigured:
+		return "ExternalStoreNotConfigured"
+	case ErrorCodeExternalObjectMissing:
+		return "ExternalObjectMissing"
+	case ErrorCodeExternalObjectIntegrity:
+		return "ExternalObjectIntegrity"
+	case ErrorCodeExternalStoreFailed:
+		return "ExternalStoreFailed"
 	default:
 		return fmt.Sprintf("ErrorCode(%d)", int(c))
 	}
@@ -116,6 +128,12 @@ type Error struct {
 
 	AwaitedWorkflowIDs []string // Workflows whose result a suspended workflow awaits
 	MissingWorkflowIDs []string // Workflows a batch named that do not exist
+
+	StoreID            string   // The external store an external object error concerns
+	ConfiguredStoreIDs []string // The external stores configured, for a store that is not
+	ObjectKey          string   // The external object's key
+	Operation          string   // The external store call that failed: store, load or delete
+	Detail             string   // What an external store or object error found
 
 	// CauseKind marks well-known stdlib wrapped causes ("canceled", "deadline")
 	// so they survive serialization (wrappedErr is unexported and not encoded).
@@ -504,5 +522,53 @@ func NewTimeoutError(workflowID, stepName, message string, cause error) *Error {
 		Code:       ErrorCodeTimeout,
 		WorkflowID: workflowID,
 		StepName:   stepName,
+	}).withCause(cause)
+}
+
+func NewExternalStoreNotConfiguredError(storeID string, configuredStoreIDs []string) *Error {
+	msg := "External objects require ExternalStores in the DBOS Config or ClientConfig"
+	if len(configuredStoreIDs) > 0 {
+		msg = fmt.Sprintf("External store %s is not configured; the configured stores are %s", storeID, strings.Join(configuredStoreIDs, ", "))
+	}
+	return &Error{
+		Message:            msg,
+		Code:               ErrorCodeExternalStoreNotConfigured,
+		StoreID:            storeID,
+		ConfiguredStoreIDs: configuredStoreIDs,
+	}
+}
+
+func NewExternalObjectMissingError(storeID, key string) *Error {
+	return &Error{
+		Message:   fmt.Sprintf("External object %s no longer exists in store %s", key, storeID),
+		Code:      ErrorCodeExternalObjectMissing,
+		StoreID:   storeID,
+		ObjectKey: key,
+	}
+}
+
+func NewExternalObjectIntegrityError(storeID, key, detail string) *Error {
+	return &Error{
+		Message:   fmt.Sprintf("External object %s in store %s does not match its ref: %s", key, storeID, detail),
+		Code:      ErrorCodeExternalObjectIntegrity,
+		StoreID:   storeID,
+		ObjectKey: key,
+		Detail:    detail,
+	}
+}
+
+// NewExternalStoreError wraps the store's own error as its cause.
+func NewExternalStoreError(storeID, key, operation string, cause error) *Error {
+	detail := ""
+	if cause != nil {
+		detail = cause.Error()
+	}
+	return (&Error{
+		Message:   fmt.Sprintf("External store %s failed to %s %s: %s", storeID, operation, key, detail),
+		Code:      ErrorCodeExternalStoreFailed,
+		StoreID:   storeID,
+		ObjectKey: key,
+		Operation: operation,
+		Detail:    detail,
 	}).withCause(cause)
 }

@@ -9,7 +9,7 @@ package dbos
 //
 // The commercial module's init() function registers a Conductor constructor, an
 // auto-upgrade pass constructor, a sharded system database backend, a suspend
-// mode backend, and a Kafka integration constructor.
+// mode backend, an external storage constructor, and a Kafka integration constructor.
 //
 // The other direction, what the enterprise module may use from OSS beyond the
 // public API, is declared in package dbos/internals.
@@ -256,6 +256,62 @@ func registeredSuspendBackendFactory() SuspendBackendFactory {
 	return suspendBackendFactory
 }
 
+// ExternalStorageOptions configures the external storage the commercial module builds.
+type ExternalStorageOptions struct {
+	Stores           []ExternalStore              // Config.ExternalStores or ClientConfig.ExternalStores, each with its own ID
+	IsActiveWorkflow func(workflowID string) bool // Whether a workflow has an execution in this process; nil for a client, which caches nothing
+}
+
+// ExternalObjectStoreInput is one object to store: its bytes, encoded by core.
+type ExternalObjectStoreInput struct {
+	Data             []byte
+	Serialization    string
+	Encoding         string
+	OwnerWorkflowID  string
+	Key              string // The caller's key, when HasKey
+	HasKey           bool   // Whether the caller gave a key; false for a random one
+	StoreID          string // "" when the caller named no store
+	Cache            bool
+	CallerWorkflowID string // The workflow the call runs in, which caches the bytes; "" outside one and for a client
+	CallerOwnerXID   string // The calling execution's ownership token: only its owner stores; "" checks none
+}
+
+// ExternalObjectLoadInput is one object to load.
+type ExternalObjectLoadInput struct {
+	Ref              ExternalObjectRef
+	Cache            bool
+	CallerWorkflowID string                  // The workflow the call runs in, which caches the bytes; "" outside one and for a client
+	Decode           func(data []byte) error // Called on the verified bytes, cached or downloaded, before they are cached or returned
+}
+
+// ExternalStorage stores and loads external objects' bytes; ctx binds the owner's shard key.
+type ExternalStorage interface {
+	Store(ctx context.Context, input ExternalObjectStoreInput) (ExternalObjectRef, error)
+	Load(ctx context.Context, input ExternalObjectLoadInput) ([]byte, error) // The verified bytes; read-only unless the object was stored as []byte
+	ReleaseWorkflow(workflowID string)                                       // Called once a workflow's last execution in this process ends
+}
+
+// ExternalStorageFactory builds the external storage of a root Context or Client, which implements dbos/internals.Runtime.
+type ExternalStorageFactory func(ctx Context, opts ExternalStorageOptions) (ExternalStorage, error)
+
+var (
+	externalStorageFactoryMu sync.RWMutex
+	externalStorageFactory   ExternalStorageFactory
+)
+
+// RegisterExternalStorage makes external stores available to every Context and Client created afterwards.
+func RegisterExternalStorage(f ExternalStorageFactory) {
+	externalStorageFactoryMu.Lock()
+	defer externalStorageFactoryMu.Unlock()
+	externalStorageFactory = f
+}
+
+func registeredExternalStorageFactory() ExternalStorageFactory {
+	externalStorageFactoryMu.RLock()
+	defer externalStorageFactoryMu.RUnlock()
+	return externalStorageFactory
+}
+
 // enterpriseUnavailableError says what needed the commercial module, and how to add it.
 func enterpriseUnavailableError(feature string) error {
 	return models.NewInitializationError(fmt.Sprintf(
@@ -274,6 +330,12 @@ func (c *dbosContext) AutoUpgradableWorkflows() []string {
 	return c.autoUpgradableWorkflows()
 }
 func (c *dbosContext) HoldsBackgroundJobsLock() bool { return c.backgroundLease.held() }
+func (c *dbosContext) ExternalStores() []ExternalStore {
+	if c.config == nil {
+		return nil
+	}
+	return slices.Clone(c.config.ExternalStores)
+}
 func (c *dbosContext) RecoverPendingWorkflows(executorIDs []string) ([]WorkflowHandle[any], error) {
 	return recoverAnyVersion(c, executorIDs)
 }

@@ -16,12 +16,13 @@ import (
 type Runtime interface {
 	dbos.Context
 
-	SystemDB() SystemDatabase          // The system database, for queries beyond the public API
-	Logger() *slog.Logger              // The context's logger
-	AlertHandler() dbos.AlertHandler   // The handler registered with SetAlertHandler, or nil
-	DBOSVersion() string               // The dbos module version recorded in the binary's build info
-	AutoUpgradableWorkflows() []string // The recorded names of the registered workflows enrolled in auto-upgrade, sorted
-	HoldsBackgroundJobsLock() bool     // Whether this process holds its application version's background-jobs lock, as the root Context reports it
+	SystemDB() SystemDatabase             // The system database, for queries beyond the public API
+	Logger() *slog.Logger                 // The context's logger
+	AlertHandler() dbos.AlertHandler      // The handler registered with SetAlertHandler, or nil
+	DBOSVersion() string                  // The dbos module version recorded in the binary's build info
+	AutoUpgradableWorkflows() []string    // The recorded names of the registered workflows enrolled in auto-upgrade, sorted
+	HoldsBackgroundJobsLock() bool        // Whether this process holds its application version's background-jobs lock, as the root Context reports it
+	ExternalStores() []dbos.ExternalStore // The stores of Config.ExternalStores, for the retention round
 
 	RecoverPendingWorkflows(executorIDs []string) ([]dbos.WorkflowHandle[any], error)
 	// RewindWorkflows rewinds each workflow from its own start step, all or nothing.
@@ -90,6 +91,27 @@ type (
 	ShardingBackendFactory = sysdb.ShardingBackendFactory
 	HeldLock               = sysdb.HeldLock // A lock its holder renews in place and releases
 )
+
+// The external storage errors, each with its code and fields; see dbos.ErrExternalStoreNotConfigured and its peers.
+func NewExternalStoreNotConfiguredError(storeID string, configuredStoreIDs []string) *dbos.Error {
+	return models.NewExternalStoreNotConfiguredError(storeID, configuredStoreIDs)
+}
+
+func NewExternalObjectMissingError(storeID, key string) *dbos.Error {
+	return models.NewExternalObjectMissingError(storeID, key)
+}
+
+func NewExternalObjectIntegrityError(storeID, key, detail string) *dbos.Error {
+	return models.NewExternalObjectIntegrityError(storeID, key, detail)
+}
+
+// NewExternalStoreError is a store call that failed, wrapping the store's own error.
+func NewExternalStoreError(storeID, key, operation string, cause error) *dbos.Error {
+	return models.NewExternalStoreError(storeID, key, operation, cause)
+}
+
+// NewInvalidOptionError is an error of the code dbos.ErrInvalidOption matches.
+func NewInvalidOptionError(message string) *dbos.Error { return models.NewInvalidOptionError(message) }
 
 // WithSkipSerialization lists each workflow's input, output and error as stored, not decoded.
 func WithSkipSerialization() dbos.ListWorkflowsOption {

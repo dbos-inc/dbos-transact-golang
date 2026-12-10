@@ -96,30 +96,34 @@ type (
 )
 
 const (
-	ErrorCodeConflictingID            = models.ErrorCodeConflictingID            // Workflow ID conflicts or duplicate operations
-	ErrorCodeInitialization           = models.ErrorCodeInitialization           // DBOS context initialization failures
-	ErrorCodeNonExistentWorkflow      = models.ErrorCodeNonExistentWorkflow      // Referenced workflow does not exist
-	ErrorCodeUnexpectedWorkflow       = models.ErrorCodeUnexpectedWorkflow       // Workflow ID previously used by a different workflow function or queue (non-deterministic reuse)
-	ErrorCodeWorkflowCancelled        = models.ErrorCodeWorkflowCancelled        // Workflow was cancelled during execution
-	ErrorCodeUnexpectedStep           = models.ErrorCodeUnexpectedStep           // Step function mismatch during recovery (non-deterministic workflow)
-	ErrorCodeAwaitedWorkflowCancelled = models.ErrorCodeAwaitedWorkflowCancelled // A workflow being awaited was cancelled
-	ErrorCodeConflictingRegistration  = models.ErrorCodeConflictingRegistration  // Attempting to register a workflow/queue that already exists
-	ErrorCodeWorkflowUnexpectedType   = models.ErrorCodeWorkflowUnexpectedType   // Type mismatch in workflow input/output
-	ErrorCodeWorkflowExecution        = models.ErrorCodeWorkflowExecution        // General workflow execution error
-	ErrorCodeStepExecution            = models.ErrorCodeStepExecution            // General step execution error
-	ErrorCodeDeadLetterQueue          = models.ErrorCodeDeadLetterQueue          // Workflow moved to dead letter queue after max retries
-	ErrorCodeMaxStepRetriesExceeded   = models.ErrorCodeMaxStepRetriesExceeded   // Step exceeded maximum retry attempts
-	ErrorCodeQueueDeduplicated        = models.ErrorCodeQueueDeduplicated        // Workflow was deduplicated in the queue
-	ErrorCodePatchingNotEnabled       = models.ErrorCodePatchingNotEnabled       // Patching system is not enabled in the DBOS context configuration
-	ErrorCodeTimeout                  = models.ErrorCodeTimeout                  // Operation timed out (e.g., recv timeout)
-	ErrorCodeNoApplicationVersions    = models.ErrorCodeNoApplicationVersions    // No application versions are registered in the system database
-	ErrorCodeQueueNotFound            = models.ErrorCodeQueueNotFound            // Referenced queue does not exist
-	ErrorCodeScheduleNotFound         = models.ErrorCodeScheduleNotFound         // Referenced schedule does not exist
-	ErrorCodeInvalidOption            = models.ErrorCodeInvalidOption            // Invalid or inconsistent options passed to a DBOS API
-	ErrorCodeWorkflowPanic            = models.ErrorCodeWorkflowPanic            // Workflow function panicked; the panic was recovered and recorded as the workflow's error
-	ErrorCodeStepNondeterminism       = models.ErrorCodeStepNondeterminism       // The execution recorded a step ID it had already recorded differently (non-deterministic workflow)
-	ErrorCodeWorkflowIDInUse          = models.ErrorCodeWorkflowIDInUse          // Workflow ID already exists and the reuse policy rejects it
-	ErrorCodeWorkflowSuspended        = models.ErrorCodeWorkflowSuspended        // A suspending Recv or Sleep parked the workflow in the database; the workflow function must return this error
+	ErrorCodeConflictingID              = models.ErrorCodeConflictingID              // Workflow ID conflicts or duplicate operations
+	ErrorCodeInitialization             = models.ErrorCodeInitialization             // DBOS context initialization failures
+	ErrorCodeNonExistentWorkflow        = models.ErrorCodeNonExistentWorkflow        // Referenced workflow does not exist
+	ErrorCodeUnexpectedWorkflow         = models.ErrorCodeUnexpectedWorkflow         // Workflow ID previously used by a different workflow function or queue (non-deterministic reuse)
+	ErrorCodeWorkflowCancelled          = models.ErrorCodeWorkflowCancelled          // Workflow was cancelled during execution
+	ErrorCodeUnexpectedStep             = models.ErrorCodeUnexpectedStep             // Step function mismatch during recovery (non-deterministic workflow)
+	ErrorCodeAwaitedWorkflowCancelled   = models.ErrorCodeAwaitedWorkflowCancelled   // A workflow being awaited was cancelled
+	ErrorCodeConflictingRegistration    = models.ErrorCodeConflictingRegistration    // Attempting to register a workflow/queue that already exists
+	ErrorCodeWorkflowUnexpectedType     = models.ErrorCodeWorkflowUnexpectedType     // Type mismatch in workflow input/output
+	ErrorCodeWorkflowExecution          = models.ErrorCodeWorkflowExecution          // General workflow execution error
+	ErrorCodeStepExecution              = models.ErrorCodeStepExecution              // General step execution error
+	ErrorCodeDeadLetterQueue            = models.ErrorCodeDeadLetterQueue            // Workflow moved to dead letter queue after max retries
+	ErrorCodeMaxStepRetriesExceeded     = models.ErrorCodeMaxStepRetriesExceeded     // Step exceeded maximum retry attempts
+	ErrorCodeQueueDeduplicated          = models.ErrorCodeQueueDeduplicated          // Workflow was deduplicated in the queue
+	ErrorCodePatchingNotEnabled         = models.ErrorCodePatchingNotEnabled         // Patching system is not enabled in the DBOS context configuration
+	ErrorCodeTimeout                    = models.ErrorCodeTimeout                    // Operation timed out (e.g., recv timeout)
+	ErrorCodeNoApplicationVersions      = models.ErrorCodeNoApplicationVersions      // No application versions are registered in the system database
+	ErrorCodeQueueNotFound              = models.ErrorCodeQueueNotFound              // Referenced queue does not exist
+	ErrorCodeScheduleNotFound           = models.ErrorCodeScheduleNotFound           // Referenced schedule does not exist
+	ErrorCodeInvalidOption              = models.ErrorCodeInvalidOption              // Invalid or inconsistent options passed to a DBOS API
+	ErrorCodeWorkflowPanic              = models.ErrorCodeWorkflowPanic              // Workflow function panicked; the panic was recovered and recorded as the workflow's error
+	ErrorCodeStepNondeterminism         = models.ErrorCodeStepNondeterminism         // The execution recorded a step ID it had already recorded differently (non-deterministic workflow)
+	ErrorCodeWorkflowIDInUse            = models.ErrorCodeWorkflowIDInUse            // Workflow ID already exists and the reuse policy rejects it
+	ErrorCodeWorkflowSuspended          = models.ErrorCodeWorkflowSuspended          // A suspending Recv or Sleep parked the workflow in the database; the workflow function must return this error
+	ErrorCodeExternalStoreNotConfigured = models.ErrorCodeExternalStoreNotConfigured // No external store is configured, or a ref or option names a store that is not
+	ErrorCodeExternalObjectMissing      = models.ErrorCodeExternalObjectMissing      // An external object's ref is valid but its object no longer exists
+	ErrorCodeExternalObjectIntegrity    = models.ErrorCodeExternalObjectIntegrity    // An external object's stored bytes do not match its ref
+	ErrorCodeExternalStoreFailed        = models.ErrorCodeExternalStoreFailed        // An external store call failed after the store's own retries
 )
 
 // The portable SQL surface DBOS writes through, one implementation per backend

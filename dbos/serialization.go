@@ -145,9 +145,12 @@ type gobSerializer struct{}
 //   - ApplicationRowCounts as "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts"
 //   - []WorkflowAggregateRow as "[]sysdb.WorkflowAggregateRow"
 //   - []StepAggregateRow as "[]sysdb.StepAggregateRow"
+//   - ExternalObjectRef as "github.com/dbos-inc/dbos-transact-golang/dbos.ExternalObjectRef"
 //   - map[string]any as "map[string]interface {}"
 //   - []any as "[]interface {}"
 //   - internal types, under "*sysdb.DebounceResult", "*dbos.plainError" and "dbos.jsonRecord"
+//
+// It stores an ExternalObjectRef as its JSON, under the record name "ExternalObjectRef".
 //
 // Plain gob drops a pointer to a zero value: a WorkflowStatus's ConfigName pointing to "" replays as nil,
 // and so does a zero in aggregate rows nested in a listed workflow's input or output, where a NULL group fails to encode.
@@ -164,6 +167,7 @@ type jsonRecord struct {
 // jsonRecordTypes are the SDK's own records that the gob serializer stores as a jsonRecord, by record name.
 var jsonRecordTypes = map[string]reflect.Type{
 	"getEventResult":         reflect.TypeFor[*getEventResult](),
+	"ExternalObjectRef":      reflect.TypeFor[ExternalObjectRef](),
 	"clientHandleRecord":     reflect.TypeFor[clientHandleRecord](),
 	"[]clientHandleRecord":   reflect.TypeFor[[]clientHandleRecord](),
 	"clientStreamRecord":     reflect.TypeFor[clientStreamRecord](),
@@ -546,6 +550,7 @@ func init() {
 	gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", ApplicationRowCounts{})
 	gob.RegisterName("[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{})
 	gob.RegisterName("[]sysdb.StepAggregateRow", []StepAggregateRow{})
+	gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos.ExternalObjectRef", ExternalObjectRef{})
 	// Values the SDK decodes from JSON into listings (portable inputs and outputs, attributes).
 	gob.RegisterName("map[string]interface {}", map[string]any{})
 	gob.RegisterName("[]interface {}", []any{})

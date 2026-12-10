@@ -71,6 +71,7 @@ type Config struct {
 	SkipMigrations                 bool            // Verify the system database schema on launch instead of creating and migrating it
 	Sharding                       bool            // Use a sharded system database, a Transact Enterprise feature: every workflow lives under an explicit shard key (see WithShardKey)
 	SuspendMode                    bool            // Let Recv and Sleep park a waiting workflow in the system database instead of holding it in memory, a Transact Enterprise feature (default: false)
+	ExternalStores                 []ExternalStore // The stores StoreExternalObject uploads to, each with its own ID, a Transact Enterprise feature
 	namelessOwner                  bool            // Act for no specific application: write unclaimed rows, matches all. Used by clients without an AppName.
 	isClient                       bool            // Client handle: runs no workflows, so enqueues leave the version unset by default.
 }
@@ -108,6 +109,9 @@ func processConfig(inputConfig *Config) (*Config, error) {
 	if inputConfig.AutoUpgradeGracePeriod < 0 {
 		return nil, fmt.Errorf("autoUpgradeGracePeriod cannot be negative")
 	}
+	if err := checkExternalStores(inputConfig.ExternalStores); err != nil {
+		return nil, err
+	}
 
 	dbosConfig := &Config{
 		DatabaseURL:                    inputConfig.DatabaseURL,
@@ -135,6 +139,7 @@ func processConfig(inputConfig *Config) (*Config, error) {
 		NotificationCoalesceInterval:   inputConfig.NotificationCoalesceInterval,
 		Sharding:                       inputConfig.Sharding,
 		SuspendMode:                    inputConfig.SuspendMode,
+		ExternalStores:                 slices.Clone(inputConfig.ExternalStores),
 		namelessOwner:                  inputConfig.namelessOwner,
 		isClient:                       inputConfig.isClient,
 	}
@@ -234,6 +239,8 @@ type Client interface {
 	GetEvent(_ Client, targetWorkflowID string, key string, timeout time.Duration) (any, error)                             // Get a key-value event from a target workflow. Returns an opaque envelope; call dbos.GetEvent[R] instead to receive the decoded value
 	ReadStream(_ Client, workflowID string, key string, opts ...ReadStreamOption) ([]any, bool, error)                      // Read values from a durable stream (blocks until workflow inactive or stream closed)
 	ReadStreamAsync(_ Client, workflowID string, key string) (<-chan StreamValue[any], error)                               // Read values from a durable stream asynchronously
+	StoreExternalObject(_ Client, value any, opts ...StoreExternalObjectOption) (ExternalObjectRef, error)                  // Upload a value to an external store and return a ref to it; call dbos.StoreExternalObject instead
+	LoadExternalObject(_ Client, ref ExternalObjectRef, opts ...LoadExternalObjectOption) (any, error)                      // Load the value a ref points to; returns an opaque envelope, call dbos.LoadExternalObject[R] instead
 
 	// Workflow management
 	RetrieveWorkflow(_ Client, workflowID string) (WorkflowHandle[any], error)                                               // Get a handle to an existing workflow
@@ -371,6 +378,9 @@ type dbosContext struct {
 	// Suspend mode's database operations; nil unless Config.SuspendMode is set
 	suspend SuspendBackend
 
+	// External objects' storage; nil unless external stores are configured
+	externalStorage ExternalStorage
+
 	// Application metadata
 	applicationVersion string
 	applicationID      string
@@ -500,6 +510,7 @@ func (c *dbosContext) clone(ctx context.Context) *dbosContext {
 		kafkaRegistration:       c.kafkaRegistration,
 		dataSources:             c.dataSources,
 		suspend:                 c.suspend,
+		externalStorage:         c.externalStorage,
 		conductorClient:         c.conductorClient,
 	}
 	return childCtx
@@ -785,6 +796,13 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 			return nil, enterpriseUnavailableError(suspendFeature.description)
 		}
 	}
+	var externalStorageFactory ExternalStorageFactory
+	if len(config.ExternalStores) > 0 {
+		// Before any connection exists, so a missing module leaves nothing to clean up.
+		if externalStorageFactory = registeredExternalStorageFactory(); externalStorageFactory == nil {
+			return nil, enterpriseUnavailableError(externalStorageFeature.description)
+		}
+	}
 	var shardingFactory sysdb.ShardingBackendFactory
 	if config.Sharding {
 		if shardingFactory = registeredShardingBackendFactory(); shardingFactory == nil {
@@ -846,6 +864,23 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		initExecutor.logger.Debug("Suspend mode initialized")
 	}
 
+	if externalStorageFactory != nil {
+		opts := ExternalStorageOptions{Stores: slices.Clone(config.ExternalStores)}
+		// Only an application, which knows its running workflows, caches.
+		if !config.isClient {
+			opts.IsActiveWorkflow = func(workflowID string) bool { return len(initExecutor.activeExecutionsOf(workflowID)) > 0 }
+		}
+		storage, err := externalStorageFactory(initExecutor, opts)
+		if err != nil {
+			// Leave nothing behind: the system database is already open.
+			systemDB.Shutdown(initExecutor, config.SystemDBStartupTimeout)
+			cancelFunc(err)
+			return nil, models.NewInitializationError(fmt.Sprintf("failed to initialize external storage: %v", err))
+		}
+		initExecutor.externalStorage = storage
+		initExecutor.logger.Debug("External storage initialized")
+	}
+
 	if conductorOpts != nil {
 		conductor, err := conductorFactory(initExecutor, *conductorOpts)
 		if err != nil {
@@ -881,6 +916,7 @@ type ClientConfig struct {
 	Sharding                       bool            // Connect to a sharded system database, which needs go.dbos.dev/dbos-enterprise-go (see Config.Sharding)
 	ConductorAPIKey                string          // Reach the application AppName through DBOS Conductor instead of its system database; needs go.dbos.dev/dbos-enterprise-go
 	ConductorURL                   string          // The Conductor URL, for a self-hosted Conductor; requires ConductorAPIKey (defaults to DBOS Cloud's, after DBOS_DOMAIN)
+	ExternalStores                 []ExternalStore // The application's external stores, for StoreExternalObject and LoadExternalObject; needs go.dbos.dev/dbos-enterprise-go
 }
 
 // NewClient creates a new DBOS client with the provided configuration.
@@ -922,6 +958,7 @@ func NewClient(ctx context.Context, config ClientConfig) (Client, error) {
 		SystemDBStartupTimeout:         config.SystemDBStartupTimeout,
 		SystemDBIdleTransactionTimeout: config.SystemDBIdleTransactionTimeout,
 		Sharding:                       config.Sharding,
+		ExternalStores:                 config.ExternalStores,
 		SkipMigrations:                 true, // Clients never own the schema
 		namelessOwner:                  config.AppName == "",
 		isClient:                       true,
