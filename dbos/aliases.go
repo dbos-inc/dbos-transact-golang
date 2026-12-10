@@ -99,7 +99,7 @@ const (
 	ErrorCodeConflictingID              = models.ErrorCodeConflictingID              // Workflow ID conflicts or duplicate operations
 	ErrorCodeInitialization             = models.ErrorCodeInitialization             // DBOS context initialization failures
 	ErrorCodeNonExistentWorkflow        = models.ErrorCodeNonExistentWorkflow        // Referenced workflow does not exist
-	ErrorCodeUnexpectedWorkflow         = models.ErrorCodeUnexpectedWorkflow         // Workflow ID previously used by a different workflow function or queue (non-deterministic reuse)
+	ErrorCodeUnexpectedWorkflow         = models.ErrorCodeUnexpectedWorkflow         // Workflow ID previously used by a different workflow function, class name, or config name (non-deterministic reuse)
 	ErrorCodeWorkflowCancelled          = models.ErrorCodeWorkflowCancelled          // Workflow was cancelled during execution
 	ErrorCodeUnexpectedStep             = models.ErrorCodeUnexpectedStep             // Step function mismatch during recovery (non-deterministic workflow)
 	ErrorCodeAwaitedWorkflowCancelled   = models.ErrorCodeAwaitedWorkflowCancelled   // A workflow being awaited was cancelled

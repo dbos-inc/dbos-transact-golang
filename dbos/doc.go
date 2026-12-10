@@ -121,7 +121,8 @@
 //	Enqueue rejected by deduplication ID                 ErrQueueDeduplicated
 //	Execution no longer owns the workflow (recovered,    ErrConflictingWorkflowID
 //	resumed or completed elsewhere); its writes are refused
-//	Workflow ID reused with different function or queue  ErrUnexpectedWorkflow
+//	Workflow ID reused with a different function,        ErrUnexpectedWorkflow
+//	class name or config name
 //	Workflow ID already exists, under the reject policy  ErrWorkflowIDInUse
 //	Step ID recorded twice with different results        ErrStepNondeterminism
 //	Step exhausted its retries                           ErrMaxStepRetriesExceeded
