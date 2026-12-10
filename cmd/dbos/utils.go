@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strings"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos"
 	"github.com/jackc/pgx/v5"
@@ -18,6 +19,7 @@ import (
 func maskPassword(dbURL string) (string, error) {
 	parsedURL, err := url.Parse(dbURL)
 	if err == nil && parsedURL.Scheme != "" {
+		parsedURL.RawQuery = maskPasswordInQuery(parsedURL.RawQuery)
 
 		// Check if there is user info with a password
 		if parsedURL.User != nil {
@@ -43,13 +45,29 @@ func maskPassword(dbURL string) (string, error) {
 	return maskPasswordInKeyValueFormat(dbURL), nil
 }
 
+// maskPasswordInQuery masks the password and sslpassword URL query parameters,
+// leaving the other parameters and their order untouched
+func maskPasswordInQuery(rawQuery string) string {
+	params := strings.Split(rawQuery, "&")
+	for i, param := range params {
+		key, _, hasValue := strings.Cut(param, "=")
+		name, err := url.QueryUnescape(key)
+		if hasValue && err == nil && (strings.EqualFold(name, "password") || strings.EqualFold(name, "sslpassword")) {
+			params[i] = key + "=***"
+		}
+	}
+	return strings.Join(params, "&")
+}
+
 // maskPasswordInKeyValueFormat masks password in libpq-style key-value connection strings
 // Format: "user=foo password=bar database=db host=localhost"
 // Supports all spacing variations: password=value, password =value, password= value, password = value
 func maskPasswordInKeyValueFormat(connStr string) string {
 	// Match password=value (case insensitive, handles spaces around =)
-	// Pattern matches: password (case insensitive), optional spaces, =, optional spaces, then value until next space or end
-	re := regexp.MustCompile(`(?i)password\s*=\s*[^\s]+`)
+	// Pattern matches: password (case insensitive), optional spaces, =, optional spaces, then the value:
+	// either single-quoted (may contain spaces) or unquoted up to the next space.
+	// A backslash escapes the following character in both forms, a newline included.
+	re := regexp.MustCompile(`(?is)password\s*=\s*(?:'(?:[^'\\]|\\.)*'?|(?:[^\s\\]|\\.?)+)`)
 	return re.ReplaceAllString(connStr, "password=***")
 }
 
