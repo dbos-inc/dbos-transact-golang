@@ -6409,6 +6409,8 @@ type DebounceDelayedWorkflowDBInput struct {
 	DelayUntil      time.Time
 	Input           *string // encoded
 	Serialization   string
+	ObjectName      string // The durable object of the debounce; empty for none
+	ObjectID        string
 	Tx              Tx
 }
 
@@ -6419,6 +6421,7 @@ type DebounceResult struct {
 	HolderIsDebounced     bool    `json:"holder_is_debounced"`     // Whether the holder is itself a debounced workflow
 	HolderWorkflowName    string  `json:"holder_workflow_name"`    // The holder's workflow name; a mismatch with the caller's means a debounce-key collision between workflows
 	HolderApplicationName *string `json:"holder_application_name"` // The holder's owning application; nil if unclaimed
+	HolderIdentityMatches *bool   `json:"holder_identity_matches"` // Whether the holder is on the caller's durable object, or on none as the caller; nil (recorded before the field) counts as true
 }
 
 // DebounceDelayedWorkflow extends an existing debounced DELAYED workflow's delay and
@@ -6463,10 +6466,12 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 		input.QueueName,
 		input.DeduplicationID,
 		models.WorkflowStatusDelayed,
+		input.ObjectName,
+		input.ObjectID,
 	}
 	if s.appName != "" {
-		appNameSet = ", application_name = COALESCE(application_name, $7)"
-		appNameClause = " AND " + nameFilterSQL("application_name", 7)
+		appNameSet = ", application_name = COALESCE(application_name, $9)"
+		appNameClause = " AND " + nameFilterSQL("application_name", 9)
 		args = append(args, s.appName)
 	}
 	// Cap the new delay at the debounce deadline, if any (CASE not LEAST, for Postgres/SQLite portability).
@@ -6478,7 +6483,8 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 		    END,
 		    serialization = $2, updated_at = %s`+appNameSet+`
 		WHERE name = $3 AND queue_name = $4 AND deduplication_id = $5
-		  AND status = $6 AND is_debounced = TRUE`+appNameClause+`
+		  AND status = $6 AND is_debounced = TRUE
+		  AND COALESCE(object_name, '') = $7 AND COALESCE(object_id, '') = $8`+appNameClause+`
 		RETURNING workflow_uuid`, s.dialect.SchemaPrefix(s.schema), s.dialect.NowMsSQL())
 
 	var bouncedWorkflowID string
@@ -6500,14 +6506,15 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 	// 1. A workflow exists but is_debounced is false: the user is using the same dedup key than the debouncer on the queue. We report the conflict.
 	// 2. A workflow exists, is_debounced is true: this can be a deduplication key collision, maybe due a name + key collision or some other rare situation.
 	// The query is not scoped to a specific application, so a holder that blocked the update above is reportable.
-	holderQuery := s.RenderSQL(`SELECT workflow_uuid, is_debounced, name, application_name
+	holderQuery := s.RenderSQL(`SELECT workflow_uuid, is_debounced, name, application_name,
+		COALESCE(object_name, ''), COALESCE(object_id, '')
 		FROM %sworkflow_status
 		WHERE queue_name = $1 AND deduplication_id = $2`, s.dialect.SchemaPrefix(s.schema))
 
-	var holderWorkflowID, holderWorkflowName string
+	var holderWorkflowID, holderWorkflowName, holderObjectName, holderObjectID string
 	var holderIsDebounced bool
 	var holderApplicationName *string
-	err = tx.QueryRow(ctx, holderQuery, input.QueueName, input.DeduplicationID).Scan(&holderWorkflowID, &holderIsDebounced, &holderWorkflowName, &holderApplicationName)
+	err = tx.QueryRow(ctx, holderQuery, input.QueueName, input.DeduplicationID).Scan(&holderWorkflowID, &holderIsDebounced, &holderWorkflowName, &holderApplicationName, &holderObjectName, &holderObjectID)
 	// No result means we should create a new debounced workflow.
 	if errors.Is(err, ErrNoRows) {
 		return &DebounceResult{}, nil
@@ -6520,6 +6527,7 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 		HolderIsDebounced:     holderIsDebounced,
 		HolderWorkflowName:    holderWorkflowName,
 		HolderApplicationName: holderApplicationName,
+		HolderIdentityMatches: new(holderObjectName == input.ObjectName && holderObjectID == input.ObjectID),
 	}, nil
 }
 

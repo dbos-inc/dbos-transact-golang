@@ -180,7 +180,7 @@ type bounceAction int
 const (
 	bounceReturn  bounceAction = iota // an existing debounced workflow was extended; return a handle to it
 	bounceEnqueue                     // the key is unheld; enqueue a fresh debounced workflow
-	bounceRaise                       // the key is held by a non-debounced workflow or by a different workflow whose debounce key collides; surface the conflict
+	bounceRaise                       // the key is held by a non-debounced workflow or by a different workflow or durable object whose debounce key collides; surface the conflict
 	bounceRetry                       // a same-name debounced holder flipped out of DELAYED mid-bounce (a rare race); retry the bounce
 )
 
@@ -193,6 +193,8 @@ func classifyBounce(result *sysdb.DebounceResult, workflowName string, appName s
 	case !result.HolderIsDebounced:
 		return bounceRaise
 	case result.HolderWorkflowName != workflowName:
+		return bounceRaise
+	case result.HolderIdentityMatches != nil && !*result.HolderIdentityMatches:
 		return bounceRaise
 	case result.HolderApplicationName != nil && *result.HolderApplicationName != appName:
 		return bounceRaise
@@ -303,6 +305,9 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 			DelayUntil:      time.Now().Add(delay),
 			Input:           encodedInput,
 			Serialization:   serialization,
+		}
+		if object != nil {
+			bounceInput.ObjectName, bounceInput.ObjectID = object.Name, object.ID
 		}
 		var result *sysdb.DebounceResult
 		if isWithinWorkflow {
