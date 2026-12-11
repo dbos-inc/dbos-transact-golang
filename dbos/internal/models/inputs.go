@@ -108,6 +108,7 @@ type GetWorkflowAggregatesInput struct {
 	GroupByExecutorID         bool
 	GroupByApplicationVersion bool
 	GroupByApplicationName    bool
+	GroupByObjectName         bool
 
 	// Select* flags choose which aggregates to compute. At least one must be true.
 	// MinCreatedAt is an epoch-ms timestamp; the latency fields are in milliseconds.
@@ -137,6 +138,8 @@ type GetWorkflowAggregatesInput struct {
 	ForkedFrom         []string
 	ParentWorkflowID   []string
 	ApplicationName    []string
+	ObjectName         []string
+	ObjectID           []string
 	WasForkedFrom      *bool
 	IsFork             *bool
 	HasParent          *bool

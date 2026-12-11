@@ -11762,6 +11762,41 @@ func TestGetWorkflowAggregates(t *testing.T) {
 		}
 		assert.Equal(t, int64(2), total)
 	})
+
+	t.Run("GroupAndFilterByObject", func(t *testing.T) {
+		// Nothing serves this queue: the rows stay ENQUEUED.
+		const objectQueue = "aggregates-object-queue"
+		var enqueued []string
+		for _, opts := range [][]EnqueueOption{
+			{WithEnqueueObject("Inbox", "a")}, {WithEnqueueObject("Inbox", "b")}, {WithEnqueueObject("Outbox", "a")}, nil,
+		} {
+			handle, err := Enqueue[string](dbosCtx, objectQueue, "Inbox.receive", "x", opts...)
+			require.NoError(t, err)
+			enqueued = append(enqueued, handle.GetWorkflowID())
+		}
+		counts := func(input GetWorkflowAggregatesInput) map[string]int64 {
+			input.GroupByObjectName, input.SelectCount, input.QueueName = true, true, []string{objectQueue}
+			rows, err := GetWorkflowAggregates(dbosCtx, input)
+			require.NoError(t, err)
+			byObject := map[string]int64{}
+			for _, r := range rows {
+				require.Contains(t, r.Group, "object_name")
+				require.NotNil(t, r.Count)
+				name := "<none>"
+				if r.Group["object_name"] != nil {
+					name = *r.Group["object_name"]
+				}
+				byObject[name] = *r.Count
+			}
+			return byObject
+		}
+		// Workflows on no object form their own group.
+		assert.Equal(t, map[string]int64{"Inbox": 2, "Outbox": 1, "<none>": 1}, counts(GetWorkflowAggregatesInput{}))
+		assert.Equal(t, map[string]int64{"Inbox": 2}, counts(GetWorkflowAggregatesInput{ObjectName: []string{"Inbox"}}))
+		assert.Equal(t, map[string]int64{"Inbox": 1, "Outbox": 1}, counts(GetWorkflowAggregatesInput{ObjectID: []string{"a"}}))
+		assert.Equal(t, map[string]int64{"Inbox": 1}, counts(GetWorkflowAggregatesInput{ObjectName: []string{"Inbox"}, ObjectID: []string{"a"}}))
+		require.NoError(t, CancelWorkflows(dbosCtx, enqueued))
+	})
 }
 
 func stepAggOK(_ context.Context) (string, error) { return "ok", nil }
