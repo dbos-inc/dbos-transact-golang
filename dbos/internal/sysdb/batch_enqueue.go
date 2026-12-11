@@ -59,6 +59,12 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 		if status.ShardKey != "" {
 			return nil, errShardKeyUnsharded
 		}
+		if (status.ObjectName == "") != (status.ObjectID == "") {
+			return nil, fmt.Errorf("EnqueueWorkflows needs a durable object's name and ID together, but %s has one alone", status.ID)
+		}
+		if status.ObjectName != "" && (status.ClassName != "" || status.ConfigName != nil) {
+			return nil, fmt.Errorf("EnqueueWorkflows does not combine a durable object with a class or config name, but %s has both", status.ID)
+		}
 		rows[i] = batchRow{status: status}
 		if status.QueuePartitionKey == "" {
 			continue
@@ -149,7 +155,7 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 				stamp, stamp, "0",
 				bind(timeoutMs(wf)), bind(epochMs(wf.Deadline)), bind(wf.Priority), bind(nonEmpty(wf.QueuePartitionKey)),
 				bind(nonEmpty(wf.ParentWorkflowID)), bind(wf.Serialization), bind(epochMs(wf.DelayUntil)), bind(attributes),
-				bind(nonEmpty(wf.ScheduleName)), bind(applicationName),
+				bind(nonEmpty(wf.ScheduleName)), bind(applicationName), bind(nonEmpty(wf.ObjectName)), bind(nonEmpty(wf.ObjectID)),
 			}, ", ")+")")
 		}
 		query := s.dialect.RewriteQuery(fmt.Sprintf(`INSERT INTO %sworkflow_status (
@@ -159,7 +165,7 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 			created_at, updated_at, recovery_attempts,
 			workflow_timeout_ms, workflow_deadline_epoch_ms, priority, queue_partition_key,
 			parent_workflow_id, serialization, delay_until_epoch_ms, attributes,
-			schedule_name, application_name
+			schedule_name, application_name, object_name, object_id
 		) VALUES %s
 		ON CONFLICT (workflow_uuid) DO NOTHING
 		RETURNING workflow_uuid`, prefix, strings.Join(values, ", ")))

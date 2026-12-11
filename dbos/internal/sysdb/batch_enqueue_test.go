@@ -211,7 +211,8 @@ func TestEnqueueWorkflowsIdempotent(t *testing.T) {
 	}
 }
 
-// An empty batch inserts nothing; a row that is not ENQUEUED, or has a deduplication ID, refuses the batch.
+// An empty batch inserts nothing; a row that is not ENQUEUED, has a deduplication ID, names half a durable
+// object, or a durable object with a class or config name, refuses the batch.
 func TestEnqueueWorkflowsRefusals(t *testing.T) {
 	s := openBatchTestSysDB(t, batchTestURL(t))
 	ctx := context.Background()
@@ -224,12 +225,24 @@ func TestEnqueueWorkflowsRefusals(t *testing.T) {
 	notEnqueued.Status = models.WorkflowStatusPending
 	deduplicated := enqueuedRow(prefix+"-dedup", queueName, "")
 	deduplicated.DeduplicationID = "some-dedup-id"
+	objectNameOnly := enqueuedRow(prefix+"-object-name", queueName, "")
+	objectNameOnly.ObjectName = "Agent"
+	objectIDOnly := enqueuedRow(prefix+"-object-id", queueName, "")
+	objectIDOnly.ObjectID = "a1"
+	objectAndClass := enqueuedRow(prefix+"-object-class", queueName, "")
+	objectAndClass.ObjectName, objectAndClass.ObjectID, objectAndClass.ClassName = "Agent", "a1", "Agent"
+	objectAndConfig := enqueuedRow(prefix+"-object-config", queueName, "")
+	objectAndConfig.ObjectName, objectAndConfig.ObjectID, objectAndConfig.ConfigName = "Agent", "a1", new("")
 	for _, tt := range []struct {
 		row  models.WorkflowStatus
 		want string
 	}{
 		{notEnqueued, "only accepts ENQUEUED"},
 		{deduplicated, "does not support deduplication IDs"},
+		{objectNameOnly, "needs a durable object's name and ID together"},
+		{objectIDOnly, "needs a durable object's name and ID together"},
+		{objectAndClass, "does not combine a durable object with a class or config name"},
+		{objectAndConfig, "does not combine a durable object with a class or config name"},
 	} {
 		// The good row is not inserted either.
 		_, err := s.EnqueueWorkflows(ctx, EnqueueWorkflowsDBInput{Workflows: []models.WorkflowStatus{enqueuedRow(prefix+"-ok", queueName, ""), tt.row}})
@@ -331,16 +344,21 @@ func TestEnqueueWorkflowsWritesEveryColumn(t *testing.T) {
 	row.ScheduleName = "schedule"
 	unowned := enqueuedRow(prefix+"-1", row.QueueName, "")
 	unowned.ApplicationName = "other-app"
-	enqueueRows(t, s, []models.WorkflowStatus{row, unowned})
+	onObject := enqueuedRow(prefix+"-2", row.QueueName, "")
+	onObject.ObjectName, onObject.ObjectID = "Agent", "a1"
+	enqueueRows(t, s, []models.WorkflowStatus{row, unowned, onObject})
 
-	listed, err := s.ListWorkflows(ctx, ListWorkflowsDBInput{WorkflowIDs: []string{row.ID, unowned.ID}, LoadInput: true})
+	listed, err := s.ListWorkflows(ctx, ListWorkflowsDBInput{WorkflowIDs: []string{row.ID, unowned.ID, onObject.ID}, LoadInput: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listed) != 2 {
-		t.Fatalf("listed %d workflows; want 2", len(listed))
+	if len(listed) != 3 {
+		t.Fatalf("listed %d workflows; want 3", len(listed))
 	}
-	byID := map[string]models.WorkflowStatus{listed[0].ID: listed[0], listed[1].ID: listed[1]}
+	byID := make(map[string]models.WorkflowStatus, len(listed))
+	for _, wf := range listed {
+		byID[wf.ID] = wf
+	}
 	got := byID[row.ID]
 	checks := []struct {
 		name      string
@@ -370,6 +388,8 @@ func TestEnqueueWorkflowsWritesEveryColumn(t *testing.T) {
 		{"attempts", got.Attempts, 0},
 		{"input", fmt.Sprint(*got.Input.(*string)), *row.Input.(*string)},
 		{"explicit application name", byID[unowned.ID].ApplicationName, "other-app"},
+		{"object", byID[onObject.ID].ObjectName + "/" + byID[onObject.ID].ObjectID, "Agent/a1"},
+		{"no object", got.ObjectName + "/" + got.ObjectID, "/"},
 	}
 	for _, c := range checks {
 		if fmt.Sprint(c.got) != fmt.Sprint(c.want) {
