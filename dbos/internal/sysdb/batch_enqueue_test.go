@@ -45,10 +45,15 @@ func batchTestURL(t *testing.T) string {
 // openBatchTestSysDB opens a system database with no cursors, as a process starting does.
 func openBatchTestSysDB(t *testing.T, databaseURL string) *SysDB {
 	t.Helper()
+	return openBatchTestSysDBIn(t, databaseURL, batchTestSchema)
+}
+
+func openBatchTestSysDBIn(t *testing.T, databaseURL, schema string) *SysDB {
+	t.Helper()
 	ctx := context.Background()
 	input := NewSystemDatabaseInput{
 		DatabaseURL:    databaseURL,
-		DatabaseSchema: batchTestSchema,
+		DatabaseSchema: schema,
 		Logger:         slog.New(slog.DiscardHandler),
 		AppName:        "batch-test",
 		StartupTimeout: time.Minute,
@@ -253,6 +258,17 @@ func TestEnqueueWorkflowsRefusals(t *testing.T) {
 	if rows := storedRows(t, s, prefix); len(rows) != 0 {
 		t.Fatalf("a refused batch left %d rows", len(rows))
 	}
+}
+
+// Records the arguments of the statements run on the pool outside a transaction.
+type recordingPool struct {
+	Pool
+	args [][]any
+}
+
+func (p *recordingPool) Query(ctx context.Context, q string, args ...any) (Rows, error) {
+	p.args = append(p.args, args)
+	return p.Pool.Query(ctx, q, args...)
 }
 
 // Counts the statements run on the pool outside a transaction.
@@ -877,8 +893,16 @@ func TestEnqueueWorkflowsRefusedWhenSharded(t *testing.T) {
 // queue and partition key from that key's rows alone; the cursor is the queue and partition key's,
 // whatever the shard key.
 func TestReserveCreatedAtUnderAShardKey(t *testing.T) {
-	s := openBatchTestSysDB(t, batchTestURL(t))
+	// A schema of its own: the key column below marks a schema as sharded, which an unsharded handle refuses to open.
+	s := openBatchTestSysDBIn(t, batchTestURL(t), fmt.Sprintf("dbos_sharded_cursor_test_%d", rand.Int64N(1_000_000_000)))
 	ctx := context.Background()
+	if s.dialect.Name() != DialectSQLite {
+		t.Cleanup(func() {
+			if _, err := s.pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+s.schema+" CASCADE"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := s.pool.Exec(ctx, s.RenderSQL(query, s.dialect.SchemaPrefix(s.schema)), args...); err != nil {
@@ -887,11 +911,6 @@ func TestReserveCreatedAtUnderAShardKey(t *testing.T) {
 	}
 	// The sharded schema's key column, on this unsharded one.
 	exec(`ALTER TABLE %sworkflow_status ADD COLUMN shard_key TEXT`)
-	t.Cleanup(func() {
-		if _, err := s.pool.Exec(ctx, s.RenderSQL(`ALTER TABLE %sworkflow_status DROP COLUMN shard_key`, s.dialect.SchemaPrefix(s.schema))); err != nil {
-			t.Error(err)
-		}
-	})
 	queueName, prefix := randomName("unpolled"), randomName("sharded")
 	key := batchCursorKey{queueName: queueName, partitionKey: prefix + "-key"}
 	enqueueRows(t, s, []models.WorkflowStatus{enqueuedRow(prefix+"-a", queueName, key.partitionKey), enqueuedRow(prefix+"-b", queueName, key.partitionKey)})
@@ -912,12 +931,19 @@ func TestReserveCreatedAtUnderAShardKey(t *testing.T) {
 	if firsts[key] != seeded+1 {
 		t.Fatalf("under key a the first value is %d; want %d, past key a's row alone", firsts[key], seeded+1)
 	}
-	// Seen, the cursor is not seeded again: the read under key b is the clock's alone.
+	// Seen, the cursor is not seeded again: the read under key b is the clock's alone, and still names
+	// the key, so a router sends it to the key's shard.
+	pool := &recordingPool{Pool: s.pool}
+	s.pool = pool
 	firsts, err = s.reserveCreatedAt(WithShardKeyScope(ctx, "b"), keys, counts)
+	s.pool = pool.Pool
 	if err != nil {
 		t.Fatal(err)
 	}
 	if firsts[key] != seeded+4 {
 		t.Fatalf("under key b the first value is %d; want %d, after key a's range", firsts[key], seeded+4)
+	}
+	if len(pool.args) != 1 || !slices.Contains(pool.args[0], any("b")) {
+		t.Fatalf("the clock read under key b had arguments %v; want one read that names key b", pool.args)
 	}
 }
