@@ -218,6 +218,7 @@ type EnqueueOptions struct {
 	QueuePartitionKey   string
 	ClassName           string
 	ConfigName          *string
+	Object              *EnqueueObject // Durable object the workflow method runs on
 	DelayDuration       time.Duration
 	AuthenticatedUser   string
 	AssumedRole         string
@@ -238,6 +239,11 @@ type EnqueueParent struct {
 	WorkflowID string
 	ShardKey   string
 	CreatorXID string
+}
+
+type EnqueueObject struct {
+	Name string // Durable object type
+	ID   string
 }
 
 type EnqueueOption func(*EnqueueOptions)

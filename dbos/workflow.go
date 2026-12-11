@@ -2391,6 +2391,15 @@ func WithEnqueueConfigName(configName string) EnqueueOption {
 	}
 }
 
+// WithEnqueueObject runs the enqueued workflow method on the durable object of type
+// objectName and ID objectID. Both must be non-empty, and it cannot be combined with
+// WithEnqueueClassName or WithEnqueueConfigName.
+func WithEnqueueObject(objectName, objectID string) EnqueueOption {
+	return func(opts *models.EnqueueOptions) {
+		opts.Object = &models.EnqueueObject{Name: objectName, ID: objectID}
+	}
+}
+
 // WithEnqueueDelay delays execution of the enqueued workflow by the specified duration.
 // The workflow starts in the DELAYED status and transitions to ENQUEUED after the delay expires.
 func WithEnqueueDelay(delay time.Duration) EnqueueOption {
@@ -2557,6 +2566,10 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		return nil, models.NewInvalidOptionError("a deduplication policy requires a deduplication ID")
 	}
 
+	if err := validateEnqueueObject(params); err != nil {
+		return nil, err
+	}
+
 	// Within a workflow, the enqueue is checkpointed as a step; it cannot run inside a step
 	isWithinWorkflow := false
 	wfState, ok := c.Value(workflowStateKey).(*workflowState)
@@ -2664,6 +2677,9 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		DebounceDeadline:   params.DebounceDeadline,
 		IsDebounced:        params.IsDebounced,
 		ShardKey:           shardKey,
+	}
+	if params.Object != nil {
+		status.ObjectName, status.ObjectID = params.Object.Name, params.Object.ID
 	}
 	if isWithinWorkflow {
 		status.ParentWorkflowID = wfState.workflowID
@@ -2798,6 +2814,20 @@ func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, 
 	return newWorkflowPollingHandle[any](c, enqueuedID, shardKey), nil
 }
 
+// validateEnqueueObject checks WithEnqueueObject: a name and an ID, both non-empty, and no class or config name.
+func validateEnqueueObject(params *models.EnqueueOptions) error {
+	if params.Object == nil {
+		return nil
+	}
+	if params.Object.Name == "" || params.Object.ID == "" {
+		return models.NewInvalidOptionError("WithEnqueueObject: the object name and ID cannot be empty")
+	}
+	if params.ClassName != "" || params.ConfigName != nil {
+		return models.NewInvalidOptionError("WithEnqueueObject cannot be combined with WithEnqueueClassName or WithEnqueueConfigName")
+	}
+	return nil
+}
+
 // Insert the enqueued workflow and, under the return-existing policy, look up the workflow
 // holding its deduplication ID when the insert collides with it. The lookup reads in tx.
 func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status WorkflowStatus, creatorXID string, queueName string, params *models.EnqueueOptions, returnExisting bool) (string, error) {
@@ -2854,6 +2884,7 @@ func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status 
 //   - WithEnqueueQueuePartitionKey: Queue partition key for partitioned queues
 //   - WithEnqueueClassName: Class/namespace name for cross-language dispatch
 //   - WithEnqueueConfigName: Config/instance name for configured-instance workflows
+//   - WithEnqueueObject: Durable object name and ID to run the workflow method on
 //   - WithEnqueueAuthenticatedUser, WithEnqueueAssumedRole, WithEnqueueAuthenticatedRoles: Auth metadata recorded on the workflow
 //   - WithEnqueueAttributes: Custom key-value attributes recorded on the workflow
 //
