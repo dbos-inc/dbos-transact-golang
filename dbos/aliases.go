@@ -144,6 +144,9 @@ type (
 	// Pool is a connection pool that can begin transactions.
 	Pool = sysdb.Pool
 
+	// OwnedSQLTx is what SQLTx returns: the method set of *sql.Tx.
+	OwnedSQLTx = sysdb.OwnedSQLTx
+
 	// TxOptions configures a new transaction.
 	TxOptions = sysdb.TxOptions
 
@@ -190,14 +193,14 @@ func SQLDB(p Pool) *sql.DB { return sysdb.SQLDB(p) }
 // RunAsTransaction callback it gives the pgx.Tx behind the Tx, for sqlc code,
 // SendBatch and CopyFrom.
 //
-// DBOS owns the transaction. Do not commit it or roll it back: DBOS may then
-// run the callback again. Do not use it after the callback returns, and close
-// rows and batch results before returning.
+// DBOS owns the transaction: Commit and Rollback on it return an error. Do not
+// use it after the callback returns, and close rows and batch results before
+// returning.
 func PgxTx(tx Tx) pgx.Tx { return sysdb.PgxTx(tx) }
 
 // SQLTx unwraps a Tx backed by database/sql, returning nil for other backends.
 // The rules of PgxTx apply.
-func SQLTx(tx Tx) *sql.Tx { return sysdb.SQLTx(tx) }
+func SQLTx(tx Tx) OwnedSQLTx { return sysdb.SQLTx(tx) }
 
 type (
 	// VersionInfo describes a registered application version.

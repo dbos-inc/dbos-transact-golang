@@ -196,6 +196,9 @@ func (u *userBackend) writeThroughUnderlyingTx(ctx context.Context, tx Tx, dupli
 		if sqlTx == nil {
 			return 0, errors.New("SQLTx returned nil on a database/sql data source")
 		}
+		if err := sqlTx.Commit(); !errors.Is(err, sysdb.ErrTxOwned) {
+			return 0, fmt.Errorf("Commit on the driver's transaction returned %v", err)
+		}
 		stmt, err := sqlTx.PrepareContext(ctx, `INSERT INTO kv (k, v) VALUES (?, ?)`)
 		if err != nil {
 			return 0, err
@@ -219,6 +222,9 @@ func (u *userBackend) writeThroughUnderlyingTx(ctx context.Context, tx Tx, dupli
 	pgxTx := PgxTx(tx)
 	if pgxTx == nil {
 		return 0, errors.New("PgxTx returned nil on a pgx data source")
+	}
+	if err := pgxTx.Commit(ctx); !errors.Is(err, sysdb.ErrTxOwned) {
+		return 0, fmt.Errorf("Commit on the driver's transaction returned %v", err)
 	}
 	const insert = `INSERT INTO kv (k, v) VALUES ($1, $2)`
 	batch := &pgx.Batch{}

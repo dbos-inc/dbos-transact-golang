@@ -1,6 +1,7 @@
 package sysdb
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 
@@ -8,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// stubPgxTx is never run: the test compares identities only.
+// stubPgxTx is never run: the test compares identities and ends no transaction.
 type stubPgxTx struct{ pgx.Tx }
 
 // foreignTx is a Tx neither adapter backs.
@@ -20,13 +21,19 @@ func TestUnderlyingTx(t *testing.T) {
 
 	t.Run("PgxBacked", func(t *testing.T) {
 		tx := NewPgxTx(pgxTx)
-		assert.Same(t, pgxTx, PgxTx(tx))
+		owned := PgxTx(tx)
+		assert.Same(t, pgxTx, owned.(ownedPgxTx).Tx)
+		assert.ErrorIs(t, owned.Commit(context.Background()), ErrTxOwned)
+		assert.ErrorIs(t, owned.Rollback(context.Background()), ErrTxOwned)
 		assert.Nil(t, SQLTx(tx))
 	})
 
 	t.Run("SQLBacked", func(t *testing.T) {
 		tx := NewSQLTx(sqlTx)
-		assert.Same(t, sqlTx, SQLTx(tx))
+		owned := SQLTx(tx)
+		assert.Same(t, sqlTx, owned.(ownedSQLTx).Tx)
+		assert.ErrorIs(t, owned.Commit(), ErrTxOwned)
+		assert.ErrorIs(t, owned.Rollback(), ErrTxOwned)
 		assert.Nil(t, PgxTx(tx))
 	})
 

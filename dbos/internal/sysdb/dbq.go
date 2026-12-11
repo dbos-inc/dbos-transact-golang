@@ -85,6 +85,9 @@ type Result interface {
 // sentinel; the sql adapter maps sql.ErrNoRows to this value as well.
 var ErrNoRows = pgx.ErrNoRows
 
+// ErrTxOwned is returned by Commit and Rollback on a transaction PgxTx or SQLTx unwrapped.
+var ErrTxOwned = errors.New("the transaction belongs to DBOS: return nil to commit it, or an error to roll it back")
+
 /* ---------------------------------------------------------------------------
    pgx adapter
    ------------------------------------------------------------------------- */
@@ -139,12 +142,19 @@ func PgxPool(p Pool) *pgxpool.Pool {
 func NewPgxTx(tx pgx.Tx) Tx { return &pgxTxAdapter{tx: tx} }
 
 // PgxTx unwraps the underlying pgx.Tx. Returns nil if the Tx is not pgx-backed.
+// The pgx.Tx it returns refuses Commit and Rollback.
 func PgxTx(tx Tx) pgx.Tx {
-	if a, ok := tx.(*pgxTxAdapter); ok {
-		return a.tx
+	if a, ok := tx.(*pgxTxAdapter); ok && a.tx != nil {
+		return ownedPgxTx{a.tx}
 	}
 	return nil
 }
+
+// ownedPgxTx is a pgx.Tx that cannot end its transaction.
+type ownedPgxTx struct{ pgx.Tx }
+
+func (ownedPgxTx) Commit(context.Context) error   { return ErrTxOwned }
+func (ownedPgxTx) Rollback(context.Context) error { return ErrTxOwned }
 
 type pgxTxAdapter struct{ tx pgx.Tx }
 
@@ -288,12 +298,35 @@ func SameEngine(a, b Pool) bool {
 func NewSQLTx(tx *sql.Tx) Tx { return &sqlTxAdapter{tx: tx} }
 
 // SQLTx unwraps the underlying *sql.Tx, or returns nil if not sql-backed.
-func SQLTx(tx Tx) *sql.Tx {
-	if a, ok := tx.(*sqlTxAdapter); ok {
-		return a.tx
+// The OwnedSQLTx it returns refuses Commit and Rollback.
+func SQLTx(tx Tx) OwnedSQLTx {
+	if a, ok := tx.(*sqlTxAdapter); ok && a.tx != nil {
+		return ownedSQLTx{a.tx}
 	}
 	return nil
 }
+
+// OwnedSQLTx is the method set of *sql.Tx.
+type OwnedSQLTx interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	Prepare(query string) (*sql.Stmt, error)
+	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
+	Stmt(stmt *sql.Stmt) *sql.Stmt
+	StmtContext(ctx context.Context, stmt *sql.Stmt) *sql.Stmt
+	Commit() error
+	Rollback() error
+}
+
+// ownedSQLTx is a *sql.Tx that cannot end its transaction.
+type ownedSQLTx struct{ *sql.Tx }
+
+func (ownedSQLTx) Commit() error   { return ErrTxOwned }
+func (ownedSQLTx) Rollback() error { return ErrTxOwned }
 
 type sqlTxAdapter struct{ tx *sql.Tx }
 
