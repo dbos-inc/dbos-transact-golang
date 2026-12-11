@@ -2842,10 +2842,11 @@ func TestDelayedExecution(t *testing.T) {
 		require.NoError(t, err, "failed to get workflow status")
 		assert.Equal(t, WorkflowStatusDelayed, status.Status)
 		assert.False(t, status.DelayUntil.IsZero(), "delay_until should be set")
-		// Allow 100ms tolerance for timing precision (DB stores milliseconds)
-		tolerance := 100 * time.Millisecond
-		assert.True(t, status.DelayUntil.After(tBefore.Add(delayDuration).Add(-tolerance)),
+		// The stored delay is whole milliseconds, rounded up: never before the time asked
+		assert.False(t, status.DelayUntil.Before(tBefore.Add(delayDuration)),
 			"delay_until should be >= tBefore + delay (delay_until=%v, expected>=%v)", status.DelayUntil, tBefore.Add(delayDuration))
+		// Allow 100ms tolerance for timing precision
+		tolerance := 100 * time.Millisecond
 		assert.True(t, status.DelayUntil.Before(tAfter.Add(delayDuration).Add(tolerance)),
 			"delay_until should be <= tAfter + delay (delay_until=%v, expected<=%v)", status.DelayUntil, tAfter.Add(delayDuration))
 
@@ -2950,12 +2951,15 @@ func TestDelayedExecution(t *testing.T) {
 		assert.Equal(t, WorkflowStatusDelayed, status.Status)
 
 		// Shorten the delay to 500ms
+		tBefore := time.Now()
 		err = SetWorkflowDelay(dbosCtx, handle.GetWorkflowID(), WithDelayDuration(500*time.Millisecond))
 		require.NoError(t, err)
 
 		status, err = handle.GetStatus()
 		require.NoError(t, err)
 		assert.Equal(t, WorkflowStatusDelayed, status.Status)
+		assert.False(t, status.DelayUntil.Before(tBefore.Add(500*time.Millisecond)),
+			"delay_until %v is before the time asked", status.DelayUntil)
 		assert.True(t, status.DelayUntil.Before(time.Now().Add(5*time.Second)),
 			"delay should have been shortened")
 
@@ -2981,9 +2985,10 @@ func TestDelayedExecution(t *testing.T) {
 		status, err = handle.GetStatus()
 		require.NoError(t, err)
 		assert.Equal(t, WorkflowStatusDelayed, status.Status)
+		// The stored delay is whole milliseconds, rounded up: never before the time asked
+		assert.False(t, status.DelayUntil.Before(soon),
+			"delay_until should not be before the requested time (got=%v, expected>=%v)", status.DelayUntil, soon)
 		tolerance := 100 * time.Millisecond
-		assert.True(t, status.DelayUntil.After(soon.Add(-tolerance)),
-			"delay_until should be close to requested time (got=%v, expected~%v)", status.DelayUntil, soon)
 		assert.True(t, status.DelayUntil.Before(soon.Add(tolerance)),
 			"delay_until should be close to requested time (got=%v, expected~%v)", status.DelayUntil, soon)
 
