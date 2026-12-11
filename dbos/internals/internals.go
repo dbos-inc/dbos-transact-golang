@@ -81,6 +81,9 @@ type (
 	EnqueueSerializedInput     = models.EnqueueSerializedInput
 	EnqueueOptions             = models.EnqueueOptions
 
+	EnqueueScheduledWorkflowsInput = sysdb.EnqueueScheduledWorkflowsDBInput
+	ScheduledTick                  = sysdb.ScheduledTick // One run of a schedule to enqueue
+
 	Tx        = sysdb.Tx        // A transaction on the system database pool
 	TxOptions = sysdb.TxOptions // Options for Pool().BeginTx
 	Querier   = sysdb.Querier   // What a pool and a transaction both run queries on

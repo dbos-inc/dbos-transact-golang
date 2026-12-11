@@ -3479,10 +3479,12 @@ func TestWorkflowPortableScheduled(t *testing.T) {
 
 	t.Run("Tick", func(t *testing.T) {
 		scheduledTime := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-		tick := c.buildDBScheduleFunc(schedule)
-		_, err := tick(c, ScheduledWorkflowInput{ScheduledTime: scheduledTime, Context: schedule.Context})
+		ids, err := c.systemDB.EnqueueScheduledWorkflows(c, sysdb.EnqueueScheduledWorkflowsDBInput{
+			Ticks: []sysdb.ScheduledTick{{Schedule: schedule, At: scheduledTime}}, StampLastFired: true,
+		})
 		require.NoError(t, err)
-		requirePortableRun(t, fmt.Sprintf("sched-%s-%s", scheduleName, scheduledTime.Format(time.RFC3339)), scheduledTime)
+		require.Equal(t, []string{fmt.Sprintf("sched-%s-%s", scheduleName, scheduledTime.Format(time.RFC3339))}, ids)
+		requirePortableRun(t, ids[0], scheduledTime)
 	})
 
 	t.Run("Trigger", func(t *testing.T) {
