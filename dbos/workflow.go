@@ -761,7 +761,7 @@ type WorkflowRegistryEntry struct {
 	ClassName    string // Receiver type name for configured instance workflows
 	ConfigName   string // Config name for configured instance workflows
 	autoUpgrade  *bool  // WithAutoUpgrade; nil inherits Config.AutoUpgrade
-	portable     bool   // WithWorkflowPortable
+	portable     bool   // WithWorkflowPortable, or WithDurableObjectPortable on its type
 
 	object     *durableObjectType                                                   // The durable object type of an object's method
 	bindObject func(object durableObjectRef) (typeErasedWorkflowFunc, WorkflowFunc) // An object's method, bound to one object
@@ -1089,7 +1089,7 @@ func (c *dbosContext) lookupWorkflowEntry(workflowFn any) (WorkflowRegistryEntry
 
 // isRegisteredPortable reports whether the workflow registered in this process under
 // name (qualified with configName for a configured instance, or a method of the durable
-// object type objectName) was registered with WithWorkflowPortable.
+// object type objectName) was registered portable, itself or by its object type.
 func (c *dbosContext) isRegisteredPortable(name, configName, objectName string) bool {
 	if objectName != "" {
 		entry, ok := c.objectWorkflowEntry(objectName, name)
@@ -1794,7 +1794,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	}
 
 	// Serialize input before storing in workflow status. The format is this workflow's
-	// own (WithWorkflowPortable or WithPortableWorkflow), never inherited from a portable parent.
+	// own (its registration's or WithPortableWorkflow), never inherited from a portable parent.
 	encodedInput, serialization, serErr := encodeWorkflowInput(c, input, params.isPortableWorkflow)
 	if serErr != nil {
 		c.logger.Error("failed to serialize workflow input", "error", serErr, "workflow_id", workflowID)
