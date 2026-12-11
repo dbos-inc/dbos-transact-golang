@@ -3498,7 +3498,7 @@ func (s *SysDB) ForkWorkflows(ctx context.Context, input ForkWorkflowsDBInput) (
 		"authenticated_roles", "application_version", "application_id", "queue_name",
 		"queue_partition_key", "recovery_attempts",
 		"forked_from", "serialization", "class_name", "config_name", "attributes",
-		"application_name",
+		"application_name", "object_name", "object_id",
 	}
 	// Compute the timeout. Deadline is set on dequeue
 	var timeoutMs *int64
@@ -3574,7 +3574,9 @@ func (s *SysDB) ForkWorkflows(ctx context.Context, input ForkWorkflowsDBInput) (
 			className,
 			originalWorkflow.ConfigName,
 			attributesJSON,
-			forkOwner)
+			forkOwner,
+			nonEmpty(originalWorkflow.ObjectName),
+			nonEmpty(originalWorkflow.ObjectID))
 		if timeoutMs != nil {
 			insertArgs = append(insertArgs, *timeoutMs)
 		}
