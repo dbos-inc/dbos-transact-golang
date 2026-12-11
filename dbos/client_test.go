@@ -228,7 +228,8 @@ func TestClientEnqueue(t *testing.T) {
 			return err == nil && status.Status == WorkflowStatusPending
 		}, 10*time.Second, 50*time.Millisecond, "blocker workflow never started")
 
-		timeout := 500 * time.Millisecond
+		// The stored timeout is whole milliseconds, rounded up
+		timeout := 500*time.Millisecond + 400*time.Microsecond
 		enqueueTime := time.Now()
 		handle, err := Enqueue[string, string](client, timeoutClockQueue.GetName(), "QuickWorkflow", "timed-input",
 			WithEnqueueTimeout(timeout))
@@ -239,7 +240,7 @@ func TestClientEnqueue(t *testing.T) {
 		status, err := handle.GetStatus()
 		require.NoError(t, err)
 		require.Equal(t, WorkflowStatusEnqueued, status.Status)
-		assert.Equal(t, timeout, status.Timeout)
+		assert.Equal(t, 501*time.Millisecond, status.Timeout)
 		assert.True(t, status.Deadline.IsZero(), "deadline should not be set while the workflow is queued, got %v", status.Deadline)
 
 		// Keep it queued for well over its timeout, then release the blocker
@@ -259,6 +260,8 @@ func TestClientEnqueue(t *testing.T) {
 		require.Equal(t, WorkflowStatusSuccess, status.Status)
 		assert.True(t, status.Deadline.After(enqueueTime.Add(3*timeout)),
 			"deadline %v should be computed at dequeue, after %v", status.Deadline, enqueueTime.Add(3*timeout))
+		// The stored start time is cut down, so the deadline adds 1 ms
+		assert.GreaterOrEqual(t, status.Deadline.Sub(status.StartedAt), timeout+time.Millisecond)
 
 		assert.True(t, queueEntriesAreCleanedUp(serverCtx), "expected queue entries to be cleaned up")
 	})

@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
-	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/timeutil"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -1090,6 +1089,20 @@ func (s *SysDB) RenderSQL(format string, args ...any) string {
 	return s.dialect.RewriteQuery(fmt.Sprintf(format, args...))
 }
 
+// RoundUpUnixMilli is t.UnixMilli() rounded up: a stored deadline is never before the time asked.
+func RoundUpUnixMilli(t time.Time) int64 {
+	return t.Add(time.Millisecond - 1).UnixMilli()
+}
+
+// roundUpMilliseconds is d.Milliseconds() rounded up.
+func roundUpMilliseconds(d time.Duration) int64 {
+	ms := d / time.Millisecond
+	if d%time.Millisecond > 0 {
+		ms++
+	}
+	return int64(ms)
+}
+
 const DefaultIdleTransactionTimeout = time.Minute
 
 const MaxIdleTransactionTimeout = time.Duration(math.MaxInt32) * time.Millisecond
@@ -1561,20 +1574,20 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 
 	var delayUntilEpochMs *int64
 	if !input.Status.DelayUntil.IsZero() {
-		millis := timeutil.RoundUpUnixMilli(input.Status.DelayUntil)
+		millis := RoundUpUnixMilli(input.Status.DelayUntil)
 		delayUntilEpochMs = &millis
 	}
 
 	var deadline *int64 = nil
 	if !input.Status.Deadline.IsZero() {
-		millis := timeutil.RoundUpUnixMilli(input.Status.Deadline)
+		millis := RoundUpUnixMilli(input.Status.Deadline)
 		deadline = &millis
 	}
 
 	var timeoutMs *int64 = nil
 	if input.Status.Timeout > 0 {
 		// Round up: the deadline set at dequeue is the start time plus this value.
-		millis := timeutil.RoundUpMilliseconds(input.Status.Timeout)
+		millis := roundUpMilliseconds(input.Status.Timeout)
 		timeoutMs = &millis
 	}
 
@@ -1620,7 +1633,7 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 
 	var debounceDeadlineEpochMs *int64
 	if !input.Status.DebounceDeadline.IsZero() {
-		millis := timeutil.RoundUpUnixMilli(input.Status.DebounceDeadline)
+		millis := RoundUpUnixMilli(input.Status.DebounceDeadline)
 		debounceDeadlineEpochMs = &millis
 	}
 
@@ -3320,7 +3333,7 @@ func (s *SysDB) ForkWorkflows(ctx context.Context, input ForkWorkflowsDBInput) (
 	// Compute the timeout. Deadline is set on dequeue
 	var timeoutMs *int64
 	if input.Timeout > 0 {
-		millis := timeutil.RoundUpMilliseconds(input.Timeout)
+		millis := roundUpMilliseconds(input.Timeout)
 		timeoutMs = &millis
 		insertColumns = append(insertColumns, "workflow_timeout_ms")
 	}
@@ -6019,7 +6032,7 @@ func (s *SysDB) SetWorkflowDelay(ctx context.Context, input SetWorkflowDelayDBIn
 	if err != nil {
 		return err
 	}
-	delayMs := timeutil.RoundUpUnixMilli(input.DelayUntil)
+	delayMs := RoundUpUnixMilli(input.DelayUntil)
 	args := []any{delayMs, input.WorkflowID, models.WorkflowStatusDelayed}
 	query := s.RenderSQL(`UPDATE %sworkflow_status
 		SET delay_until_epoch_ms = $1, updated_at = %s
@@ -6255,7 +6268,7 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 	// Never extend another application's workflow but claim an unclaimed holder.
 	appNameSet, appNameClause := "", ""
 	args := []any{
-		timeutil.RoundUpUnixMilli(input.DelayUntil),
+		RoundUpUnixMilli(input.DelayUntil),
 		input.Serialization,
 		input.WorkflowName,
 		input.QueueName,

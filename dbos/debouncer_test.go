@@ -630,6 +630,17 @@ func TestDebounceDeadlineCapsBounce(t *testing.T) {
 	h1, err := deb.Debounce(dbosCtx, "cap-key", 500*time.Millisecond, "first-input")
 	require.NoError(t, err, "first debounce call should enqueue the workflow")
 
+	// The stored deadline and delay are whole milliseconds, rounded up: never before the time asked.
+	status, err := h1.GetStatus()
+	require.NoError(t, err)
+	assert.False(t, status.DebounceDeadline.Before(start.Add(2*time.Second)), "the stored debounce deadline %v is before the time asked", status.DebounceDeadline)
+	beforeBounce := time.Now()
+	_, err = deb.Debounce(dbosCtx, "cap-key", time.Second, "bounced-input")
+	require.NoError(t, err, "bounce within the deadline should succeed")
+	status, err = h1.GetStatus()
+	require.NoError(t, err)
+	assert.False(t, status.DelayUntil.Before(beforeBounce.Add(time.Second)), "the bounced delay %v is before the time asked", status.DelayUntil)
+
 	// Bounce far past the deadline: the extension must be clamped to it.
 	h2, err := deb.Debounce(dbosCtx, "cap-key", 30*time.Second, "second-input")
 	require.NoError(t, err, "bounce past the deadline should succeed")

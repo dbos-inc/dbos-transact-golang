@@ -5878,6 +5878,9 @@ func TestSendRecv(t *testing.T) {
 		require.Contains(t, steps[0].Error.Error(), "DBOS.recv timed out", "expected step 0 to contain 'DBOS.recv timed out' in error message")
 		// Second step should be sleep
 		require.Equal(t, "DBOS.sleep", steps[1].StepName, "expected step 1 to have StepName 'DBOS.sleep'")
+		// The step starts before it reads the clock, so a deadline rounded up is past the start plus the timeout.
+		assert.Greater(t, sleepStepDeadlineMs(t, steps[1]), steps[1].StartedAt.UnixMilli()+(2*time.Second).Milliseconds(),
+			"the recorded deadline is rounded up")
 	})
 
 	t.Run("RecvForkReplay", func(t *testing.T) {
@@ -7354,6 +7357,9 @@ func TestSetGetEvent(t *testing.T) {
 		require.NotNil(t, steps[0].Error, "expected getEvent step to record the timeout error")
 		require.Contains(t, steps[0].Error.Error(), "no event found for key 'no-such-key'")
 		require.Equal(t, "DBOS.sleep", steps[1].StepName, "expected step 1 to have StepName 'DBOS.sleep'")
+		// The step starts before it reads the clock, so a deadline rounded up is past the start plus the timeout.
+		assert.Greater(t, sleepStepDeadlineMs(t, steps[1]), steps[1].StartedAt.UnixMilli()+(3*time.Second).Milliseconds(),
+			"the recorded deadline is rounded up")
 
 		// Fork past both steps: the checkpointed timeout error must round-trip through
 		// the recorded errStr with its concrete type and code preserved.
@@ -7793,9 +7799,35 @@ func sleepRecoveryWorkflow(dbosCtx Context, duration time.Duration) (time.Durati
 	return Sleep(dbosCtx, duration)
 }
 
+// sleepStepDeadlineMs returns the deadline a "DBOS.sleep" step recorded as its output.
+func sleepStepDeadlineMs(t *testing.T, step StepInfo) int64 {
+	t.Helper()
+	require.Equal(t, "DBOS.sleep", step.StepName)
+	output, ok := step.Output.(string)
+	require.True(t, ok, "step %d output is %T", step.StepID, step.Output)
+	deadlineMs, err := strconv.ParseInt(output, 10, 64)
+	require.NoError(t, err)
+	return deadlineMs
+}
+
 func TestSleep(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
 	RegisterWorkflow(dbosCtx, sleepRecoveryWorkflow)
+
+	// Sleeps many times and returns the smallest (time slept - time asked).
+	const shortSleeps = 30
+	shortSleepsWorkflow := func(ctx Context, asked time.Duration) (time.Duration, error) {
+		shortest := time.Hour
+		for range shortSleeps {
+			start := time.Now()
+			if _, err := Sleep(ctx, asked); err != nil {
+				return 0, err
+			}
+			shortest = min(shortest, time.Since(start)-asked)
+		}
+		return shortest, nil
+	}
+	RegisterWorkflow(dbosCtx, shortSleepsWorkflow)
 
 	// Cancelling Sleep's context mid-sleep should interrupt it and return the
 	// partial duration actually slept (less than the full requested duration).
@@ -7861,6 +7893,22 @@ func TestSleep(t *testing.T) {
 		require.False(t, step.CompletedAt.IsZero(), "expected sleep step to have CompletedAt set")
 		require.True(t, step.CompletedAt.After(step.StartedAt) || step.CompletedAt.Equal(step.StartedAt),
 			"expected sleep step CompletedAt to be after or equal to StartedAt")
+	})
+
+	t.Run("SleepNeverEndsEarly", func(t *testing.T) {
+		// The recorded wake time is whole milliseconds, rounded up.
+		handle, err := RunWorkflow(dbosCtx, shortSleepsWorkflow, 20*time.Millisecond)
+		require.NoError(t, err)
+		shortest, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, shortest, time.Duration(0), "a sleep waits at least the time asked, like time.Sleep")
+
+		steps, err := GetWorkflowSteps(dbosCtx, handle.GetWorkflowID())
+		require.NoError(t, err)
+		require.Len(t, steps, shortSleeps)
+		for _, step := range steps {
+			assert.Equal(t, sleepStepDeadlineMs(t, step), step.CompletedAt.UnixMilli(), "step %d completes at its deadline", step.StepID)
+		}
 	})
 
 	t.Run("SleepCannotBeCalledOutsideWorkflow", func(t *testing.T) {
@@ -7932,6 +7980,12 @@ func TestWorkflowTimeout(t *testing.T) {
 		defer cancelFunc() // Ensure we clean up the context
 		handle, err := RunWorkflow(cancelCtx, waitForCancelWorkflow, "wait-for-cancel")
 		require.NoError(t, err, "failed to start wait for cancel workflow")
+
+		// The stored deadline is whole milliseconds, rounded up
+		asked, _ := cancelCtx.Deadline()
+		status, err := handle.GetStatus()
+		require.NoError(t, err, "failed to get workflow status")
+		assert.False(t, status.Deadline.Before(asked), "the stored deadline %v is before the deadline asked %v", status.Deadline, asked)
 
 		// Wait for the workflow to complete and get the result
 		result, err := handle.GetResult()
@@ -12272,7 +12326,8 @@ func TestFork(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, res)
 
-		timeout := time.Second
+		// The stored timeout is whole milliseconds, rounded up
+		timeout := time.Second + 400*time.Microsecond
 		forkHandle, err := ForkWorkflow[int](dbosCtx, ForkWorkflowInput{
 			OriginalWorkflowID: handle.GetWorkflowID(),
 			Timeout:            timeout,
@@ -12288,9 +12343,10 @@ func TestFork(t *testing.T) {
 		status, err := forkHandle.GetStatus()
 		require.NoError(t, err)
 		require.Equal(t, WorkflowStatusCancelled, status.Status)
-		require.Equal(t, timeout, status.Timeout)
-		// The deadline was computed at dequeue
+		require.Equal(t, 1001*time.Millisecond, status.Timeout)
+		// The deadline was computed at dequeue. The stored start time is cut down, so the deadline adds 1 ms.
 		require.False(t, status.Deadline.IsZero())
+		require.GreaterOrEqual(t, status.Deadline.Sub(status.StartedAt), timeout+time.Millisecond)
 
 		t.Run("NotInherited", func(t *testing.T) {
 			// A fork without a timeout runs unbounded, even though its original had one.
