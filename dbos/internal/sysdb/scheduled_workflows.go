@@ -147,6 +147,9 @@ func (s *SysDB) insertAndStampShardedRuns(ctx, dbCtx context.Context, runs []mod
 			return models.NewInvalidOptionError(fmt.Sprintf(
 				"Workflow %s has no shard key. On a sharded system database, every schedule needs a shard key", run.ID))
 		}
+		if run.ObjectName != "" {
+			return unsupportedWhenSharded("A workflow on a durable object")
+		}
 		if _, ok := byKey[run.ShardKey]; !ok {
 			keys = append(keys, run.ShardKey)
 		}
