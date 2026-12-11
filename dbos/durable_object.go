@@ -47,9 +47,10 @@ func identityOf(object durableObjectRef) (models.EnqueueObject, error) {
 }
 
 type durableObjectType struct {
-	name  string
-	typ   reflect.Type // *T
-	build func(objectID string) (durableObjectRef, error)
+	name     string
+	typ      reflect.Type // *T
+	build    func(objectID string) (durableObjectRef, error)
+	portable bool // WithDurableObjectPortable
 }
 
 type objectMethodKey struct {
@@ -228,10 +229,27 @@ func (c *dbosContext) checkObjectMethod(option, workflowName, configName string,
 	return nil
 }
 
+type durableObjectRegistrationOptions struct {
+	portable bool
+}
+
+// DurableObjectRegistrationOption is a functional option for RegisterDurableObject.
+type DurableObjectRegistrationOption func(*durableObjectRegistrationOptions)
+
+// WithDurableObjectPortable registers the durable object type in the cross-language
+// portable JSON format: its workflow methods, and its state writes.
+func WithDurableObjectPortable() DurableObjectRegistrationOption {
+	return func(p *durableObjectRegistrationOptions) {
+		p.portable = true
+	}
+}
+
 // RegisterDurableObject registers the durable object type T under name, before Launch.
 // T embeds DurableObject. Ref builds each object of T and then calls init, which may be
 // nil, to set its dependencies; an error from init is Ref's error. Register the type's
-// workflow methods with RegisterObjectWorkflow after it. Panics if name is empty or taken,
+// workflow methods with RegisterObjectWorkflow after it. With WithDurableObjectPortable,
+// every method registered on the type is portable, as WithWorkflowPortable makes one, and
+// a state write of its objects is stored in portable JSON. Panics if name is empty or taken,
 // if T is already registered, is generic, embeds *DurableObject in place of DurableObject,
 // or is a ConfiguredInstance, or after Launch. Launch refuses a registered durable object type on
 // a sharded system database.
@@ -244,10 +262,11 @@ func (c *dbosContext) checkObjectMethod(option, workflowName, configName string,
 //	}
 //
 //	dbos.RegisterDurableObject(ctx, "Agent", func(a *Agent) error { a.llm = sharedLLM; return nil })
+//	dbos.RegisterDurableObject[Order](ctx, "Order", nil, dbos.WithDurableObjectPortable())
 func RegisterDurableObject[T any, PT interface {
 	*T
 	durableObjectRef
-}](ctx Context, name string, init func(*T) error) {
+}](ctx Context, name string, init func(*T) error, opts ...DurableObjectRegistrationOption) {
 	if ctx == nil {
 		panic("ctx cannot be nil")
 	}
@@ -282,7 +301,11 @@ func RegisterDurableObject[T any, PT interface {
 		}
 		return PT(object), nil
 	}
-	if err := c.durableObjects.add(&durableObjectType{name: name, typ: typ, build: build}); err != nil {
+	var options durableObjectRegistrationOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	if err := c.durableObjects.add(&durableObjectType{name: name, typ: typ, build: build, portable: options.portable}); err != nil {
 		panic(err)
 	}
 }
@@ -332,7 +355,7 @@ func RegisterObjectWorkflow[T any, P any, R any](ctx Context, fn func(*T, Contex
 		MaxRetries:  registrationParams.maxRetries,
 		Name:        registrationParams.name,
 		autoUpgrade: registrationParams.autoUpgrade,
-		portable:    registrationParams.portable,
+		portable:    registrationParams.portable || objectType.portable,
 		object:      objectType,
 		bindObject: func(object durableObjectRef) (typeErasedWorkflowFunc, WorkflowFunc) {
 			receiver := any(object).(*T)

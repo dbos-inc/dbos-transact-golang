@@ -61,6 +61,28 @@ func (configuredObject) ConfigName() string { return "configured" }
 
 func objectPlainWorkflow(ctx Context, text string) (string, error) { return "plain:" + text, nil }
 
+// testPortableBox is a durable object type registered portable, whose methods name no format.
+type testPortableBox struct{ DurableObject }
+
+func (b *testPortableBox) Put(ctx Context, value int) (int, error) {
+	if err := SetObjectState(ctx, b, "v", value); err != nil {
+		return 0, err
+	}
+	if err := SetObjectState(ctx, b, "p", value, WithPortableSetObjectState()); err != nil {
+		return 0, err
+	}
+	_, err := RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+		return "", SetObjectState(stepCtx.(Context), b, "s", value)
+	}, WithStepName("putFromStep"))
+	return value, err
+}
+
+func (b *testPortableBox) Tick(ctx Context, _ ScheduledWorkflowInput) (string, error) {
+	return b.ObjectID(), nil
+}
+
+func (b *testPortableBox) Echo(ctx Context, at time.Time) (time.Time, error) { return at, nil }
+
 func objectPortableWorkflow(ctx Context, text string) (string, error) { return "portable:" + text, nil }
 
 // Bounds each wait on a durable object's workflow, so a broken dispatch fails rather than hangs.
@@ -185,6 +207,10 @@ func TestDurableObjectWorkflows(t *testing.T) {
 	// A plain workflow under the same name lives apart from the object's method.
 	RegisterWorkflow(dbosCtx, objectPlainWorkflow, WithWorkflowName("Inbox.receive"))
 	RegisterWorkflow(dbosCtx, objectPortableWorkflow, WithWorkflowName("Plain.receive"), WithWorkflowPortable())
+	RegisterDurableObject[testPortableBox](dbosCtx, "PortableBox", nil, WithDurableObjectPortable())
+	RegisterObjectWorkflow(dbosCtx, (*testPortableBox).Put)
+	RegisterObjectWorkflow(dbosCtx, (*testPortableBox).Tick)
+	RegisterObjectWorkflow(dbosCtx, (*testPortableBox).Echo)
 	queue, err := RegisterQueue(dbosCtx, "object-queue", WithQueueBasePollingInterval(10*time.Millisecond))
 	require.NoError(t, err)
 	require.NoError(t, Launch(dbosCtx))
@@ -333,6 +359,92 @@ func TestDurableObjectWorkflows(t *testing.T) {
 		// Addressed to another application, which this process does not check the method against.
 		assert.NotEqual(t, PortableSerializerName, serializationOf("Plain.receive", WithEnqueueObject("Inbox", "i1"), WithEnqueueApplicationName("other-app")),
 			"a plain portable workflow of the name does not make an object's enqueue portable")
+	})
+
+	t.Run("PortableObjectType", func(t *testing.T) {
+		box := func(id string) *testPortableBox {
+			object, err := Ref[testPortableBox](dbosCtx, id)
+			require.NoError(t, err)
+			return object
+		}
+		handles := make(map[string]WorkflowHandle[int])
+		direct, err := RunWorkflow(dbosCtx, box("direct").Put, 1, WithRunObject(box("direct")))
+		require.NoError(t, err)
+		handles["direct"] = direct
+		queued, err := RunWorkflow(dbosCtx, box("queued").Put, 2, WithQueue(queue), WithRunObject(box("queued")))
+		require.NoError(t, err)
+		handles["queued"] = queued
+		byName, err := Enqueue[int](dbosCtx, queue.GetName(), funcName((*testPortableBox).Put), 3, WithEnqueueObject("PortableBox", "by-name"))
+		require.NoError(t, err)
+		handles["by-name"] = byName
+		debouncer, err := NewDebouncer(dbosCtx, (&testPortableBox{}).Put, WithDebouncerQueue(queue.GetName()))
+		require.NoError(t, err)
+		debounced, err := debouncer.Debounce(dbosCtx, "k", 100*time.Millisecond, 4, WithRunObject(box("debounced")))
+		require.NoError(t, err)
+		handles["debounced"] = debounced
+		want := map[string]int{"direct": 1, "queued": 2, "by-name": 3, "debounced": 4}
+		for id, handle := range handles {
+			result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+			require.NoError(t, err, id)
+			assert.Equal(t, want[id], result, id)
+			status, err := handle.GetStatus()
+			require.NoError(t, err, id)
+			assert.Equal(t, PortableSerializerName, status.Serialization, "%s: the run takes its object type's format", id)
+			// A write in the workflow, one that names portable JSON, and one from a step.
+			for _, key := range []string{"v", "p", "s"} {
+				assert.Equal(t, PortableSerializerName, objectStateColumn(t, dbosCtx, "serialization", "PortableBox", id, key), "%s/%s", id, key)
+			}
+		}
+
+		require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{
+			ScheduleName: "portable-box", Schedule: "0 0 0 1 1 *", Workflow: (*testPortableBox).Tick,
+			ObjectName: "PortableBox", ObjectID: "scheduled", QueueName: queue.GetName(),
+		}))
+		triggered, err := TriggerSchedule[string](dbosCtx, "portable-box")
+		require.NoError(t, err)
+		scheduled, err := triggered.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, "scheduled", scheduled)
+		status, err := triggered.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, PortableSerializerName, status.Serialization, "a scheduled run takes its object type's format")
+		require.NoError(t, DeleteSchedule(dbosCtx, "portable-box"))
+
+		// Outside a workflow too, a write takes the object type's format.
+		require.NoError(t, SetObjectStates(dbosCtx, box("outside"), map[string]int{"v": 8}))
+		assert.Equal(t, PortableSerializerName, objectStateColumn(t, dbosCtx, "serialization", "PortableBox", "outside", "v"))
+		v, found, err := GetObjectState[int](dbosCtx, box("direct"), "v")
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, 1, v)
+
+		// A type registered without the option keeps the context's format.
+		native := nativeEncoder(dbosCtx.(*dbosContext)).Name()
+		agentRun, err := RunWorkflow(dbosCtx, a.OnMessage, "native", WithRunObject(a))
+		require.NoError(t, err)
+		_, err = agentRun.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		status, err = agentRun.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, native, status.Serialization)
+		require.NoError(t, SetObjectState(dbosCtx, a, "native", 1))
+		assert.Equal(t, native, objectStateColumn(t, dbosCtx, "serialization", "Agent", "a", "native"))
+	})
+
+	t.Run("DequeuedKeepsItsRowsFormat", func(t *testing.T) {
+		// Stored in the client's format, on a portable object type: the run decodes it, and stores its output, in that format.
+		client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: databaseURL})
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+		at := time.Now()
+		handle, err := Enqueue[time.Time](client, queue.GetName(), funcName((*testPortableBox).Echo), at, WithEnqueueObject("PortableBox", "dated"))
+		require.NoError(t, err)
+		result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.True(t, at.Equal(result), "got %v, want %v", result, at)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		assert.NotEqual(t, PortableSerializerName, status.Serialization, "the run keeps the format its row stores")
 	})
 
 	t.Run("NotRegisteredIsSkipped", func(t *testing.T) {
