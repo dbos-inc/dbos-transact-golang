@@ -339,6 +339,10 @@ func (ds *DataSource) recordCompletion(ctx context.Context, q Querier, workflowI
 // exactly once even across crashes and recovery. PgxTx and SQLTx unwrap the
 // Tx.
 //
+// DBOS commits the transaction when fn returns nil and rolls it back when fn
+// returns an error. fn must not call Commit or Rollback on the Tx: the step
+// then fails or, on Postgres, runs fn again without limit.
+//
 // It must be called from within a workflow. Standard StepOptions apply
 // (WithStepName, WithStepMaxRetries, retry predicate).
 //
