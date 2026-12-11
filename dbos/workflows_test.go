@@ -5781,6 +5781,26 @@ func TestResumeWorkflows(t *testing.T) {
 			require.Equal(t, 0, result)
 		}
 
+		// Forks inherit queue, key, and priority; a key or a queue overrides only itself.
+		forkCases := []struct {
+			queueName, key string
+			expected       [3]any
+		}{
+			{"", "", [3]any{keepQueue.GetName(), "p0", 3}},
+			{"", "f", [3]any{keepQueue.GetName(), "f", 3}},
+			{otherQueue.GetName(), "", [3]any{otherQueue.GetName(), "p0", 3}},
+		}
+		for _, c := range forkCases {
+			forked, err := ForkWorkflow[int](dbosCtx, ForkWorkflowInput{
+				OriginalWorkflowID: childID, QueueName: c.queueName, QueuePartitionKey: c.key,
+			})
+			require.NoError(t, err)
+			require.Equal(t, c.expected, queueColumns(t, forked.GetWorkflowID()))
+			result, err := forked.GetResult(WithHandleTimeout(30 * time.Second))
+			require.NoError(t, err)
+			require.Equal(t, 0, result)
+		}
+
 		// A queue and a key given together both change.
 		ids := cancelledOnKeepQueue(t, 1)
 		handle, err = ResumeWorkflow[int](dbosCtx, ids[0], WithResumeQueue(ownPartitionedQueue.GetName()), WithResumeQueuePartitionKey("both"))
@@ -12920,12 +12940,6 @@ func TestFork(t *testing.T) {
 					Workflows: []ForkWorkflowSpec{{OriginalWorkflowID: ""}},
 				})
 				require.ErrorContains(t, err, "original workflow ID cannot be empty")
-
-				_, err = ForkWorkflows[int](dbosCtx, ForkWorkflowsInput{
-					Workflows:         []ForkWorkflowSpec{{OriginalWorkflowID: originalIDs[0]}},
-					QueuePartitionKey: "pk",
-				})
-				require.ErrorContains(t, err, "queue partition key requires a queue name")
 			})
 		})
 

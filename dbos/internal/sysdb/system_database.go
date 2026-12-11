@@ -3455,23 +3455,12 @@ func (s *SysDB) ForkWorkflows(ctx context.Context, input ForkWorkflowsDBInput) (
 		}
 	}
 
-	// Determine the queue to place the forked workflows on
-	queueName := input.QueueName
-	if queueName == "" {
-		queueName = models.InternalQueueName
-	}
-
-	var queuePartitionKey any
-	if input.QueuePartitionKey != "" {
-		queuePartitionKey = input.QueuePartitionKey
-	}
-
 	// Bulk insert all forked workflow status rows in one statement, each with
 	// the same initial values as its original.
 	insertColumns := []string{
 		"workflow_uuid", "status", "name", "authenticated_user", "assumed_role",
 		"authenticated_roles", "application_version", "application_id", "queue_name",
-		"queue_partition_key", "recovery_attempts",
+		"queue_partition_key", "priority", "recovery_attempts",
 		"forked_from", "serialization", "class_name", "config_name", "attributes",
 		"application_name",
 	}
@@ -3505,6 +3494,21 @@ func (s *SysDB) ForkWorkflows(ctx context.Context, input ForkWorkflowsDBInput) (
 		appVersion := originalWorkflow.ApplicationVersion
 		if input.ApplicationVersion != "" {
 			appVersion = input.ApplicationVersion
+		}
+
+		// A fork inherits its original's queue, partition key, and priority, except what is passed.
+		queueName := input.QueueName
+		if queueName == "" {
+			queueName = originalWorkflow.QueueName
+		}
+		if queueName == "" {
+			queueName = models.InternalQueueName
+		}
+		var queuePartitionKey any
+		if input.QueuePartitionKey != "" {
+			queuePartitionKey = input.QueuePartitionKey
+		} else if originalWorkflow.QueuePartitionKey != "" {
+			queuePartitionKey = originalWorkflow.QueuePartitionKey
 		}
 
 		// Marshal authenticated roles (slice of strings) to JSON for TEXT column
@@ -3543,6 +3547,7 @@ func (s *SysDB) ForkWorkflows(ctx context.Context, input ForkWorkflowsDBInput) (
 			originalWorkflow.ApplicationID,
 			queueName,
 			queuePartitionKey,
+			originalWorkflow.Priority,
 			0,
 			originalWorkflowID, // forked_from
 			originalWorkflow.Serialization,

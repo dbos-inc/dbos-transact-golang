@@ -93,8 +93,8 @@ type ForkWorkflowInput struct {
 	ForkedWorkflowID    string            // Optional: Custom workflow ID for the forked workflow (auto-generated if empty)
 	StartStep           uint              // Optional: Step to start the forked workflow from (default: 0)
 	ApplicationVersion  string            // Optional: Application version for the forked workflow (inherits from original if empty)
-	QueueName           string            // Optional: Queue to enqueue the forked workflow on (defaults to the internal queue)
-	QueuePartitionKey   string            // Optional: Partition key when enqueueing the forked workflow onto a partitioned queue
+	QueueName           string            // Optional: Queue to enqueue the forked workflow on (inherits from original if empty, else the internal queue)
+	QueuePartitionKey   string            // Optional: Partition key to enqueue the forked workflow under (inherits from original if empty)
 	Timeout             time.Duration     // Optional: Timeout for the forked workflow (inherits from original if zero)
 	ReplacementChildren map[string]string // Optional: maps original child workflow IDs to replacement IDs.
 }
