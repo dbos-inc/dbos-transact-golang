@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -771,6 +772,18 @@ func TestSharedMigrationsThrough142(t *testing.T) {
 	t.Run("NewDatabase", check)
 
 	t.Run("UpgradedFromVersion130", func(t *testing.T) {
+		if !sqlite {
+			// Version 130 has migration 113's enqueue_workflow. Migration 141's names the object columns,
+			// and CockroachDB refuses to drop a column a function names.
+			_, err := sysDB.Pool().Exec(bg, sysDB.RenderSQL(`DROP FUNCTION %senqueue_workflow(
+				TEXT, TEXT, JSON[], JSON, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT, TEXT, INT4, TEXT, TEXT, TEXT, BIGINT, TEXT, TEXT, TEXT)`, prefix))
+			require.NoError(t, err)
+			migrations := sysdb.BuildMigrations(sysDB.Schema(), sysDB.Dialect().Name() == DialectCockroach)
+			idx := slices.IndexFunc(migrations, func(m sysdb.MigrationFile) bool { return m.Version == 113 })
+			require.GreaterOrEqual(t, idx, 0)
+			_, err = sysDB.Pool().Exec(bg, migrations[idx].SQL)
+			require.NoError(t, err, "migration 113")
+		}
 		undo := []string{
 			`DROP TABLE IF EXISTS %sexternal_objects`,
 			`DROP INDEX IF EXISTS %sidx_workflow_status_archive_pending`,
