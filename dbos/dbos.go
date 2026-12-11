@@ -326,6 +326,10 @@ type Context interface {
 	// Durable object state
 	GetObjectState(_ Context, object any, key string) (any, bool, error)                              // Read one key of a durable object's state; returns an opaque envelope, call dbos.GetObjectState[T] instead
 	GetObjectStates(_ Context, object any, keys []string) (map[string]any, error)                     // Read keys of a durable object's state, leaving out unset ones; returns opaque envelopes, call dbos.GetObjectStates[T] instead
+	SetObjectState(_ Context, object any, key string, value any, opts ...SetObjectStateOption) error  // Store a value under a key of a durable object's state
+	SetObjectStates(_ Context, object any, values map[string]any, opts ...SetObjectStateOption) error // Store values in a durable object's state, in one transaction
+	ClearObjectState(_ Context, object any, key string) error                                         // Remove a key of a durable object's state
+	ClearAllObjectState(_ Context, object any) error                                                  // Remove every key of a durable object's state
 	ObjectStateKeys(_ Context, object any) ([]string, error)                                          // List the keys set in a durable object's state, sorted
 
 	// Workflow management

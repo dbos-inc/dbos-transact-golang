@@ -10,6 +10,23 @@ import (
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 )
 
+type setObjectStateOptions struct {
+	usePortableSerializer bool
+}
+
+// SetObjectStateOption is a functional option for SetObjectState and SetObjectStates.
+type SetObjectStateOption func(*setObjectStateOptions)
+
+// WithPortableSetObjectState stores the values in the portable JSON format, which
+// applications in other languages can read. Without it, a value is stored with the
+// context's serializer, the configured one or JSON, whatever the format of the calling
+// workflow.
+func WithPortableSetObjectState() SetObjectStateOption {
+	return func(opts *setObjectStateOptions) {
+		opts.usePortableSerializer = true
+	}
+}
+
 // checkObjectState returns the object's identity, refusing an object Ref did not build, an empty key, and a context not launched.
 func (c *dbosContext) checkObjectState(object any, keys ...string) (models.EnqueueObject, error) {
 	if !c.launched.Load() {
@@ -46,6 +63,49 @@ func (c *dbosContext) readObjectState(stepName string, identity models.EnqueueOb
 	return sysdb.RetryWithResult(c, func() (map[string]sysdb.ObjectStateValue, error) {
 		return c.systemDB.GetObjectState(WithoutCancel(c), input)
 	}, sysdb.WithRetrierLogger(c.logger))
+}
+
+// writeObjectState applies a write, in a workflow as the step stepName, and from a step while its workflow owns it.
+func (c *dbosContext) writeObjectState(stepName string, input sysdb.WriteObjectStateDBInput) error {
+	wfState, ok := c.Value(workflowStateKey).(*workflowState)
+	if ok && wfState != nil && !wfState.isWithinStep {
+		_, err := c.runAsTxn(c, func(ctx context.Context, tx Tx) (any, error) {
+			input.Tx = tx
+			return nil, c.systemDB.WriteObjectState(ctx, input)
+		}, WithStepName(stepName))
+		return err
+	}
+	if ok && wfState != nil {
+		input.OwnerWorkflowID = wfState.workflowID
+		input.OwnerXID = wfState.ownerXID
+	}
+	return sysdb.Retry(c, func() error {
+		return c.systemDB.WriteObjectState(WithoutCancel(c), input)
+	}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction))
+}
+
+// encodeObjectState encodes values with the context's serializer, or portable JSON.
+func (c *dbosContext) encodeObjectState(values map[string]any, opts []SetObjectStateOption) (map[string]sysdb.ObjectStateValue, error) {
+	options := &setObjectStateOptions{}
+	for _, opt := range opts {
+		opt(options)
+	}
+	ser := nativeEncoder(c)
+	if options.usePortableSerializer {
+		ser = newPortableSerializer[any]()
+	}
+	encoded := make(map[string]sysdb.ObjectStateValue, len(values))
+	for key, value := range values {
+		data, err := ser.Encode(value)
+		if err != nil {
+			return nil, fmt.Errorf("failed to serialize durable object state %q: %w", key, err)
+		}
+		if data == nil {
+			return nil, fmt.Errorf("failed to serialize durable object state %q: serializer %s returned nil", key, ser.Name())
+		}
+		encoded[key] = sysdb.ObjectStateValue{Value: *data, Serialization: ser.Name()}
+	}
+	return encoded, nil
 }
 
 func (c *dbosContext) GetObjectState(_ Context, object any, key string) (any, bool, error) {
@@ -95,6 +155,50 @@ func (c *dbosContext) ObjectStateKeys(_ Context, object any) ([]string, error) {
 	return sysdb.RetryWithResult(c, func() ([]string, error) {
 		return c.systemDB.GetObjectStateKeys(WithoutCancel(c), input)
 	}, sysdb.WithRetrierLogger(c.logger))
+}
+
+func (c *dbosContext) SetObjectState(_ Context, object any, key string, value any, opts ...SetObjectStateOption) error {
+	identity, err := c.checkObjectState(object, key)
+	if err != nil {
+		return err
+	}
+	encoded, err := c.encodeObjectState(map[string]any{key: value}, opts)
+	if err != nil {
+		return err
+	}
+	return c.writeObjectState("DBOS.objectState.set", sysdb.WriteObjectStateDBInput{ObjectName: identity.Name, ObjectID: identity.ID, Values: encoded})
+}
+
+func (c *dbosContext) SetObjectStates(_ Context, object any, values map[string]any, opts ...SetObjectStateOption) error {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	identity, err := c.checkObjectState(object, keys...)
+	if err != nil {
+		return err
+	}
+	encoded, err := c.encodeObjectState(values, opts)
+	if err != nil {
+		return err
+	}
+	return c.writeObjectState("DBOS.objectState.setMany", sysdb.WriteObjectStateDBInput{ObjectName: identity.Name, ObjectID: identity.ID, Values: encoded})
+}
+
+func (c *dbosContext) ClearObjectState(_ Context, object any, key string) error {
+	identity, err := c.checkObjectState(object, key)
+	if err != nil {
+		return err
+	}
+	return c.writeObjectState("DBOS.objectState.clear", sysdb.WriteObjectStateDBInput{ObjectName: identity.Name, ObjectID: identity.ID, ClearKeys: []string{key}})
+}
+
+func (c *dbosContext) ClearAllObjectState(_ Context, object any) error {
+	identity, err := c.checkObjectState(object)
+	if err != nil {
+		return err
+	}
+	return c.writeObjectState("DBOS.objectState.clearAll", sysdb.WriteObjectStateDBInput{ObjectName: identity.Name, ObjectID: identity.ID, ClearAll: true})
 }
 
 // decodeObjectState decodes a stored value into T by its format; with bestEffort and T any, as listings decode.
@@ -183,6 +287,72 @@ func GetObjectStates[T any](ctx Context, object durableObjectRef, keys []string)
 		}
 	}
 	return values, nil
+}
+
+// SetObjectState stores value under key in the state of object, an object Ref returned,
+// replacing any value stored there. The value is stored with the context's serializer, the
+// configured one or JSON, whatever the format of the calling workflow; with
+// WithPortableSetObjectState, in portable JSON. In a workflow, the write is a step named
+// DBOS.objectState.set that commits with its record, so a replay skips it; from a step, the
+// write commits only while the step's workflow still owns it; elsewhere it is a plain
+// write. Refuses an empty key, an object Ref did not build, and a context not launched.
+//
+// Example:
+//
+//	err := dbos.SetObjectState(ctx, counter, "count", 42)
+func SetObjectState[T any](ctx Context, object durableObjectRef, key string, value T, opts ...SetObjectStateOption) error {
+	if ctx == nil {
+		return errors.New("ctx cannot be nil")
+	}
+	return ctx.SetObjectState(ctx, object, key, value, opts...)
+}
+
+// SetObjectStates stores every value in the state of object in one transaction, so a
+// reader sees all of them or none. It stores each value as SetObjectState does. In a
+// workflow, the write is a step named DBOS.objectState.setMany. Refuses an empty key, an
+// object Ref did not build, and a context not launched.
+//
+// Example:
+//
+//	err := dbos.SetObjectStates(ctx, agent, map[string]string{"name": "Ada", "topic": "math"})
+func SetObjectStates[T any](ctx Context, object durableObjectRef, values map[string]T, opts ...SetObjectStateOption) error {
+	if ctx == nil {
+		return errors.New("ctx cannot be nil")
+	}
+	untyped := make(map[string]any, len(values))
+	for key, value := range values {
+		untyped[key] = value
+	}
+	return ctx.SetObjectStates(ctx, object, untyped, opts...)
+}
+
+// ClearObjectState removes the value stored under key in the state of object, if any. In a
+// workflow, the write is a step named DBOS.objectState.clear; from a step, it commits only
+// while the step's workflow still owns it. Refuses an empty key, an object Ref did not
+// build, and a context not launched.
+//
+// Example:
+//
+//	err := dbos.ClearObjectState(ctx, agent, "topic")
+func ClearObjectState(ctx Context, object durableObjectRef, key string) error {
+	if ctx == nil {
+		return errors.New("ctx cannot be nil")
+	}
+	return ctx.ClearObjectState(ctx, object, key)
+}
+
+// ClearAllObjectState removes every value in the state of object. In a workflow, the write
+// is a step named DBOS.objectState.clearAll; from a step, it commits only while the step's
+// workflow still owns it. Refuses an object Ref did not build and a context not launched.
+//
+// Example:
+//
+//	err := dbos.ClearAllObjectState(ctx, agent)
+func ClearAllObjectState(ctx Context, object durableObjectRef) error {
+	if ctx == nil {
+		return errors.New("ctx cannot be nil")
+	}
+	return ctx.ClearAllObjectState(ctx, object)
 }
 
 // ObjectStateKeys returns the keys set in the state of object, sorted by their bytes. In a
