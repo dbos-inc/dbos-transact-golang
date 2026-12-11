@@ -762,6 +762,9 @@ type WorkflowRegistryEntry struct {
 	ConfigName   string // Config name for configured instance workflows
 	autoUpgrade  *bool  // WithAutoUpgrade; nil inherits Config.AutoUpgrade
 	portable     bool   // WithWorkflowPortable
+
+	object     *durableObjectType                                                   // The durable object type of an object's method
+	bindObject func(object durableObjectRef) (typeErasedWorkflowFunc, WorkflowFunc) // An object's method, bound to one object
 }
 
 func registerWorkflow(ctx Context, entry WorkflowRegistryEntry) {
@@ -775,10 +778,29 @@ func registerWorkflow(ctx Context, entry WorkflowRegistryEntry) {
 		panic("Cannot register workflow after DBOS has launched")
 	}
 
+	objectMethodName := entry.Name
+	if objectMethodName == "" {
+		objectMethodName = entry.FQN
+	}
+	if entry.object != nil {
+		if _, exists := c.durableObjects.method(entry.object.name, objectMethodName); exists {
+			c.logger.Error("durable object workflow already registered", "object_name", entry.object.name, "workflow_name", objectMethodName)
+			panic(models.NewConflictingRegistrationError(entry.object.name + "/" + objectMethodName))
+		}
+	}
+
 	// Check if workflow already exists and store atomically using LoadOrStore
 	if _, exists := c.workflowRegistry.LoadOrStore(entry.FQN, entry); exists {
 		c.logger.Error("workflow function already registered", "fqn", entry.FQN)
 		panic(models.NewConflictingRegistrationError(entry.FQN))
+	}
+
+	// An object's method is looked up by its object's registration, apart from plain workflows' names.
+	if entry.object != nil {
+		if err := c.durableObjects.addMethod(entry.object, objectMethodName, entry.FQN); err != nil {
+			panic(err)
+		}
+		return
 	}
 
 	// We need to get a mapping from custom name to FQN for registry lookups that might not know the FQN (queue, recovery)
@@ -1212,6 +1234,7 @@ type workflowOptions struct {
 	WorkflowAttributes  map[string]any
 	isPortableWorkflow  bool
 	runInstance         ConfiguredInstance
+	runObject           durableObjectRef      // WithRunObject
 	ShardKey            *string
 	err                 error // invalid option usage, surfaced when options are parsed
 }
@@ -1536,18 +1559,23 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	}
 
 	// Lookup the registry for registration-time options
-	registeredWorkflowAny, exists := c.workflowRegistry.Load(params.WorkflowName)
+	registeredWorkflow, exists := c.loadWorkflowEntry(params.WorkflowName)
 	if !exists {
 		c.logger.Error("workflow not found in registry", "workflow_name", params.WorkflowName)
 		return nil, models.NewNonExistentWorkflowError(params.WorkflowName)
 	}
-	registeredWorkflow, ok := registeredWorkflowAny.(WorkflowRegistryEntry)
-	if !ok {
-		c.logger.Error("invalid workflow registry entry type for workflow", "workflow_name", params.WorkflowName)
-		return nil, fmt.Errorf("invalid workflow registry entry type for workflow %s", params.WorkflowName)
-	}
 	if len(registeredWorkflow.Name) > 0 {
 		params.WorkflowName = registeredWorkflow.Name
+	} else {
+		params.WorkflowName = registeredWorkflow.FQN
+	}
+	object, err := checkRunObject(registeredWorkflow.object, params.WorkflowName, params.runObject)
+	if err != nil {
+		return nil, err
+	}
+	if object != nil {
+		// The object the option names runs the method, whichever object the method value was taken from.
+		_, fn = registeredWorkflow.bindObject(params.runObject)
 	}
 	if registeredWorkflow.portable {
 		params.isPortableWorkflow = true
@@ -1801,6 +1829,9 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 		Attributes:         params.WorkflowAttributes,
 		Serialization:      serialization,
 		ShardKey:           shardKey,
+	}
+	if object != nil {
+		workflowStatus.ObjectName, workflowStatus.ObjectID = object.Name, object.ID
 	}
 	if isChildWorkflow {
 		workflowStatus.ParentWorkflowID = parentWorkflowState.workflowID
