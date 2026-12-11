@@ -42,6 +42,9 @@ type WriteObjectStateDBInput struct {
 
 // objectStateOwner is the application whose state every statement reads and writes.
 func (s *SysDB) objectStateOwner() (string, error) {
+	if s.sharded {
+		return "", unsupportedWhenSharded("Durable object state")
+	}
 	if s.appName == "" {
 		return "", errors.New("durable object state requires an application name")
 	}
@@ -53,7 +56,7 @@ const objectStateScope = `application_name = $1 AND object_name = $2 AND object_
 // GetObjectState reads the values stored under the keys of one object, in one statement.
 func (s *SysDB) GetObjectState(ctx context.Context, input GetObjectStateDBInput) (map[string]ObjectStateValue, error) {
 	values := make(map[string]ObjectStateValue, len(input.Keys))
-	if len(input.Keys) == 0 {
+	if len(input.Keys) == 0 && !s.sharded {
 		return values, nil
 	}
 	owner, err := s.objectStateOwner()
