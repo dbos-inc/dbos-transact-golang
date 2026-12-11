@@ -930,3 +930,203 @@ func TestDurableObjectState(t *testing.T) {
 
 	require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up")
 }
+
+// testTicker is a durable object whose scheduled method stores the schedule's context in its state.
+type testTicker struct{ DurableObject }
+
+func (t *testTicker) Tick(ctx Context, input ScheduledWorkflowInput) (string, error) {
+	scheduleContext, err := DecodeScheduleContext[string](input)
+	if err != nil {
+		return "", err
+	}
+	return t.ObjectID(), SetObjectState(ctx, t, "context", scheduleContext)
+}
+
+// A schedule runs an object's method on its object, in the object's partition of a queue,
+// from the application and from a client, and refuses a method without its object, an
+// object without the method, and a queue and partition key that disagree.
+func TestDurableObjectSchedules(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true, schedulerPollingInterval: 100 * time.Millisecond})
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
+	RegisterDurableObject[testTicker](dbosCtx, "Ticker", nil)
+	RegisterObjectWorkflow(dbosCtx, (*testTicker).Tick, WithWorkflowPortable())
+	RegisterDurableObject[testInbox](dbosCtx, "Inbox", nil)
+	RegisterWorkflow(dbosCtx, testWorkflowForSchedule)
+	mailbox, err := RegisterQueue(dbosCtx, "ticker-mailbox", WithPartitionConcurrency(1), WithQueueBasePollingInterval(10*time.Millisecond))
+	require.NoError(t, err)
+	require.NoError(t, Launch(dbosCtx))
+
+	databaseURL := backendDatabaseURL(t)
+	tick := funcName((*testTicker).Tick)
+	ticker := func(id string) *testTicker {
+		object, err := Ref[testTicker](dbosCtx, id)
+		require.NoError(t, err)
+		return object
+	}
+	contextOf := func(id string) string {
+		value, _, err := GetObjectState[string](dbosCtx, ticker(id), "context")
+		require.NoError(t, err)
+		return value
+	}
+	assertNotCreated := func(t *testing.T, ctx Client, name string) {
+		t.Helper()
+		_, err := GetSchedule(ctx, name)
+		require.ErrorIs(t, err, ErrScheduleNotFound, "schedule %s should not have been created", name)
+	}
+
+	t.Run("Refusals", func(t *testing.T) {
+		for _, refused := range []struct {
+			name string
+			spec ScheduleSpec
+			msg  string
+		}{
+			{"an object's method without its object", ScheduleSpec{Workflow: (*testTicker).Tick},
+				"is a method of durable object Ticker: name the object with ScheduleSpec.ObjectName and ScheduleSpec.ObjectID"},
+			{"an object's method by name without its object", ScheduleSpec{WorkflowName: tick},
+				"is a method of durable object Ticker: name the object with ScheduleSpec.ObjectName"},
+			{"a workflow that is not a method of the object", ScheduleSpec{Workflow: testWorkflowForSchedule, ObjectName: "Ticker", ObjectID: "t1"},
+				"is not a method of durable object Ticker"},
+			{"an object of another type", ScheduleSpec{Workflow: (*testTicker).Tick, ObjectName: "Inbox", ObjectID: "i1"},
+				"is not a method of durable object Inbox"},
+			{"by name, an object whose type has no such method", ScheduleSpec{WorkflowName: tick, ObjectName: "Inbox", ObjectID: "i1"},
+				"ScheduleSpec.ObjectName and ScheduleSpec.ObjectID: workflow " + tick + " is not a method of durable object Inbox"},
+			{"a partitioned queue without a key", ScheduleSpec{Workflow: (*testTicker).Tick, ObjectName: "Ticker", ObjectID: "t1", QueueName: mailbox.GetName()},
+				"runs on partitioned queue 'ticker-mailbox', so it needs a queue partition key"},
+			{"a key without a queue", ScheduleSpec{Workflow: (*testTicker).Tick, ObjectName: "Ticker", ObjectID: "t1", QueuePartitionKey: "t1"},
+				"ScheduleSpec.QueuePartitionKey requires a ScheduleSpec.QueueName"},
+		} {
+			refused.spec.ScheduleName = "refused"
+			refused.spec.Schedule = "* * * * * *"
+			for _, apply := range []bool{false, true} {
+				if apply {
+					err = ApplySchedules(dbosCtx, []ScheduleSpec{refused.spec})
+				} else {
+					err = CreateSchedule(dbosCtx, refused.spec)
+				}
+				require.ErrorIs(t, err, ErrInvalidOption, "%s (apply: %v)", refused.name, apply)
+				assert.Contains(t, err.Error(), refused.msg, "%s (apply: %v)", refused.name, apply)
+			}
+		}
+		err := CreateSchedule(dbosCtx, ScheduleSpec{ScheduleName: "refused", Schedule: "* * * * * *", Workflow: ticker("t1").Tick, ObjectName: "Ticker", ObjectID: "t1"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "schedule a durable object's method by its method expression", "a method value")
+		assertNotCreated(t, dbosCtx, "refused")
+	})
+
+	t.Run("RunsOnTheObject", func(t *testing.T) {
+		require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{
+			ScheduleName:      "ticker-t1",
+			Schedule:          "* * * * * *",
+			Workflow:          (*testTicker).Tick,
+			ObjectName:        "Ticker",
+			ObjectID:          "t1",
+			Context:           "ctx",
+			QueueName:         mailbox.GetName(),
+			QueuePartitionKey: "t1",
+		}))
+		schedule, err := GetSchedule(dbosCtx, "ticker-t1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{tick, "", "Ticker", "t1", "t1"},
+			[]string{schedule.WorkflowName, schedule.WorkflowClassName, schedule.ObjectName, schedule.ObjectID, schedule.QueuePartitionKey})
+
+		// Ticks run on the object, in its partition.
+		require.Eventually(t, func() bool { return contextOf("t1") == "ctx" }, objectTestWait, 50*time.Millisecond)
+		runs, err := ListWorkflows(dbosCtx, WithFilterObjectName("Ticker"), WithFilterObjectID("t1"))
+		require.NoError(t, err)
+		require.NotEmpty(t, runs)
+		for _, run := range runs {
+			assert.Equal(t, []string{mailbox.GetName(), "t1", "ticker-t1"}, []string{run.QueueName, run.QueuePartitionKey, run.ScheduleName})
+			assert.Equal(t, PortableSerializerName, run.Serialization, "a tick encodes its input by the object method's registration")
+		}
+
+		// A triggered run and a backfilled one carry the object and the partition key too.
+		triggered, err := TriggerSchedule[string](dbosCtx, "ticker-t1")
+		require.NoError(t, err)
+		result, err := triggered.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, "t1", result)
+		status, err := triggered.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, []string{"Ticker", "t1", "t1"}, []string{status.ObjectName, status.ObjectID, status.QueuePartitionKey})
+		assert.Equal(t, PortableSerializerName, status.Serialization, "a trigger encodes its input by the object method's registration")
+
+		start := time.Now().Add(-time.Hour)
+		backfilled, err := BackfillSchedule(dbosCtx, "ticker-t1", start, start.Add(5*time.Second))
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, len(backfilled), 4)
+		for _, id := range backfilled {
+			handle, err := RetrieveWorkflow[string](dbosCtx, id)
+			require.NoError(t, err)
+			result, err = handle.GetResult(WithHandleTimeout(objectTestWait))
+			require.NoError(t, err)
+			assert.Equal(t, "t1", result)
+			status, err = handle.GetStatus()
+			require.NoError(t, err)
+			assert.Equal(t, []string{"Ticker", "t1", "t1"}, []string{status.ObjectName, status.ObjectID, status.QueuePartitionKey})
+			assert.Equal(t, PortableSerializerName, status.Serialization, "a backfill encodes its input by the object method's registration")
+		}
+		require.NoError(t, DeleteSchedule(dbosCtx, "ticker-t1"))
+	})
+
+	t.Run("ApplyRetargets", func(t *testing.T) {
+		// Moving a schedule to another object, with nothing else changed, re-arms it there.
+		apply := func(objectID string) {
+			require.NoError(t, ApplySchedules(dbosCtx, []ScheduleSpec{{
+				ScheduleName:      "ticker-apply",
+				Schedule:          "* * * * * *",
+				Workflow:          (*testTicker).Tick,
+				ObjectName:        "Ticker",
+				ObjectID:          objectID,
+				Context:           "applied",
+				QueueName:         mailbox.GetName(),
+				QueuePartitionKey: objectID,
+			}}))
+			schedule, err := GetSchedule(dbosCtx, "ticker-apply")
+			require.NoError(t, err)
+			assert.Equal(t, []string{objectID, objectID}, []string{schedule.ObjectID, schedule.QueuePartitionKey}, "the upsert overwrites the object and the key")
+			require.Eventually(t, func() bool { return contextOf(objectID) == "applied" }, objectTestWait, 50*time.Millisecond)
+		}
+		apply("t2")
+		apply("t3")
+		require.NoError(t, DeleteSchedule(dbosCtx, "ticker-apply"))
+	})
+
+	t.Run("Client", func(t *testing.T) {
+		client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: databaseURL})
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+		base := ScheduleSpec{WorkflowName: tick, Schedule: "0 0 0 1 1 *", ScheduleName: "c-refused"}
+		for _, refused := range []struct {
+			name   string
+			change func(*ScheduleSpec)
+			msg    string
+		}{
+			{"a name without an ID", func(s *ScheduleSpec) { s.ObjectName = "Ticker" }, "the object name and ID cannot be empty"},
+			{"an ID without a name", func(s *ScheduleSpec) { s.ObjectID = "c1" }, "the object name and ID cannot be empty"},
+			{"an object with a class name", func(s *ScheduleSpec) { s.ObjectName, s.ObjectID, s.WorkflowClassName = "Ticker", "c1", "X" }, "cannot be combined"},
+			{"a partitioned queue without a key", func(s *ScheduleSpec) { s.ObjectName, s.ObjectID, s.QueueName = "Ticker", "c1", mailbox.GetName() }, "so it needs a queue partition key"},
+			{"a key without a queue", func(s *ScheduleSpec) { s.ObjectName, s.ObjectID, s.QueuePartitionKey = "Ticker", "c1", "c1" }, "requires a ScheduleSpec.QueueName"},
+		} {
+			spec := base
+			refused.change(&spec)
+			for _, apply := range []bool{false, true} {
+				if apply {
+					err = ApplySchedules(client, []ScheduleSpec{spec})
+				} else {
+					err = CreateSchedule(client, spec)
+				}
+				require.ErrorIs(t, err, ErrInvalidOption, "%s (apply: %v)", refused.name, apply)
+				assert.Contains(t, err.Error(), refused.msg, "%s (apply: %v)", refused.name, apply)
+			}
+		}
+		assertNotCreated(t, client, "c-refused")
+
+		spec := base
+		spec.ScheduleName, spec.ObjectName, spec.ObjectID, spec.QueueName, spec.QueuePartitionKey = "c-ok", "Ticker", "c1", mailbox.GetName(), "c1"
+		require.NoError(t, CreateSchedule(client, spec))
+		schedule, err := GetSchedule(client, "c-ok")
+		require.NoError(t, err)
+		assert.Equal(t, []string{tick, "Ticker", "c1", "c1"}, []string{schedule.WorkflowName, schedule.ObjectName, schedule.ObjectID, schedule.QueuePartitionKey})
+		require.NoError(t, DeleteSchedule(client, "c-ok"))
+	})
+}

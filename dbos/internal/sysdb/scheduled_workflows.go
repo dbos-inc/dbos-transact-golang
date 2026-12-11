@@ -67,7 +67,7 @@ func (s *SysDB) enqueueScheduledWorkflows(ctx, dbCtx context.Context, input Enqu
 			versions[owner] = version
 		}
 		workflowID := scheduledWorkflowID(schedule.ScheduleName, tick.At)
-		encodedInput, serialization, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, tick.At, schedule.Context)
+		encodedInput, serialization, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, schedule.ObjectName, tick.At, schedule.Context)
 		if err != nil {
 			return nil, fmt.Errorf("failed to encode scheduled workflow input for %s: %w", workflowID, err)
 		}
@@ -87,6 +87,9 @@ func (s *SysDB) enqueueScheduledWorkflows(ctx, dbCtx context.Context, input Enqu
 			ScheduleName:       schedule.ScheduleName,
 			ApplicationName:    owner,
 			ShardKey:           schedule.ShardKey,
+			ObjectName:         schedule.ObjectName,
+			ObjectID:           schedule.ObjectID,
+			QueuePartitionKey:  schedule.QueuePartitionKey,
 		})
 		if input.StampLastFired {
 			firedAt[workflowID] = tick.At
