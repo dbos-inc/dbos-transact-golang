@@ -181,6 +181,7 @@ var jsonRecordTypes = map[string]reflect.Type{
 	"VersionInfo":            reflect.TypeFor[VersionInfo](),
 	"[]VersionInfo":          reflect.TypeFor[[]VersionInfo](),
 	"ApplicationRowCounts":   reflect.TypeFor[sysdb.ApplicationRowCounts](),
+	"objectStateValues":      reflect.TypeFor[map[string]sysdb.ObjectStateValue](),
 }
 
 var jsonRecordNames = func() map[reflect.Type]string {

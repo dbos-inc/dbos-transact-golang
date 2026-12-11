@@ -3585,6 +3585,7 @@ func TestGobSerializerRoundTripsTheSDKsRecords(t *testing.T) {
 		"VersionInfo":          VersionInfo{ID: "id", Name: "v1", Timestamp: big, CreatedAt: big, ApplicationName: "app"},
 		"[]VersionInfo":        []VersionInfo{{ID: "a", Name: "v1", Timestamp: big, CreatedAt: big}, {ID: "b"}},
 		"ApplicationRowCounts": sysdb.ApplicationRowCounts{Queues: big, Schedules: 0, Versions: 1, Workflows: big, Steps: big},
+		"objectStateValues":    map[string]sysdb.ObjectStateValue{"a": {Value: "MQ==", Serialization: "DBOS_JSON"}, "": {}},
 	}
 	require.Len(t, records, len(jsonRecordTypes), "every record the gob serializer stores as JSON has a case here")
 
