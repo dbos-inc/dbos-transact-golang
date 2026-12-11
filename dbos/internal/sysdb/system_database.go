@@ -171,7 +171,7 @@ type SysDB struct {
 	notificationCoalesceInterval time.Duration
 
 	logger               *slog.Logger
-	encodeScheduledInput func(ctx context.Context, workflowName string, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error)
+	encodeScheduledInput func(ctx context.Context, workflowName, objectName string, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error)
 	schema               string
 	launched             bool
 	disableListener      bool
@@ -1102,7 +1102,7 @@ type NewSystemDatabaseInput struct {
 	// EncodeScheduledInput serializes the input of a schedule-created workflow
 	// (backfill/trigger). Injected by the caller to keep serialization concerns
 	// out of the system database.
-	EncodeScheduledInput func(ctx context.Context, workflowName string, scheduledTime time.Time, scheduleContext json.RawMessage) (encoded *string, serialization string, err error)
+	EncodeScheduledInput func(ctx context.Context, workflowName, objectName string, scheduledTime time.Time, scheduleContext json.RawMessage) (encoded *string, serialization string, err error)
 }
 
 func startupError(ctx context.Context, timeout time.Duration, phase string, pool *pgxpool.Pool, err error) error {
@@ -8012,7 +8012,7 @@ func (s *SysDB) triggerScheduleAs(ctx context.Context, scheduleName, workflowID 
 		queueName = models.InternalQueueName
 	}
 
-	encodedInput, serName, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, now, schedule.Context)
+	encodedInput, serName, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, schedule.ObjectName, now, schedule.Context)
 	if err != nil {
 		return "", fmt.Errorf("failed to encode scheduled workflow input: %w", err)
 	}
@@ -8048,6 +8048,9 @@ func (s *SysDB) triggerScheduleAs(ctx context.Context, scheduleName, workflowID 
 		ScheduleName:       scheduleName,
 		ApplicationName:    scheduleOwner,
 		ShardKey:           schedule.ShardKey,
+		ObjectName:         schedule.ObjectName,
+		ObjectID:           schedule.ObjectID,
+		QueuePartitionKey:  schedule.QueuePartitionKey,
 	}
 
 	if _, err := s.InsertWorkflowStatus(ctx, InsertWorkflowStatusDBInput{Status: status, Tx: tx}); err != nil {
