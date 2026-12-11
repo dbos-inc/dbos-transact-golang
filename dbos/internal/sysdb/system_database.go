@@ -1680,12 +1680,13 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
     ) VALUES(`+keyValues+`$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, %s, $11, %s, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
     ON CONFLICT (`+s.keyedColumns("workflow_uuid")+`)
         DO UPDATE SET creator_xid = workflow_status.creator_xid
-        RETURNING status, name, queue_name, queue_partition_key, workflow_timeout_ms, workflow_deadline_epoch_ms, creator_xid`, s.dialect.SchemaPrefix(s.schema), nowMs, nowMs)
+        RETURNING status, name, class_name, config_name, queue_name, queue_partition_key, workflow_timeout_ms, workflow_deadline_epoch_ms, creator_xid`, s.dialect.SchemaPrefix(s.schema), nowMs, nowMs)
 
 	var result InsertWorkflowResult
 	var timeoutMSResult *int64
 	var workflowDeadlineEpochMS *int64
 	var creatorXIDReturn *string
+	var storedClassName, storedConfigName *string
 
 	// Marshal authenticated roles (slice of strings) to JSON for TEXT column
 	authenticatedRoles, err := json.Marshal(input.Status.AuthenticatedRoles)
@@ -1732,6 +1733,8 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 	err = input.Tx.QueryRow(ctx, query, append(args, keyArgs...)...).Scan(
 		&result.Status,
 		&result.Name,
+		&storedClassName,
+		&storedConfigName,
 		&result.QueueName,
 		&result.QueuePartitionKey,
 		&timeoutMSResult,
@@ -1757,6 +1760,29 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 		return nil, models.NewWorkflowIDInUseError(input.Status.ID, result.Status, result.Name)
 	}
 
+	// The row must describe the same workflow, field by field in this order. An unset value equals an empty one.
+	providedName := input.Status.Name
+	if providedName == "" { // A start that names no workflow matches any name.
+		providedName = result.Name
+	}
+	storedClass, providedClass := derefStr(storedClassName), input.Status.ClassName
+	if storedClass == "" || providedClass == "" { // A start or a row with no class name matches any class name.
+		providedClass = storedClass
+	}
+	for _, field := range []struct{ label, stored, provided string }{
+		{"name", result.Name, providedName},
+		{"class name", storedClass, providedClass},
+		{"config name", derefStr(storedConfigName), derefStr(input.Status.ConfigName)},
+	} {
+		if field.stored != field.provided {
+			return nil, models.NewUnexpectedWorkflowError(input.Status.ID, fmt.Sprintf("Workflow already exists with a different %s: %s, but the provided %s is: %s", field.label, field.stored, field.label, field.provided))
+		}
+	}
+	if storedQueue := derefStr(result.QueueName); storedQueue != input.Status.QueueName {
+		s.logger.Warn("Workflow already exists in another queue; the queue is not updated", "workflow_id", input.Status.ID, "queue_name", storedQueue, "provided_queue_name", input.Status.QueueName)
+	}
+
+	// After the checks above, so a rejected start writes no inputs.
 	inputArgs := []any{input.Status.ID, input.Status.Input}
 	inputsQuery := s.RenderSQL(`INSERT INTO %sworkflow_input (`+keyColumn(shardKey)+`workflow_uuid, inputs)
 		VALUES (`+keyValue(shardKey, &inputArgs)+`$1, $2) ON CONFLICT (`+s.keyedColumns("workflow_uuid")+`) DO NOTHING`, s.dialect.SchemaPrefix(s.schema))
@@ -1772,13 +1798,6 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 	// Convert deadline milliseconds to time.Time
 	if workflowDeadlineEpochMS != nil {
 		result.WorkflowDeadline = time.Unix(0, *workflowDeadlineEpochMS*int64(time.Millisecond))
-	}
-
-	if len(input.Status.Name) > 0 && result.Name != input.Status.Name {
-		return nil, models.NewUnexpectedWorkflowError(input.Status.ID, fmt.Sprintf("Workflow already exists with a different name: %s, but the provided name is: %s", result.Name, input.Status.Name))
-	}
-	if len(input.Status.QueueName) > 0 && result.QueueName != nil && input.Status.QueueName != *result.QueueName {
-		return nil, models.NewUnexpectedWorkflowError(input.Status.ID, fmt.Sprintf("Workflow already exists in a different queue: %s, but the provided queue is: %s", *result.QueueName, input.Status.QueueName))
 	}
 
 	return &result, nil
