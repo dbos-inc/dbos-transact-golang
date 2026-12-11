@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -92,4 +93,14 @@ func TestKeyResolution(t *testing.T) {
 	assert.Empty(t, key)
 	assert.Error(t, unsharded.rejectShardKey(ctx, "bound", ""))
 	assert.Error(t, unsharded.rejectShardKey(context.Background(), "wf", "explicit"))
+}
+
+// A sharded system database refuses a status row that names a durable object, before it reads or writes.
+func TestInsertWorkflowStatusRefusesObjectWhenSharded(t *testing.T) {
+	s := &SysDB{sharded: true}
+	_, err := s.InsertWorkflowStatus(context.Background(), InsertWorkflowStatusDBInput{
+		Status: models.WorkflowStatus{ID: "wf", Status: models.WorkflowStatusEnqueued, ObjectName: "Agent", ObjectID: "a"},
+		Tx:     struct{ Tx }{},
+	})
+	assert.ErrorContains(t, err, "A workflow on a durable object is not supported on a sharded system database")
 }

@@ -541,3 +541,20 @@ func TestDurableObjectQueues(t *testing.T) {
 
 	require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up")
 }
+
+// shardedSysDB reports a sharded system database over a real one.
+type shardedSysDB struct{ sysdb.SystemDatabase }
+
+func (shardedSysDB) Sharded() bool { return true }
+
+// Launch refuses a registered durable object type on a sharded system database.
+func TestDurableObjectsRefusedWhenSharded(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	RegisterDurableObject[testInbox](dbosCtx, "Inbox", nil)
+	c := dbosCtx.(*dbosContext)
+	c.systemDB = shardedSysDB{c.systemDB}
+	err := Launch(dbosCtx)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, &Error{Code: ErrorCodeInitialization}), "got %v", err)
+	assert.Contains(t, err.Error(), "Durable objects are not supported on a sharded system database")
+}
