@@ -1149,6 +1149,13 @@ func TestDurableObjectSchedules(t *testing.T) {
 	RegisterWorkflow(dbosCtx, testWorkflowForScheduleCustomName, WithWorkflowName(other))
 	mailbox, err := RegisterQueue(dbosCtx, "ticker-mailbox", WithPartitionConcurrency(1), WithQueueBasePollingInterval(10*time.Millisecond))
 	require.NoError(t, err)
+	// callInWorkflow runs in the body of callingWorkflow, on boundClient bound to it.
+	var boundClient Client
+	var callInWorkflow func(remote Client) error
+	callingWorkflow := func(ctx Context, _ string) (string, error) {
+		return "", callInWorkflow(BindWorkflowContext(boundClient, ctx))
+	}
+	RegisterWorkflow(dbosCtx, callingWorkflow, WithWorkflowName("ticker-client-caller"))
 	require.NoError(t, Launch(dbosCtx))
 
 	databaseURL := backendDatabaseURL(t)
@@ -1397,12 +1404,40 @@ func TestDurableObjectSchedules(t *testing.T) {
 		}
 		assertNotCreated(t, client, "c-refused")
 
-		spec := base
-		spec.ScheduleName, spec.ObjectName, spec.ObjectID, spec.QueueName, spec.QueuePartitionKey = "c-ok", "Ticker", "c1", mailbox.GetName(), "c1"
-		require.NoError(t, CreateSchedule(client, spec))
-		schedule, err := GetSchedule(client, "c-ok")
-		require.NoError(t, err)
-		assert.Equal(t, []string{tick, "Ticker", "c1", "c1"}, []string{schedule.WorkflowName, schedule.ObjectName, schedule.ObjectID, schedule.QueuePartitionKey})
-		require.NoError(t, DeleteSchedule(client, "c-ok"))
+		// Each way a client creates a schedule keeps its object and its queue partition key.
+		boundClient = client
+		inWorkflow := func(call func(Client, ScheduleSpec) error) func(ScheduleSpec) error {
+			return func(spec ScheduleSpec) error {
+				callInWorkflow = func(remote Client) error { return call(remote, spec) }
+				handle, err := RunWorkflow(dbosCtx, callingWorkflow, "")
+				if err != nil {
+					return err
+				}
+				_, err = handle.GetResult(WithHandleTimeout(objectTestWait))
+				return err
+			}
+		}
+		create := func(c Client, spec ScheduleSpec) error { return CreateSchedule(c, spec) }
+		apply := func(c Client, spec ScheduleSpec) error { return ApplySchedules(c, []ScheduleSpec{spec}) }
+		for i, creator := range []struct {
+			name   string
+			create func(ScheduleSpec) error
+		}{
+			{"CreateSchedule", func(spec ScheduleSpec) error { return create(client, spec) }},
+			{"ApplySchedules", func(spec ScheduleSpec) error { return apply(client, spec) }},
+			{"CreateSchedule bound to a workflow", inWorkflow(create)},
+			{"ApplySchedules bound to a workflow", inWorkflow(apply)},
+		} {
+			id := fmt.Sprintf("c%d", i+1)
+			spec := base
+			spec.ScheduleName, spec.ObjectName, spec.ObjectID, spec.QueueName, spec.QueuePartitionKey = "c-ok-"+id, "Ticker", id, mailbox.GetName(), id
+			require.NoError(t, creator.create(spec), creator.name)
+			schedule, err := GetSchedule(client, spec.ScheduleName)
+			require.NoError(t, err, creator.name)
+			assert.Equal(t, []string{tick, "Ticker", id, mailbox.GetName(), id},
+				[]string{schedule.WorkflowName, schedule.ObjectName, schedule.ObjectID, schedule.QueueName, schedule.QueuePartitionKey}, creator.name)
+			require.NoError(t, DeleteSchedule(client, spec.ScheduleName), creator.name)
+			assertNotCreated(t, client, spec.ScheduleName)
+		}
 	})
 }
