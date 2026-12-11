@@ -83,6 +83,13 @@ func (b *testPortableBox) Tick(ctx Context, _ ScheduledWorkflowInput) (string, e
 
 func (b *testPortableBox) Echo(ctx Context, at time.Time) (time.Time, error) { return at, nil }
 
+// PutPortable and TickPortable are registered with WithWorkflowPortable.
+func (b *testPortableBox) PutPortable(ctx Context, value int) (int, error) { return value, nil }
+
+func (b *testPortableBox) TickPortable(ctx Context, _ ScheduledWorkflowInput) (string, error) {
+	return b.ObjectID(), nil
+}
+
 func objectPortableWorkflow(ctx Context, text string) (string, error) { return "portable:" + text, nil }
 
 // Bounds each wait on a durable object's workflow, so a broken dispatch fails rather than hangs.
@@ -211,6 +218,8 @@ func TestDurableObjectWorkflows(t *testing.T) {
 	RegisterObjectWorkflow(dbosCtx, (*testPortableBox).Put)
 	RegisterObjectWorkflow(dbosCtx, (*testPortableBox).Tick)
 	RegisterObjectWorkflow(dbosCtx, (*testPortableBox).Echo)
+	RegisterObjectWorkflow(dbosCtx, (*testPortableBox).PutPortable, WithWorkflowPortable())
+	RegisterObjectWorkflow(dbosCtx, (*testPortableBox).TickPortable, WithWorkflowPortable())
 	queue, err := RegisterQueue(dbosCtx, "object-queue", WithQueueBasePollingInterval(10*time.Millisecond))
 	require.NoError(t, err)
 	require.NoError(t, Launch(dbosCtx))
@@ -382,33 +391,55 @@ func TestDurableObjectWorkflows(t *testing.T) {
 		debounced, err := debouncer.Debounce(dbosCtx, "k", 100*time.Millisecond, 4, WithRunObject(box("debounced")))
 		require.NoError(t, err)
 		handles["debounced"] = debounced
+		ownName, err := Enqueue[int](dbosCtx, queue.GetName(), funcName((*testPortableBox).PutPortable), 5, WithEnqueueObject("PortableBox", "own-by-name"))
+		require.NoError(t, err)
+		native := nativeEncoder(dbosCtx.(*dbosContext)).Name()
 		want := map[string]int{"direct": 1, "queued": 2, "by-name": 3, "debounced": 4}
+		// An enqueue by name takes the method's own registration, not its object type's.
+		formats := map[string]string{"direct": PortableSerializerName, "queued": PortableSerializerName, "by-name": native, "debounced": PortableSerializerName}
 		for id, handle := range handles {
 			result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
 			require.NoError(t, err, id)
 			assert.Equal(t, want[id], result, id)
 			status, err := handle.GetStatus()
 			require.NoError(t, err, id)
-			assert.Equal(t, PortableSerializerName, status.Serialization, "%s: the run takes its object type's format", id)
+			assert.Equal(t, formats[id], status.Serialization, "%s: the run's format", id)
 			// A write in the workflow, one that names portable JSON, and one from a step.
 			for _, key := range []string{"v", "p", "s"} {
 				assert.Equal(t, PortableSerializerName, objectStateColumn(t, dbosCtx, "serialization", "PortableBox", id, key), "%s/%s", id, key)
 			}
 		}
 
-		require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{
-			ScheduleName: "portable-box", Schedule: "0 0 0 1 1 *", Workflow: (*testPortableBox).Tick,
-			ObjectName: "PortableBox", ObjectID: "scheduled", QueueName: queue.GetName(),
-		}))
-		triggered, err := TriggerSchedule[string](dbosCtx, "portable-box")
+		result, err := ownName.GetResult(WithHandleTimeout(objectTestWait))
 		require.NoError(t, err)
-		scheduled, err := triggered.GetResult(WithHandleTimeout(objectTestWait))
+		assert.Equal(t, 5, result)
+		status, err := ownName.GetStatus()
 		require.NoError(t, err)
-		assert.Equal(t, "scheduled", scheduled)
-		status, err := triggered.GetStatus()
-		require.NoError(t, err)
-		assert.Equal(t, PortableSerializerName, status.Serialization, "a scheduled run takes its object type's format")
-		require.NoError(t, DeleteSchedule(dbosCtx, "portable-box"))
+		assert.Equal(t, PortableSerializerName, status.Serialization, "an enqueue by name of a method registered portable")
+
+		// A scheduled run takes the method's own registration, not its object type's.
+		for _, scheduled := range []struct {
+			workflow any
+			format   string
+		}{
+			{(*testPortableBox).Tick, native},
+			{(*testPortableBox).TickPortable, PortableSerializerName},
+		} {
+			name := funcName(scheduled.workflow)
+			require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{
+				ScheduleName: "portable-box", Schedule: "0 0 0 1 1 *", Workflow: scheduled.workflow,
+				ObjectName: "PortableBox", ObjectID: "scheduled", QueueName: queue.GetName(),
+			}))
+			triggered, err := TriggerSchedule[string](dbosCtx, "portable-box")
+			require.NoError(t, err, name)
+			objectID, err := triggered.GetResult(WithHandleTimeout(objectTestWait))
+			require.NoError(t, err, name)
+			assert.Equal(t, "scheduled", objectID, name)
+			status, err := triggered.GetStatus()
+			require.NoError(t, err, name)
+			assert.Equal(t, scheduled.format, status.Serialization, "a scheduled run of %s", name)
+			require.NoError(t, DeleteSchedule(dbosCtx, "portable-box"))
+		}
 
 		// Outside a workflow too, a write takes the object type's format.
 		require.NoError(t, SetObjectStates(dbosCtx, box("outside"), map[string]int{"v": 8}))
@@ -419,7 +450,6 @@ func TestDurableObjectWorkflows(t *testing.T) {
 		assert.Equal(t, 1, v)
 
 		// A type registered without the option keeps the context's format.
-		native := nativeEncoder(dbosCtx.(*dbosContext)).Name()
 		agentRun, err := RunWorkflow(dbosCtx, a.OnMessage, "native", WithRunObject(a))
 		require.NoError(t, err)
 		_, err = agentRun.GetResult(WithHandleTimeout(objectTestWait))

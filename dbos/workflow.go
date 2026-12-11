@@ -761,7 +761,7 @@ type WorkflowRegistryEntry struct {
 	ClassName    string // Receiver type name for configured instance workflows
 	ConfigName   string // Config name for configured instance workflows
 	autoUpgrade  *bool  // WithAutoUpgrade; nil inherits Config.AutoUpgrade
-	portable     bool   // WithWorkflowPortable, or WithDurableObjectPortable on its type
+	portable     bool   // WithWorkflowPortable
 
 	object     *durableObjectType                                                   // The durable object type of an object's method
 	bindObject func(object durableObjectRef) (typeErasedWorkflowFunc, WorkflowFunc) // An object's method, bound to one object
@@ -1087,13 +1087,18 @@ func (c *dbosContext) lookupWorkflowEntry(workflowFn any) (WorkflowRegistryEntry
 	return registered.(WorkflowRegistryEntry), nil
 }
 
+// isPortable reports whether the workflow was registered with WithWorkflowPortable, or, with byObjectType, has a type registered with WithDurableObjectPortable.
+func (e WorkflowRegistryEntry) isPortable(byObjectType bool) bool {
+	return e.portable || (byObjectType && e.object != nil && e.object.portable)
+}
+
 // isRegisteredPortable reports whether the workflow registered in this process under
 // name (qualified with configName for a configured instance, or a method of the durable
-// object type objectName) was registered portable, itself or by its object type.
-func (c *dbosContext) isRegisteredPortable(name, configName, objectName string) bool {
+// object type objectName) is portable by its registration, as isPortable says.
+func (c *dbosContext) isRegisteredPortable(name, configName, objectName string, byObjectType bool) bool {
 	if objectName != "" {
 		entry, ok := c.objectWorkflowEntry(objectName, name)
-		return ok && entry.portable
+		return ok && entry.isPortable(byObjectType)
 	}
 	lookupName := name
 	if configName != "" {
@@ -1107,7 +1112,7 @@ func (c *dbosContext) isRegisteredPortable(name, configName, objectName string) 
 	if !ok {
 		return false
 	}
-	return entry.(WorkflowRegistryEntry).portable
+	return entry.(WorkflowRegistryEntry).isPortable(byObjectType)
 }
 
 // autoUpgradableWorkflows returns the names, as workflow_status records them, of the
@@ -1581,7 +1586,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 		// The object the option names runs the method, whichever object the method value was taken from.
 		_, fn = registeredWorkflow.bindObject(params.runObject)
 	}
-	if registeredWorkflow.portable {
+	if registeredWorkflow.isPortable(true) {
 		params.isPortableWorkflow = true
 	}
 
@@ -2680,7 +2685,7 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		if params.Object != nil {
 			objectName = params.Object.Name
 		}
-		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.WorkflowName, configName, objectName)
+		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.WorkflowName, configName, objectName, false)
 		var err error
 		encodedInput, serialization, err = encodeWorkflowInput(c, input, portable)
 		if err != nil {

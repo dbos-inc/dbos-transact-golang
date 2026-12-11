@@ -371,7 +371,7 @@ func (c *dbosContext) ResolveWorkflowSerialization(workflowFn any) (string, erro
 	if err != nil {
 		return "", models.NewInvalidOptionError(err.Error())
 	}
-	if entry.portable {
+	if entry.isPortable(false) {
 		return PortableSerializerName, nil
 	}
 	return nativeEncoder(c).Name(), nil
