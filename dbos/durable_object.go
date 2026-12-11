@@ -34,6 +34,18 @@ type durableObjectRef interface {
 	durableObject() *DurableObject
 }
 
+// identityOf returns the name and ID of an object, refusing one Ref did not build.
+func identityOf(object durableObjectRef) (models.EnqueueObject, error) {
+	if v := reflect.ValueOf(object); object == nil || (v.Kind() == reflect.Pointer && v.IsNil()) {
+		return models.EnqueueObject{}, models.NewInvalidOptionError("the durable object is nil: get it with Ref")
+	}
+	base := object.durableObject()
+	if base == nil || base.objectName == "" || base.objectID == "" {
+		return models.EnqueueObject{}, models.NewInvalidOptionError(fmt.Sprintf("the %T has no durable object name or ID: get it with Ref", object))
+	}
+	return models.EnqueueObject{Name: base.objectName, ID: base.objectID}, nil
+}
+
 type durableObjectType struct {
 	name  string
 	typ   reflect.Type // *T
@@ -98,6 +110,69 @@ func (r *durableObjectRegistry) ofType(typ reflect.Type) (*durableObjectType, bo
 	return objectType, ok
 }
 
+// addMethod also records the function names of the method's values: (*T).M-fm, and T.M-fm for a value receiver.
+func (r *durableObjectRegistry) addMethod(objectType *durableObjectType, workflowName, fqn string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := objectMethodKey{objectName: objectType.name, workflowName: workflowName}
+	if _, ok := r.methods[key]; ok {
+		return models.NewConflictingRegistrationError(objectType.name + "/" + workflowName)
+	}
+	r.methods[key] = fqn
+	typeName := objectType.typ.Elem().Name()
+	r.aliases[fqn+"-fm"] = fqn
+	r.aliases[strings.Replace(fqn, ".(*"+typeName+").", "."+typeName+".", 1)+"-fm"] = fqn
+	return nil
+}
+
+func (r *durableObjectRegistry) method(objectName, workflowName string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	fqn, ok := r.methods[objectMethodKey{objectName: objectName, workflowName: workflowName}]
+	return fqn, ok
+}
+
+func (r *durableObjectRegistry) alias(name string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	fqn, ok := r.aliases[name]
+	return fqn, ok
+}
+
+// loadWorkflowEntry also finds a durable object's method by the name of its method value.
+func (c *dbosContext) loadWorkflowEntry(fqn string) (WorkflowRegistryEntry, bool) {
+	if entry, ok := c.workflowRegistry.Load(fqn); ok {
+		return entry.(WorkflowRegistryEntry), true
+	}
+	if methodFQN, ok := c.durableObjects.alias(fqn); ok {
+		if entry, ok := c.workflowRegistry.Load(methodFQN); ok {
+			return entry.(WorkflowRegistryEntry), true
+		}
+	}
+	return WorkflowRegistryEntry{}, false
+}
+
+// checkRunObject checks WithRunObject against the workflow's object type, and returns the object's identity.
+func checkRunObject(objectType *durableObjectType, workflowName string, object durableObjectRef) (*models.EnqueueObject, error) {
+	if objectType == nil {
+		if object != nil {
+			return nil, models.NewInvalidOptionError(fmt.Sprintf("WithRunObject: workflow %s is not a durable object's method", workflowName))
+		}
+		return nil, nil
+	}
+	if object == nil {
+		return nil, models.NewInvalidOptionError(fmt.Sprintf("workflow %s is a method of durable object %s: name the object with WithRunObject", workflowName, objectType.name))
+	}
+	if reflect.TypeOf(object) != objectType.typ {
+		return nil, models.NewInvalidOptionError(fmt.Sprintf("WithRunObject: workflow %s is a method of %s, not of %T", workflowName, objectType.typ, object))
+	}
+	identity, err := identityOf(object)
+	if err != nil {
+		return nil, err
+	}
+	return &identity, nil
+}
+
 // RegisterDurableObject registers the durable object type T under name, before Launch.
 // T embeds DurableObject. Ref builds each object of T and then calls init, which may be
 // nil, to set its dependencies; an error from init is Ref's error. Register the type's
@@ -157,6 +232,60 @@ func RegisterDurableObject[T any, PT interface {
 	}
 }
 
+// RegisterObjectWorkflow registers a workflow method of a durable object type, given as
+// its method expression, before Launch. Its type is registered with RegisterDurableObject
+// first. A start runs the method on one object: pass the method value of that object and
+// WithRunObject. The workflow is recorded under the method's name, or the one
+// WithWorkflowName gives, with the object's name and ID. Panics if the type is not
+// registered, if fn is not a method expression of *T, if the method is already
+// registered, or after Launch.
+//
+// Example:
+//
+//	dbos.RegisterObjectWorkflow(ctx, (*Agent).OnMessage)
+//	agent, err := dbos.Ref[Agent](ctx, "user-42")
+//	handle, err := dbos.RunWorkflow(ctx, agent.OnMessage, "hello", dbos.WithRunObject(agent))
+func RegisterObjectWorkflow[T any, P any, R any](ctx Context, fn func(*T, Context, P) (R, error), opts ...WorkflowRegistrationOption) {
+	if ctx == nil {
+		panic("ctx cannot be nil")
+	}
+	if fn == nil {
+		panic("workflow function cannot be nil")
+	}
+	c, ok := ctx.(*dbosContext)
+	if !ok {
+		return
+	}
+	objectType, ok := c.durableObjects.ofType(reflect.TypeFor[*T]())
+	if !ok {
+		panic(fmt.Sprintf("%s is not a registered durable object type: call RegisterDurableObject before RegisterObjectWorkflow", reflect.TypeFor[T]()))
+	}
+	registrationParams := workflowRegistrationOptions{maxRetries: _DEFAULT_MAX_RECOVERY_ATTEMPTS}
+	for _, opt := range opts {
+		opt(&registrationParams)
+	}
+	if registrationParams.instance != nil {
+		panic("WithInstance cannot be used to register a durable object's method")
+	}
+	fqn := runtime.FuncForPC(reflect.ValueOf(fn).Pointer()).Name()
+	token := ".(*" + reflect.TypeFor[T]().Name() + ")."
+	if i := strings.LastIndex(fqn, token); i < 0 || strings.ContainsAny(fqn[i+len(token):], ".-") {
+		panic(fmt.Sprintf("durable object %s: %s is not a method expression of *%s, such as (*%s).Method", objectType.name, fqn, reflect.TypeFor[T](), reflect.TypeFor[T]().Name()))
+	}
+	registerWorkflow(ctx, WorkflowRegistryEntry{
+		FQN:         fqn,
+		MaxRetries:  registrationParams.maxRetries,
+		Name:        registrationParams.name,
+		autoUpgrade: registrationParams.autoUpgrade,
+		portable:    registrationParams.portable,
+		object:      objectType,
+		bindObject: func(object durableObjectRef) (typeErasedWorkflowFunc, WorkflowFunc) {
+			receiver := any(object).(*T)
+			return workflowFuncs(fqn, func(ctx Context, input P) (R, error) { return fn(receiver, ctx, input) })
+		},
+	})
+}
+
 // Ref returns the object of the durable object type T with the given ID. It reads no
 // database: it builds a new *T, sets its name and ID, and calls the type's init function,
 // every time. Refuses an unregistered type and an empty ID, and returns init's error. Two
@@ -190,4 +319,17 @@ func (c *dbosContext) Ref(_ Context, objectType reflect.Type, objectID string) (
 		return nil, models.NewInvalidOptionError("a durable object ID must be a non-empty string")
 	}
 	return registered.build(objectID)
+}
+
+// WithRunObject runs a durable object's workflow method on object, an object Ref returned,
+// as RunWorkflow's start or a Debouncer's debounce. The workflow records the object's
+// name and ID.
+//
+// Example:
+//
+//	handle, err := dbos.RunWorkflow(ctx, agent.OnMessage, "hello", dbos.WithRunObject(agent))
+func WithRunObject(object durableObjectRef) WorkflowOption {
+	return func(p *workflowOptions) {
+		p.runObject = object
+	}
 }
