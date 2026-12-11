@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"reflect"
 	"runtime"
@@ -4046,4 +4047,51 @@ func TestQueueOperationsInAWorkflow(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 5, *stored.GetGlobalConcurrency())
 	})
+}
+
+// A queued workflow can carry a timeout too large to add to its start time, as
+// another SDK may store (Java's Long.MAX_VALUE). The dequeue must still claim the
+// batch, the deadline must saturate, and reading it back must not wrap to 1970.
+func TestQueueDequeueSaturatesOverflowingTimeout(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+
+	echo := func(ctx Context, input string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return input, nil
+	}
+	RegisterWorkflow(dbosCtx, echo)
+	require.NoError(t, Launch(dbosCtx))
+	queue, err := registerWFQ(dbosCtx, "overflowing-timeout-queue", WithQueueBasePollingInterval(50*time.Millisecond))
+	require.NoError(t, err)
+
+	// Delayed, so they stay out of the queue until both rows are rewritten at once.
+	huge, err := RunWorkflow(dbosCtx, echo, "huge", WithQueue(queue), WithDelay(time.Hour))
+	require.NoError(t, err)
+	ordinary, err := RunWorkflow(dbosCtx, echo, "ordinary", WithQueue(queue), WithDelay(time.Hour))
+	require.NoError(t, err)
+
+	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	release := sysDB.RenderSQL(`UPDATE %sworkflow_status
+		SET status = $1, delay_until_epoch_ms = NULL,
+		    workflow_timeout_ms = CASE WHEN workflow_uuid = $2 THEN $4 ELSE workflow_timeout_ms END
+		WHERE workflow_uuid IN ($2, $3)`, sysDB.Dialect().SchemaPrefix(sysDB.Schema()))
+	_, err = sysDB.Pool().Exec(context.Background(), release, WorkflowStatusEnqueued, huge.GetWorkflowID(), ordinary.GetWorkflowID(), int64(math.MaxInt64))
+	require.NoError(t, err)
+
+	for want, handle := range map[string]WorkflowHandle[string]{"ordinary": ordinary, "huge": huge} {
+		result, err := handle.GetResult(WithHandleTimeout(30 * time.Second))
+		require.NoError(t, err, "workflow %s", handle.GetWorkflowID())
+		require.Equal(t, want, result)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		require.Equal(t, WorkflowStatusSuccess, status.Status, "workflow %s", handle.GetWorkflowID())
+	}
+
+	status, err := huge.GetStatus()
+	require.NoError(t, err)
+	assert.Equal(t, int64(math.MaxInt64), status.Deadline.UnixMilli(), "the deadline saturates")
+	assert.True(t, status.Deadline.After(time.Now().AddDate(1000, 0, 0)), "deadline read back as %v", status.Deadline)
+	assert.Equal(t, time.Duration(math.MaxInt64), status.Timeout, "the timeout saturates")
 }
