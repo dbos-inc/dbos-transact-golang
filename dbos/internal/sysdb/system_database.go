@@ -1751,13 +1751,13 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
     ) VALUES(`+keyValues+`$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, %s, $11, %s, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
     ON CONFLICT (`+s.keyedColumns("workflow_uuid")+`)
         DO UPDATE SET creator_xid = workflow_status.creator_xid
-        RETURNING status, name, class_name, config_name, queue_name, queue_partition_key, workflow_timeout_ms, workflow_deadline_epoch_ms, creator_xid`, s.dialect.SchemaPrefix(s.schema), nowMs, nowMs)
+        RETURNING status, name, class_name, config_name, object_name, object_id, queue_name, queue_partition_key, workflow_timeout_ms, workflow_deadline_epoch_ms, creator_xid`, s.dialect.SchemaPrefix(s.schema), nowMs, nowMs)
 
 	var result InsertWorkflowResult
 	var timeoutMSResult *int64
 	var workflowDeadlineEpochMS *int64
 	var creatorXIDReturn *string
-	var storedClassName, storedConfigName *string
+	var storedClassName, storedConfigName, storedObjectName, storedObjectID *string
 
 	// Marshal authenticated roles (slice of strings) to JSON for TEXT column
 	authenticatedRoles, err := json.Marshal(input.Status.AuthenticatedRoles)
@@ -1808,6 +1808,8 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 		&result.Name,
 		&storedClassName,
 		&storedConfigName,
+		&storedObjectName,
+		&storedObjectID,
 		&result.QueueName,
 		&result.QueuePartitionKey,
 		&timeoutMSResult,
@@ -1850,6 +1852,11 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 		if field.stored != field.provided {
 			return nil, models.NewUnexpectedWorkflowError(input.Status.ID, fmt.Sprintf("Workflow already exists with a different %s: %s, but the provided %s is: %s", field.label, field.stored, field.label, field.provided))
 		}
+	}
+	// Name and ID compared apart, so no separator in either can make two objects look alike.
+	storedObject := [2]string{derefStr(storedObjectName), derefStr(storedObjectID)}
+	if providedObject := [2]string{input.Status.ObjectName, input.Status.ObjectID}; storedObject != providedObject {
+		return nil, models.NewUnexpectedWorkflowError(input.Status.ID, fmt.Sprintf("Workflow already exists on a different durable object: %s/%s, but the provided object is: %s/%s", storedObject[0], storedObject[1], providedObject[0], providedObject[1]))
 	}
 	if storedQueue := derefStr(result.QueueName); storedQueue != input.Status.QueueName {
 		s.logger.Warn("Workflow already exists in another queue; the queue is not updated", "workflow_id", input.Status.ID, "queue_name", storedQueue, "provided_queue_name", input.Status.QueueName)
