@@ -104,3 +104,15 @@ func TestInsertWorkflowStatusRefusesObjectWhenSharded(t *testing.T) {
 	})
 	assert.ErrorContains(t, err, "A workflow on a durable object is not supported on a sharded system database")
 }
+
+func TestObjectStateRefusedWhenSharded(t *testing.T) {
+	s := &SysDB{sharded: true}
+	ctx := context.Background()
+	const refused = "Durable object state is not supported on a sharded system database"
+	_, err := s.GetObjectState(ctx, GetObjectStateDBInput{ObjectName: "Agent", ObjectID: "a"})
+	assert.ErrorContains(t, err, refused)
+	_, err = s.GetObjectStateKeys(ctx, GetObjectStateKeysDBInput{ObjectName: "Agent", ObjectID: "a"})
+	assert.ErrorContains(t, err, refused)
+	err = s.WriteObjectState(ctx, WriteObjectStateDBInput{ObjectName: "Agent", ObjectID: "a", ClearAll: true})
+	assert.ErrorContains(t, err, refused)
+}
