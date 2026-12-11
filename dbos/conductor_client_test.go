@@ -550,6 +550,13 @@ func TestConductorClientRequests(t *testing.T) {
 		assert.Equal(t, uint(2), fork.StartStep)
 		assert.Equal(t, "q", fork.QueueName)
 
+		_, err = ForkWorkflow[string](client, ForkWorkflowInput{OriginalWorkflowID: "wf", QueuePartitionKey: "k"})
+		require.NoError(t, err, "a key alone overrides the original's key")
+		_, request = fake.last()
+		fork = request.([]any)[0].(ForkWorkflowInput)
+		assert.Equal(t, "", fork.QueueName)
+		assert.Equal(t, "k", fork.QueuePartitionKey)
+
 		_, err = ForkWorkflow[string](client, ForkWorkflowInput{OriginalWorkflowID: "wf", Timeout: time.Second})
 		assert.True(t, isConductorRefusal(err), "got %v", err)
 		_, err = ForkWorkflow[string](client, ForkWorkflowInput{OriginalWorkflowID: "wf", ReplacementChildren: map[string]string{"a": "b"}})

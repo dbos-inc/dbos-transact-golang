@@ -6442,8 +6442,8 @@ type ForkWorkflowSpec struct {
 type ForkWorkflowsInput struct {
 	Workflows           []ForkWorkflowSpec // Required: The workflows to fork
 	ApplicationVersion  string             // Optional: Application version for the forked workflows (inherits from originals if empty)
-	QueueName           string             // Optional: Queue to enqueue the forked workflows on (defaults to the internal queue)
-	QueuePartitionKey   string             // Optional: Partition key when enqueueing the forked workflows onto a partitioned queue
+	QueueName           string             // Optional: Queue to enqueue the forked workflows on (each inherits its original's, else the internal queue)
+	QueuePartitionKey   string             // Optional: Partition key to enqueue the forked workflows under (each inherits its original's)
 	Timeout             time.Duration      // Optional: Maximum execution time for each forked workflow
 	ReplacementChildren map[string]string  // Optional: maps original child workflow IDs to replacement IDs
 }
@@ -6486,9 +6486,6 @@ func (c *dbosContext) ForkWorkflows(_ Client, input ForkWorkflowsInput) ([]Workf
 	}
 	if len(input.Workflows) == 0 {
 		return nil, models.NewInvalidOptionError("at least one workflow to fork is required")
-	}
-	if input.QueuePartitionKey != "" && input.QueueName == "" {
-		return nil, models.NewInvalidOptionError("queue partition key requires a queue name")
 	}
 	if input.Timeout < 0 {
 		return nil, models.NewInvalidOptionError("fork timeout cannot be negative")
@@ -6572,6 +6569,9 @@ func (c *dbosContext) ForkWorkflows(_ Client, input ForkWorkflowsInput) ([]Workf
 // If StartStep > 0, the forked workflow will reuse the operation outputs from steps 0 to StartStep-1
 // copied from the original workflow.
 //
+// The fork goes on its original's queue (the internal queue if it has none) under its original's
+// partition key and priority, unless the input names another queue or partition key.
+//
 // Parameters:
 //   - ctx: DBOS context for the operation
 //   - input: Configuration parameters for the forked workflow
@@ -6600,7 +6600,7 @@ func (c *dbosContext) ForkWorkflows(_ Client, input ForkWorkflowsInput) ([]Workf
 //	    log.Fatal(err)
 //	}
 //
-//	// Fork onto a named queue instead of the internal queue.
+//	// Fork onto a named queue instead of the original's.
 //	handle, err := dbos.ForkWorkflow[MyResultType](ctx, dbos.ForkWorkflowInput{
 //	    OriginalWorkflowID: "original-workflow-id",
 //	    QueueName:          "priority",
@@ -6634,6 +6634,9 @@ func ForkWorkflow[R any](ctx Client, input ForkWorkflowInput) (WorkflowHandle[R]
 // Each forked workflow gets a new UUID (unless a custom ForkedWorkflowID is
 // provided) and executes from its specified StartStep, reusing the operation
 // outputs of steps 0 to StartStep-1 copied from the original workflow.
+//
+// Each fork goes on its own original's queue (the internal queue if it has none) under its
+// original's partition key and priority, unless the input names another queue or partition key.
 //
 // The returned handles are in the same order as input.Workflows.
 //

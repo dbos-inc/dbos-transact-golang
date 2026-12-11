@@ -481,8 +481,6 @@ func (c *dbosContext) forkThroughConductor(input ForkWorkflowInput) (WorkflowHan
 		return nil, conductorRefusal("ForkWorkflowInput.Timeout")
 	case input.OriginalWorkflowID == "":
 		return nil, models.NewInvalidOptionError("original workflow ID cannot be empty")
-	case input.QueuePartitionKey != "" && input.QueueName == "":
-		return nil, models.NewInvalidOptionError("queue partition key requires a queue name")
 	case input.StartStep > uint(math.MaxInt):
 		return nil, models.NewInvalidOptionError(fmt.Sprintf("start step too large: %d", input.StartStep))
 	}
