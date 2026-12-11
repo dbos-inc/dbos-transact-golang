@@ -1641,6 +1641,53 @@ func TestListWorkflows(t *testing.T) {
 			assert.Equal(t, want, literal[0].ID)
 		}
 	})
+
+	t.Run("ListWorkflowsByObject", func(t *testing.T) {
+		// Nothing serves this queue: the rows stay ENQUEUED.
+		const objectQueue = "list-object-queue"
+		enqueue := func(objectName, objectID string) string {
+			handle, err := Enqueue[string](client, objectQueue, "Inbox.receive", "hi", WithEnqueueObject(objectName, objectID))
+			require.NoError(t, err)
+			return handle.GetWorkflowID()
+		}
+		inboxI1, inboxI2, outboxI1 := enqueue("Inbox", "i1"), enqueue("Inbox", "i2"), enqueue("Outbox", "i1")
+		idsOf := func(listed []WorkflowStatus) []string {
+			ids := make([]string, len(listed))
+			for i, wf := range listed {
+				ids[i] = wf.ID
+			}
+			return ids
+		}
+		for _, lister := range []Client{serverCtx, client} {
+			for _, tc := range []struct {
+				name string
+				opts []ListWorkflowsOption
+				want []string
+			}{
+				{"name and ID", []ListWorkflowsOption{WithFilterObjectName("Inbox"), WithFilterObjectID("i1")}, []string{inboxI1}},
+				{"name", []ListWorkflowsOption{WithFilterObjectName("Inbox")}, []string{inboxI1, inboxI2}},
+				{"an ID alone matches every type", []ListWorkflowsOption{WithFilterObjectID("i1")}, []string{inboxI1, outboxI1}},
+				{"names", []ListWorkflowsOption{WithFilterObjectName("Inbox", "Outbox")}, []string{inboxI1, inboxI2, outboxI1}},
+				{"IDs", []ListWorkflowsOption{WithFilterObjectID("i1", "i2")}, []string{inboxI1, inboxI2, outboxI1}},
+				{"an empty name list filters nothing", []ListWorkflowsOption{WithFilterObjectName(), WithFilterObjectID("i1")}, []string{inboxI1, outboxI1}},
+				{"an empty ID list filters nothing", []ListWorkflowsOption{WithFilterObjectName("Inbox"), WithFilterObjectID()}, []string{inboxI1, inboxI2}},
+				{"queued", []ListWorkflowsOption{WithFilterQueuesOnly(), WithFilterObjectName("Inbox"), WithFilterObjectID("i2")}, []string{inboxI2}},
+				{"no match", []ListWorkflowsOption{WithFilterObjectID("i3")}, []string{}},
+			} {
+				listed, err := ListWorkflows(lister, tc.opts...)
+				require.NoError(t, err, tc.name)
+				assert.ElementsMatch(t, tc.want, idsOf(listed), tc.name)
+			}
+			byID, err := ListWorkflows(lister, WithFilterObjectID("i1"), WithFilterLoadInput(false), WithFilterLoadOutput(false))
+			require.NoError(t, err)
+			objects := make(map[string]string, len(byID))
+			for _, wf := range byID {
+				objects[wf.ID] = wf.ObjectName + "/" + wf.ObjectID
+			}
+			assert.Equal(t, map[string]string{inboxI1: "Inbox/i1", outboxI1: "Outbox/i1"}, objects)
+		}
+		require.NoError(t, CancelWorkflows(client, []string{inboxI1, inboxI2, outboxI1}))
+	})
 	// Verify all queue entries are cleaned up
 	require.True(t, queueEntriesAreCleanedUp(serverCtx), "expected queue entries to be cleaned up after list workflows tests")
 }

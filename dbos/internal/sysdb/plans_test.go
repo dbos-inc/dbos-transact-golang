@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -340,5 +342,118 @@ func TestResultWaiterWakeProbesThePrimaryKey(t *testing.T) {
 				t.Fatalf("the %s plan of the wake reads %v, want only workflow_status_pkey", name, scans)
 			}
 		}
+	}
+}
+
+// TestListingByObjectIDUsesItsIndex checks that, with seq and bitmap scans off, listing
+// workflows by object ID reads idx_workflow_status_object_id.
+func TestListingByObjectIDUsesItsIndex(t *testing.T) {
+	if os.Getenv("DBOS_TEST_BACKEND") == "sqlite" {
+		t.Skip("Postgres plan test")
+	}
+	const schema = "dbos_object_id_plan_test"
+	ctx := context.Background()
+	pool := planTestPool(t)
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if IsCockroachDB(conn.Conn()) {
+		t.Skip("skipping on CockroachDB: the Postgres plan nodes this asserts on are not available")
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %q CASCADE`, schema)); err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %q CASCADE`, schema)) //nolint:errcheck
+	if err := RunMigrations(ctx, pool, schema, false, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`INSERT INTO %q.workflow_status (workflow_uuid, status, name, created_at, updated_at, priority, application_name, object_name, object_id)
+		SELECT 'obj-' || i, 'SUCCESS', 'Inbox.receive', i, i, 0, 'app',
+		       CASE WHEN i %% 2 = 1 THEN 'Inbox' END, CASE WHEN i %% 2 = 1 THEN 'id-' || i END
+		FROM generate_series(0, 1999) AS i`, schema)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`ANALYZE %q.workflow_status`, schema)); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &SysDB{pool: NewPgxPool(pool), dialect: PostgresDialect{}, schema: schema, appName: "app"}
+	query, args, err := s.listWorkflowsQuery(ListWorkflowsDBInput{ObjectID: []string{"id-1"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	for _, setting := range []string{"SET LOCAL enable_seqscan = off", "SET LOCAL enable_bitmapscan = off"} {
+		if _, err := tx.Exec(ctx, setting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var plans []struct{ Plan planNode }
+	if err := tx.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+query, args...).Scan(&plans); err != nil {
+		t.Fatal(err)
+	}
+	var indexes []string
+	for _, node := range plans[0].Plan.nodes() {
+		if node.IndexName != "" {
+			indexes = append(indexes, node.IndexName)
+		}
+	}
+	if !slices.Contains(indexes, "idx_workflow_status_object_id") {
+		t.Fatalf("listing by object ID reads %v, want idx_workflow_status_object_id", indexes)
+	}
+}
+
+// TestListingByObjectIDUsesItsIndexSqlite checks the same on SQLite's plan.
+func TestListingByObjectIDUsesItsIndexSqlite(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "plan.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := RunSqliteMigrations(ctx, db, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1999)
+		INSERT INTO workflow_status (workflow_uuid, status, name, created_at, updated_at, priority, application_name, object_name, object_id)
+		SELECT 'obj-' || i, 'SUCCESS', 'Inbox.receive', i, i, 0, 'app',
+		       CASE WHEN i % 2 = 1 THEN 'Inbox' END, CASE WHEN i % 2 = 1 THEN 'id-' || i END
+		FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &SysDB{pool: NewSQLPool(db), dialect: SqliteDialect{}, appName: "app"}
+	query, args, err := s.listWorkflowsQuery(ListWorkflowsDBInput{ObjectID: []string{"id-1"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(details, func(d string) bool { return strings.Contains(d, "idx_workflow_status_object_id") }) {
+		t.Fatalf("listing by object ID plans %v, want idx_workflow_status_object_id", details)
 	}
 }

@@ -6922,6 +6922,22 @@ func WithFilterParentShardKeys(shardKeys ...string) ListWorkflowsOption {
 	}
 }
 
+// WithFilterObjectName lists workflows run on durable objects of these types.
+// With no names it filters nothing.
+func WithFilterObjectName(objectName ...string) ListWorkflowsOption {
+	return func(p *models.ListWorkflowsInput) {
+		p.ObjectName = objectName
+	}
+}
+
+// WithFilterObjectID lists workflows run on durable objects with these IDs, of any
+// type unless WithFilterObjectName also applies. With no IDs it filters nothing.
+func WithFilterObjectID(objectID ...string) ListWorkflowsOption {
+	return func(p *models.ListWorkflowsInput) {
+		p.ObjectID = objectID
+	}
+}
+
 // WithFilterApplicationName lists workflows owned by these applications (plus
 // unclaimed ones). By default only this handle's own application's workflows
 // are listed.
@@ -6988,6 +7004,8 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 		IsDebounced:        params.IsDebounced,
 		ShardKeys:          params.ShardKeys,
 		ParentShardKeys:    params.ParentShardKeys,
+		ObjectName:         params.ObjectName,
+		ObjectID:           params.ObjectID,
 	}
 
 	decodeInput := params.LoadInput && !params.SkipSerialization
