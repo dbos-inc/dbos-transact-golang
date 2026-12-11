@@ -27,7 +27,11 @@ import (
 // workflow is registered — allowing schedules to be managed for workflows
 // owned by any process or language. From a Context, Workflow can be set
 // instead to reference a registered Go workflow function directly; when set,
-// it takes precedence over WorkflowName.
+// it takes precedence over WorkflowName. A durable object's workflow method
+// runs on the object that ObjectName and ObjectID name. From a Context, give
+// Workflow its method expression, such as (*Ticker).Tick: a method value, such
+// as ticker.Tick, is refused. From a Client, give WorkflowName its registered
+// name. A sharded system database refuses a schedule on a durable object.
 type ScheduleSpec struct {
 	ScheduleName      string // Required: unique name of the schedule
 	Schedule          string // Required: cron expression driving the schedule
