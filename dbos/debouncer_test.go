@@ -596,6 +596,166 @@ func TestDebouncerConfiguredInstance(t *testing.T) {
 	assert.Equal(t, "email: hi", result, "debounced workflow should run on the email instance")
 }
 
+// objectDebouncer debounces a durable object's method from a workflow, in TestDebouncerDurableObject.
+var objectDebouncer *Debouncer[string, string]
+
+func debounceObjectFromWorkflow(ctx Context, text string) (string, error) {
+	agent, err := Ref[testAgent](ctx, "r")
+	if err != nil {
+		return "", err
+	}
+	handle, err := objectDebouncer.Debounce(ctx, "k", 200*time.Millisecond, text, WithRunObject(agent))
+	if err != nil {
+		return "", err
+	}
+	return handle.GetWorkflowID(), nil
+}
+
+// TestDebouncerDurableObject verifies a debounce of a durable object's method is scoped by
+// the object, under the deduplication ID form shared across SDKs, and runs on the object.
+func TestDebouncerDurableObject(t *testing.T) {
+	assert.Equal(t, `wf-[null,null,"Agent","x\n","k\"é<&> "]`,
+		debounceObjectDeduplicationID("wf", models.EnqueueObject{Name: "Agent", ID: "x\n"}, "k\"é<&> "))
+	assert.Equal(t, `wf-[null,null,"A","\\u2028","\b\f\r\t\u0001"]`,
+		debounceObjectDeduplicationID("wf", models.EnqueueObject{Name: "A", ID: `\u2028`}, "\b\f\r\t\x01"))
+
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
+	RegisterDurableObject(dbosCtx, "Agent", func(a *testAgent) error {
+		a.builtFor = a.ObjectID()
+		return nil
+	})
+	RegisterObjectWorkflow(dbosCtx, (*testAgent).OnMessage)
+	RegisterWorkflow(dbosCtx, debounceTestWorkflow)
+	RegisterWorkflow(dbosCtx, debounceObjectFromWorkflow)
+	var err error
+	objectDebouncer, err = NewDebouncer(dbosCtx, (&testAgent{}).OnMessage)
+	require.NoError(t, err, "a debouncer takes the method value of any object of the type")
+	plainDebouncer, err := NewDebouncer(dbosCtx, debounceTestWorkflow)
+	require.NoError(t, err)
+	require.NoError(t, Launch(dbosCtx))
+
+	a, err := Ref[testAgent](dbosCtx, "a")
+	require.NoError(t, err)
+	b, err := Ref[testAgent](dbosCtx, "b")
+	require.NoError(t, err)
+	onMessage := funcName((*testAgent).OnMessage)
+	assert.Equal(t, onMessage, objectDebouncer.WorkflowFQN, "the debouncer names the method's registry key")
+
+	// Two objects debouncing one method under one key debounce apart; one object's calls coalesce.
+	a1, err := objectDebouncer.Debounce(dbosCtx, "k", 2*time.Second, "1", WithRunObject(a))
+	require.NoError(t, err)
+	status, err := a1.GetStatus()
+	require.NoError(t, err)
+	assert.Equal(t, onMessage+`-[null,null,"Agent","a","k"]`, status.DeduplicationID)
+	assert.Equal(t, "Agent/a", status.ObjectName+"/"+status.ObjectID)
+	a2, err := objectDebouncer.Debounce(dbosCtx, "k", 200*time.Millisecond, "2", WithRunObject(a))
+	require.NoError(t, err)
+	b1, err := objectDebouncer.Debounce(dbosCtx, "k", 200*time.Millisecond, "3", WithRunObject(b))
+	require.NoError(t, err)
+	assert.Equal(t, a1.GetWorkflowID(), a2.GetWorkflowID())
+	assert.NotEqual(t, a1.GetWorkflowID(), b1.GetWorkflowID())
+	for handle, want := range map[WorkflowHandle[string]]string{a2: "a:2/a", b1: "b:3/b"} {
+		result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, want, result)
+	}
+
+	// A client debouncer names the object by its name and ID.
+	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: backendDatabaseURL(t)})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+	clientDebouncer := NewDebouncerClient[string, string](onMessage, client)
+	c1, err := clientDebouncer.Debounce("kc", 2*time.Second, "4", WithDebounceObject("Agent", "c"))
+	require.NoError(t, err)
+	c2, err := clientDebouncer.Debounce("kc", 200*time.Millisecond, "5", WithDebounceObject("Agent", "c"))
+	require.NoError(t, err)
+	assert.Equal(t, c1.GetWorkflowID(), c2.GetWorkflowID())
+	result, err := c2.GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	assert.Equal(t, "c:5/c", result)
+
+	// A debounce with no object, under a key spelled like an object's identity, does not extend that object's workflow.
+	x, err := Ref[testAgent](dbosCtx, "x")
+	require.NoError(t, err)
+	x1, err := objectDebouncer.Debounce(dbosCtx, "kx", 2*time.Second, "6", WithRunObject(x))
+	require.NoError(t, err)
+	_, err = clientDebouncer.Debounce(`[null,null,"Agent","x","kx"]`, 200*time.Millisecond, "7")
+	require.ErrorIs(t, err, ErrQueueDeduplicated)
+	result, err = x1.GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	assert.Equal(t, "x:6/x", result, "the object's workflow keeps its input")
+
+	// A replay of a workflow that debounced returns its recorded debounce.
+	parent, err := RunWorkflow(dbosCtx, debounceObjectFromWorkflow, "r1")
+	require.NoError(t, err)
+	debouncedID, err := parent.GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	markWorkflowPending(t, dbosCtx, parent.GetWorkflowID(), "dead-executor")
+	recovered, err := RecoverWorkflows[string](dbosCtx, []string{"dead-executor"})
+	require.NoError(t, err)
+	require.Len(t, recovered, 1)
+	replayedID, err := recovered[0].GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	assert.Equal(t, debouncedID, replayedID)
+	debounced, err := RetrieveWorkflow[string](dbosCtx, debouncedID)
+	require.NoError(t, err)
+	result, err = debounced.GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	assert.Equal(t, "r:r1/r", result)
+
+	configClient := NewDebouncerClient[string, string](onMessage, client, WithDebouncerConfigName("cfg"))
+	// A client debouncer on the application's own context checks the workflow against its registry.
+	appClientDebouncer := NewDebouncerClient[string, string](onMessage, dbosCtx)
+	appPlainDebouncer := NewDebouncerClient[string, string](funcName(debounceTestWorkflow), dbosCtx)
+	for _, refused := range []struct {
+		name     string
+		debounce func() error
+		msg      string
+	}{
+		{"an object's method without its object", func() error {
+			_, err := objectDebouncer.Debounce(dbosCtx, "k", time.Second, "x")
+			return err
+		}, "is a method of durable object Agent: name the object with WithRunObject"},
+		{"an object built by hand", func() error {
+			_, err := objectDebouncer.Debounce(dbosCtx, "k", time.Second, "x", WithRunObject(&testAgent{}))
+			return err
+		}, "has no durable object name or ID"},
+		{"the client's option on a debouncer", func() error {
+			_, err := objectDebouncer.Debounce(dbosCtx, "k", time.Second, "x", WithDebounceObject("Agent", "a"))
+			return err
+		}, "WithDebounceObject names the object on a DebouncerClient"},
+		{"the debouncer's option on a client debouncer", func() error {
+			_, err := clientDebouncer.Debounce("k", time.Second, "x", WithRunObject(a))
+			return err
+		}, "WithRunObject names the object on a Debouncer"},
+		{"an object's method without its object, on the application's context", func() error {
+			_, err := appClientDebouncer.Debounce("k", time.Second, "x")
+			return err
+		}, "is a method of durable object Agent: name the object with WithDebounceObject"},
+		{"a registered type without the method, on the application's context", func() error {
+			_, err := appPlainDebouncer.Debounce("k", time.Second, "x", WithDebounceObject("Agent", "a"))
+			return err
+		}, "is not a method of durable object Agent"},
+		{"an object on a plain workflow", func() error {
+			_, err := plainDebouncer.Debounce(dbosCtx, "k", time.Second, "x", WithRunObject(a))
+			return err
+		}, "is not a durable object's method"},
+		{"an empty object ID", func() error {
+			_, err := clientDebouncer.Debounce("k", time.Second, "x", WithDebounceObject("Agent", ""))
+			return err
+		}, "the object name and ID cannot be empty"},
+		{"an object with a config name", func() error {
+			_, err := configClient.Debounce("k", time.Second, "x", WithDebounceObject("Agent", "c"))
+			return err
+		}, "cannot be combined with a class name or a config name"},
+	} {
+		err := refused.debounce()
+		require.ErrorIs(t, err, ErrInvalidOption, refused.name)
+		assert.Contains(t, err.Error(), refused.msg, refused.name)
+	}
+}
+
 // TestClassifyBounce covers the four bounce classifications, including the
 // transient-race retry that is impractical to reproduce end-to-end.
 func TestClassifyBounce(t *testing.T) {

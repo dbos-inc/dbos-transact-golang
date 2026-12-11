@@ -1239,6 +1239,7 @@ type workflowOptions struct {
 	isPortableWorkflow  bool
 	runInstance         ConfiguredInstance
 	runObject           durableObjectRef      // WithRunObject
+	debounceObject      *models.EnqueueObject // WithDebounceObject
 	ShardKey            *string
 	err                 error // invalid option usage, surfaced when options are parsed
 }
@@ -1572,6 +1573,9 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 		params.WorkflowName = registeredWorkflow.Name
 	} else {
 		params.WorkflowName = registeredWorkflow.FQN
+	}
+	if params.debounceObject != nil {
+		return nil, models.NewInvalidOptionError("WithDebounceObject applies to a debounce: start a durable object's method with WithRunObject")
 	}
 	object, err := checkRunObject(registeredWorkflow.object, params.WorkflowName, params.runObject)
 	if err != nil {
@@ -2603,7 +2607,7 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		return nil, models.NewInvalidOptionError("a deduplication policy requires a deduplication ID")
 	}
 
-	if err := validateEnqueueObject(params); err != nil {
+	if err := validateEnqueueObject("WithEnqueueObject", params.Object, params.ClassName != "" || params.ConfigName != nil); err != nil {
 		return nil, err
 	}
 	if params.ApplicationName == "" || params.ApplicationName == c.ownerAppName() {
@@ -2863,16 +2867,16 @@ func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, 
 	return newWorkflowPollingHandle[any](c, enqueuedID, shardKey), nil
 }
 
-// validateEnqueueObject checks WithEnqueueObject: a name and an ID, both non-empty, and no class or config name.
-func validateEnqueueObject(params *models.EnqueueOptions) error {
-	if params.Object == nil {
+// validateEnqueueObject checks the object an option names: a name and an ID, both non-empty, and no class or config name.
+func validateEnqueueObject(option string, object *models.EnqueueObject, classOrConfig bool) error {
+	if object == nil {
 		return nil
 	}
-	if params.Object.Name == "" || params.Object.ID == "" {
-		return models.NewInvalidOptionError("WithEnqueueObject: the object name and ID cannot be empty")
+	if object.Name == "" || object.ID == "" {
+		return models.NewInvalidOptionError(option + ": the object name and ID cannot be empty")
 	}
-	if params.ClassName != "" || params.ConfigName != nil {
-		return models.NewInvalidOptionError("WithEnqueueObject cannot be combined with WithEnqueueClassName or WithEnqueueConfigName")
+	if classOrConfig {
+		return models.NewInvalidOptionError(option + " cannot be combined with a class name or a config name")
 	}
 	return nil
 }

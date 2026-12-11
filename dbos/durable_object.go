@@ -388,3 +388,52 @@ func WithRunObject(object durableObjectRef) WorkflowOption {
 		p.runObject = object
 	}
 }
+
+// WithDebounceObject names the durable object a debounce runs the workflow method on, by
+// its type's name and its ID, for a DebouncerClient, which has no object to pass.
+//
+// Example:
+//
+//	handle, err := debouncer.Debounce("key", time.Second, "hello", dbos.WithDebounceObject("Agent", "user-42"))
+func WithDebounceObject(objectName, objectID string) WorkflowOption {
+	return func(p *workflowOptions) {
+		p.debounceObject = &models.EnqueueObject{Name: objectName, ID: objectID}
+	}
+}
+
+// debounceObjectDeduplicationID is the shared form: the workflow name, a dash, and [queue_partition_key, config_name, object_name, object_id, key] in compact JSON.
+func debounceObjectDeduplicationID(workflowName string, object models.EnqueueObject, key string) string {
+	return workflowName + "-[null,null," + jsonString(object.Name) + "," + jsonString(object.ID) + "," + jsonString(key) + "]"
+}
+
+// jsonString encodes s as JSON.stringify does: no HTML escapes, and U+2028 and U+2029 as they are.
+func jsonString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}

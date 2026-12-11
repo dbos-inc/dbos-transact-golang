@@ -534,8 +534,8 @@ func TestClientEnqueue(t *testing.T) {
 			}{
 				{[]EnqueueOption{WithEnqueueObject("Inbox", "")}, "the object name and ID cannot be empty"},
 				{[]EnqueueOption{WithEnqueueObject("", "i1")}, "the object name and ID cannot be empty"},
-				{[]EnqueueOption{WithEnqueueObject("Inbox", "i1"), WithEnqueueClassName("Inbox")}, "cannot be combined with WithEnqueueClassName or WithEnqueueConfigName"},
-				{[]EnqueueOption{WithEnqueueObject("Inbox", "i1"), WithEnqueueConfigName("")}, "cannot be combined with WithEnqueueClassName or WithEnqueueConfigName"},
+				{[]EnqueueOption{WithEnqueueObject("Inbox", "i1"), WithEnqueueClassName("Inbox")}, "WithEnqueueObject cannot be combined with a class name or a config name"},
+				{[]EnqueueOption{WithEnqueueObject("Inbox", "i1"), WithEnqueueConfigName("")}, "WithEnqueueObject cannot be combined with a class name or a config name"},
 			} {
 				_, err := Enqueue[string](enqueuer, objectQueue, "Inbox.receive", "refused", refused.opts...)
 				require.ErrorIs(t, err, ErrInvalidOption)

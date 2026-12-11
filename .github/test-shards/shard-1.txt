@@ -25,6 +25,7 @@ TestDatabaseBackedQueues
 TestDebounceDeadlineCapsBounce
 TestDebounceKeyConflicts
 TestDebouncerClient
+TestDebouncerDurableObject
 TestDirectRunPortableWorkflow
 TestDurableObjectQueues
 TestEnablePatchingIsDeprecated
