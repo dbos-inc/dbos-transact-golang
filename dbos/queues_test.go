@@ -4091,7 +4091,13 @@ func TestQueueDequeueSaturatesOverflowingTimeout(t *testing.T) {
 
 	status, err := huge.GetStatus()
 	require.NoError(t, err)
-	assert.Equal(t, int64(math.MaxInt64), status.Deadline.UnixMilli(), "the deadline saturates")
+	var storedDeadline int64
+	stored := sysDB.RenderSQL(`SELECT workflow_deadline_epoch_ms FROM %sworkflow_status WHERE workflow_uuid = $1`, sysDB.Dialect().SchemaPrefix(sysDB.Schema()))
+	require.NoError(t, sysDB.Pool().QueryRow(context.Background(), stored, huge.GetWorkflowID()).Scan(&storedDeadline))
+	assert.Equal(t, int64(math.MaxInt64), storedDeadline, "the deadline saturates")
 	assert.True(t, status.Deadline.After(time.Now().AddDate(1000, 0, 0)), "deadline read back as %v", status.Deadline)
+	// A status is encoded as a step output when read inside a workflow, and JSON takes no year past 9999.
+	_, err = json.Marshal(status)
+	require.NoError(t, err, "deadline read back as %v", status.Deadline)
 	assert.Equal(t, time.Duration(math.MaxInt64), status.Timeout, "the timeout saturates")
 }

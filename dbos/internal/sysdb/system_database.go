@@ -1104,6 +1104,14 @@ func msToDuration(ms int64) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
+// maxTimeMs is the start of year 9999 UTC: a later time fails Time.MarshalJSON in some time zone.
+var maxTimeMs = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+
+// msToTime converts stored epoch milliseconds to a Time, clamped at maxTimeMs.
+func msToTime(ms int64) time.Time {
+	return time.UnixMilli(min(ms, maxTimeMs))
+}
+
 const DefaultIdleTransactionTimeout = time.Minute
 
 const MaxIdleTransactionTimeout = time.Duration(math.MaxInt32) * time.Millisecond
@@ -1811,7 +1819,7 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 
 	// Convert deadline milliseconds to time.Time
 	if workflowDeadlineEpochMS != nil {
-		result.WorkflowDeadline = time.UnixMilli(*workflowDeadlineEpochMS)
+		result.WorkflowDeadline = msToTime(*workflowDeadlineEpochMS)
 	}
 
 	return &result, nil
@@ -2239,7 +2247,7 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 
 		// Convert deadline milliseconds to time.Time
 		if deadlineMs != nil {
-			wf.Deadline = time.UnixMilli(*deadlineMs)
+			wf.Deadline = msToTime(*deadlineMs)
 		}
 
 		// Convert started at milliseconds to time.Time
