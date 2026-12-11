@@ -110,6 +110,13 @@ func (r *durableObjectRegistry) ofType(typ reflect.Type) (*durableObjectType, bo
 	return objectType, ok
 }
 
+func (r *durableObjectRegistry) named(name string) (*durableObjectType, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	objectType, ok := r.byName[name]
+	return objectType, ok
+}
+
 // addMethod also records the function names of the method's values: (*T).M-fm, and T.M-fm for a value receiver.
 func (r *durableObjectRegistry) addMethod(objectType *durableObjectType, workflowName, fqn string) error {
 	r.mu.Lock()
@@ -130,6 +137,18 @@ func (r *durableObjectRegistry) method(objectName, workflowName string) (string,
 	defer r.mu.RUnlock()
 	fqn, ok := r.methods[objectMethodKey{objectName: objectName, workflowName: workflowName}]
 	return fqn, ok
+}
+
+// methodOf returns an object type that has a method recorded under workflowName.
+func (r *durableObjectRegistry) methodOf(workflowName string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for key := range r.methods {
+		if key.workflowName == workflowName {
+			return key.objectName, true
+		}
+	}
+	return "", false
 }
 
 func (r *durableObjectRegistry) alias(name string) (string, bool) {
@@ -184,6 +203,29 @@ func checkRunObject(objectType *durableObjectType, workflowName string, object d
 		return nil, err
 	}
 	return &identity, nil
+}
+
+// checkObjectMethod refuses, where this process registered the workflow, an object's method named without its object and an object whose type has no such method.
+func (c *dbosContext) checkObjectMethod(option, workflowName, configName string, object *models.EnqueueObject) error {
+	if object != nil {
+		if _, ok := c.durableObjects.named(object.Name); ok {
+			if _, ok := c.durableObjects.method(object.Name, workflowName); !ok {
+				return models.NewInvalidOptionError(fmt.Sprintf("%s: workflow %s is not a method of durable object %s", option, workflowName, object.Name))
+			}
+		}
+		return nil
+	}
+	lookupName := workflowName
+	if configName != "" {
+		lookupName = instanceQualifiedName(workflowName, configName)
+	}
+	if _, ok := c.workflowCustomNametoFQN.Load(lookupName); ok {
+		return nil
+	}
+	if objectName, ok := c.durableObjects.methodOf(workflowName); ok {
+		return models.NewInvalidOptionError(fmt.Sprintf("workflow %s is a method of durable object %s: name the object with %s", workflowName, objectName, option))
+	}
+	return nil
 }
 
 // RegisterDurableObject registers the durable object type T under name, before Launch.
