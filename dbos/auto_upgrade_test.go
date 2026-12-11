@@ -264,7 +264,7 @@ func TestAutoUpgradeWiring(t *testing.T) {
 		RegisterWorkflow(ctx, inherits, WithWorkflowName("inherits"))
 		// A workflow without a custom name is recorded under its function name.
 		RegisterWorkflow(ctx, noop)
-		noopName, err := c.resolveWorkflowName(noop)
+		noopName, err := c.lookupWorkflowName(noop)
 		require.NoError(t, err)
 
 		// The config is off, so only the explicit opt-in enrolls.

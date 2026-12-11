@@ -1056,15 +1056,6 @@ func workflowFuncs[P any, R any](fqn string, fn Workflow[P, R]) (typeErasedWorkf
 	return typedErasedWorkflow, registeredWorkflow
 }
 
-// resolveWorkflowName returns either the FQN or the custom name of a function, if present in the workflow registry
-func (c *dbosContext) resolveWorkflowName(workflowFn any) (string, error) {
-	name, err := c.lookupWorkflowName(workflowFn)
-	if err != nil && workflowFn != nil {
-		return "", fmt.Errorf("%w (note: configured instances are not supported with scheduled workflows)", err)
-	}
-	return name, err
-}
-
 // lookupWorkflowName returns the registered name of a workflow function, which is not
 // a configured instance's method.
 func (c *dbosContext) lookupWorkflowName(workflowFn any) (string, error) {
@@ -7656,36 +7647,74 @@ func ListenedQueues(ctx Context) []string {
 /*******************************/
 
 // validateScheduledWorkflowFn ensures fn has signature
-// func(Context, ScheduledWorkflowInput) (any, error). Used by
+// func(Context, ScheduledWorkflowInput) (any, error), or, for a durable object's
+// method expression, func(*T, Context, ScheduledWorkflowInput) (R, error). Used by
 // ApplySchedules where each entry's WorkflowFn is type-erased.
 func validateScheduledWorkflowFn(fn any) error {
 	t := reflect.TypeOf(fn)
 	if t == nil || t.Kind() != reflect.Func {
 		return errors.New("workflow function must be a function")
 	}
-	if t.NumIn() < 2 {
+	input := 1
+	if t.NumIn() > 0 && t.In(0) != reflect.TypeFor[Context]() {
+		input = 2 // A method expression takes its object first
+	}
+	if t.NumIn() <= input {
 		return errors.New("workflow function must accept (Context, ScheduledWorkflowInput)")
 	}
-	if t.In(1) != reflect.TypeFor[ScheduledWorkflowInput]() {
-		return fmt.Errorf("scheduled workflow function must accept a ScheduledWorkflowInput as input, got %v", t.In(1))
+	if t.In(input) != reflect.TypeFor[ScheduledWorkflowInput]() {
+		return fmt.Errorf("scheduled workflow function must accept a ScheduledWorkflowInput as input, got %v", t.In(input))
 	}
 	return nil
 }
 
 // resolveScheduleWorkflowName returns the workflow name targeted by a
-// ScheduleSpec. When spec.Workflow is set it takes precedence: the function
-// must be registered on this context and its registered name is returned.
+// ScheduleSpec, and checks the durable object it names. When spec.Workflow is
+// set it takes precedence: the function must be registered on this context and
+// its registered name is returned.
 func (c *dbosContext) resolveScheduleWorkflowName(spec ScheduleSpec) (string, error) {
-	if spec.Workflow != nil {
-		if err := validateScheduledWorkflowFn(spec.Workflow); err != nil {
-			return "", err
+	const option = "ScheduleSpec.ObjectName and ScheduleSpec.ObjectID"
+	var object *models.EnqueueObject
+	if spec.ObjectName != "" || spec.ObjectID != "" {
+		object = &models.EnqueueObject{Name: spec.ObjectName, ID: spec.ObjectID}
+	}
+	if err := validateEnqueueObject(option, object, spec.WorkflowClassName != ""); err != nil {
+		return "", err
+	}
+	if spec.Workflow == nil {
+		if spec.WorkflowName == "" {
+			return "", models.NewInvalidOptionError("one of workflow_name or workflow is required")
 		}
-		return c.resolveWorkflowName(spec.Workflow)
+		if spec.ApplicationName == "" || spec.ApplicationName == c.ownerAppName() {
+			if err := c.checkObjectMethod(option, spec.WorkflowName, "", object); err != nil {
+				return "", err
+			}
+		}
+		return spec.WorkflowName, nil
 	}
-	if spec.WorkflowName == "" {
-		return "", models.NewInvalidOptionError("one of workflow_name or workflow is required")
+
+	if err := validateScheduledWorkflowFn(spec.Workflow); err != nil {
+		return "", err
 	}
-	return spec.WorkflowName, nil
+	entry, err := c.lookupWorkflowEntry(spec.Workflow)
+	if err != nil {
+		fqn := runtime.FuncForPC(reflect.ValueOf(spec.Workflow).Pointer()).Name()
+		if _, ok := c.durableObjects.alias(fqn); ok {
+			return "", fmt.Errorf("%w (note: schedule a durable object's method by its method expression, such as (*T).Method)", err)
+		}
+		return "", fmt.Errorf("%w (note: configured instances are not supported with scheduled workflows)", err)
+	}
+	name := entry.Name
+	if name == "" {
+		name = entry.FQN
+	}
+	if entry.object != nil && object == nil {
+		return "", models.NewInvalidOptionError(fmt.Sprintf("workflow %s is a method of durable object %s: name the object with %s", name, entry.object.name, option))
+	}
+	if object != nil && (entry.object == nil || entry.object.name != object.Name) {
+		return "", models.NewInvalidOptionError(fmt.Sprintf("%s: workflow %s is not a method of durable object %s", option, name, object.Name))
+	}
+	return name, nil
 }
 
 func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
