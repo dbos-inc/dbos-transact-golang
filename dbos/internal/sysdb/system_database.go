@@ -184,7 +184,7 @@ type SysDB struct {
 	customPool bool
 
 	batchCursorsMu sync.Mutex
-	batchCursors   map[batchCursorKey]int64 // EnqueueWorkflows' next created_at per (queue, partition key)
+	batchCursors   map[batchCursorKey]int64 // The next created_at per (queue, partition key), for EnqueueWorkflows and scheduled runs
 }
 
 func (s *SysDB) owner() *string {

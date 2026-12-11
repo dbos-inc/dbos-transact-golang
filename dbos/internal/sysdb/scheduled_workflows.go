@@ -129,8 +129,17 @@ func (s *SysDB) insertAndStampScheduledRuns(ctx, dbCtx context.Context, runs []m
 			return errShardKeyUnsharded
 		}
 	}
+	// A run with a queue partition key takes its created_at from the cursor of its queue and key, reserved
+	// once, before the transaction and its retries: the cursor's read runs on another connection.
+	rows, keys, counts := keyedBatchRows(runs)
+	firsts, err := RetryWithResult(ctx, func() (map[batchCursorKey]int64, error) {
+		return s.reserveCreatedAt(dbCtx, keys, counts)
+	}, WithRetrierLogger(s.logger))
+	if err != nil {
+		return err
+	}
 	return s.retriedTx(ctx, dbCtx, func(tx Tx) error {
-		inserted, err := s.insertScheduledRuns(dbCtx, tx, runs)
+		inserted, err := s.insertScheduledRuns(dbCtx, tx, rows, firsts)
 		if err != nil {
 			return err
 		}
@@ -169,7 +178,7 @@ func (s *SysDB) insertAndStampShardedRuns(ctx, dbCtx context.Context, runs []mod
 	for _, key := range keys {
 		var keyInserted map[string]bool
 		if err := s.retriedTx(ctx, dbCtx, func(tx Tx) (err error) {
-			keyInserted, err = s.insertScheduledRuns(dbCtx, tx, byKey[key])
+			keyInserted, err = s.insertScheduledRuns(dbCtx, tx, unkeyedBatchRows(byKey[key]), nil)
 			return err
 		}); err != nil {
 			return err
@@ -180,16 +189,21 @@ func (s *SysDB) insertAndStampShardedRuns(ctx, dbCtx context.Context, runs []mod
 }
 
 // insertScheduledRuns inserts the runs through the batch insert, skipping existing IDs, and returns the IDs inserted.
-func (s *SysDB) insertScheduledRuns(ctx context.Context, tx Tx, runs []models.WorkflowStatus) (map[string]bool, error) {
-	rows := make([]batchRow, len(runs))
-	for i := range runs {
-		rows[i] = batchRow{status: &runs[i]}
-	}
-	inserted, err := s.insertWorkflowBatch(ctx, tx, rows, nil)
+func (s *SysDB) insertScheduledRuns(ctx context.Context, tx Tx, rows []batchRow, firsts map[batchCursorKey]int64) (map[string]bool, error) {
+	inserted, err := s.insertWorkflowBatch(ctx, tx, rows, firsts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to insert scheduled workflows: %w", err)
 	}
 	return inserted, nil
+}
+
+// unkeyedBatchRows wraps the runs as batch rows that take the statement's clock.
+func unkeyedBatchRows(runs []models.WorkflowStatus) []batchRow {
+	rows := make([]batchRow, len(runs))
+	for i := range runs {
+		rows[i] = batchRow{status: &runs[i]}
+	}
+	return rows
 }
 
 // stampLastFiredAt sets each schedule's last_fired_at to its last tick inserted.

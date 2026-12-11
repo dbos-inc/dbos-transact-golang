@@ -1050,10 +1050,12 @@ func TestDurableObjectSchedules(t *testing.T) {
 		assert.Equal(t, []string{"Ticker", "t1", "t1"}, []string{status.ObjectName, status.ObjectID, status.QueuePartitionKey})
 		assert.Equal(t, PortableSerializerName, status.Serialization, "a trigger encodes its input by the object method's registration")
 
+		// A backfill's runs take increasing created_at values in their partition, and dequeue, in tick order.
 		start := time.Now().Add(-time.Hour)
 		backfilled, err := BackfillSchedule(dbosCtx, "ticker-t1", start, start.Add(5*time.Second))
 		require.NoError(t, err)
 		require.GreaterOrEqual(t, len(backfilled), 4)
+		var previous WorkflowStatus
 		for _, id := range backfilled {
 			handle, err := RetrieveWorkflow[string](dbosCtx, id)
 			require.NoError(t, err)
@@ -1064,6 +1066,9 @@ func TestDurableObjectSchedules(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, []string{"Ticker", "t1", "t1"}, []string{status.ObjectName, status.ObjectID, status.QueuePartitionKey})
 			assert.Equal(t, PortableSerializerName, status.Serialization, "a backfill encodes its input by the object method's registration")
+			assert.True(t, status.CreatedAt.After(previous.CreatedAt), "backfilled run %s was created at %v, not after the tick before it, at %v", id, status.CreatedAt, previous.CreatedAt)
+			assert.False(t, status.StartedAt.Before(previous.StartedAt), "backfilled run %s started at %v, before the tick before it, at %v", id, status.StartedAt, previous.StartedAt)
+			previous = status
 		}
 		require.NoError(t, DeleteSchedule(dbosCtx, "ticker-t1"))
 	})
@@ -1089,6 +1094,46 @@ func TestDurableObjectSchedules(t *testing.T) {
 		apply("t2")
 		apply("t3")
 		require.NoError(t, DeleteSchedule(dbosCtx, "ticker-apply"))
+	})
+
+	t.Run("TickAfterBackfill", func(t *testing.T) {
+		// Nothing serves this queue: the runs stay ENQUEUED. The partition's cursor starts an hour ahead of the clock.
+		const unserved = "ticker-unserved"
+		ahead := seedPartitionAhead(t, dbosCtx, unserved, "t9", tick, WithEnqueueObject("Ticker", "t9"))
+		require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{
+			ScheduleName: "ticker-t9", Schedule: "* * * * * *", Workflow: (*testTicker).Tick,
+			ObjectName: "Ticker", ObjectID: "t9", QueueName: unserved, QueuePartitionKey: "t9",
+		}))
+		require.NoError(t, PauseSchedule(dbosCtx, "ticker-t9"))
+		start := time.Now().Add(-time.Hour)
+		backfilled, err := BackfillSchedule(dbosCtx, "ticker-t9", start, start.Add(3*time.Second))
+		require.NoError(t, err)
+		require.NotEmpty(t, backfilled)
+
+		// A live tick after the backfill sorts after every backfilled run.
+		c := dbosCtx.(*dbosContext)
+		tickTime := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
+		ticked, err := c.systemDB.EnqueueScheduledWorkflows(c, sysdb.EnqueueScheduledWorkflowsDBInput{
+			Ticks:          []sysdb.ScheduledTick{{Schedule: scheduleOf(t, dbosCtx, "ticker-t9"), At: tickTime}},
+			StampLastFired: true,
+		})
+		require.NoError(t, err)
+		require.Len(t, ticked, 1)
+		runs, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDs(append([]string{ticked[0], ahead}, backfilled...)...))
+		require.NoError(t, err)
+		require.Len(t, runs, len(backfilled)+2)
+		createdAt := make(map[string]time.Time, len(runs))
+		for _, run := range runs {
+			createdAt[run.ID] = run.CreatedAt
+		}
+		for _, id := range backfilled {
+			assert.True(t, createdAt[ticked[0]].After(createdAt[id]), "the tick, created at %v, is not after backfilled run %s, created at %v", createdAt[ticked[0]], id, createdAt[id])
+		}
+
+		for _, run := range runs {
+			require.NoError(t, CancelWorkflow(dbosCtx, run.ID))
+		}
+		require.NoError(t, DeleteSchedule(dbosCtx, "ticker-t9"))
 	})
 
 	t.Run("Client", func(t *testing.T) {
