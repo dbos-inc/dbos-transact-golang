@@ -1092,9 +1092,13 @@ func (c *dbosContext) lookupWorkflowEntry(workflowFn any) (WorkflowRegistryEntry
 }
 
 // isRegisteredPortable reports whether the workflow registered in this process under
-// name (qualified with configName for a configured instance) was registered with
-// WithWorkflowPortable.
-func (c *dbosContext) isRegisteredPortable(name, configName string) bool {
+// name (qualified with configName for a configured instance, or a method of the durable
+// object type objectName) was registered with WithWorkflowPortable.
+func (c *dbosContext) isRegisteredPortable(name, configName, objectName string) bool {
+	if objectName != "" {
+		entry, ok := c.objectWorkflowEntry(objectName, name)
+		return ok && entry.portable
+	}
 	lookupName := name
 	if configName != "" {
 		lookupName = instanceQualifiedName(name, configName)
@@ -2658,11 +2662,14 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		encodedInput, serialization = params.Serialized.Input, params.Serialized.Serialization
 	} else {
 		_, isPortableArgs := input.(PortableWorkflowArgs)
-		var configName string
+		var configName, objectName string
 		if params.ConfigName != nil {
 			configName = *params.ConfigName
 		}
-		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.WorkflowName, configName)
+		if params.Object != nil {
+			objectName = params.Object.Name
+		}
+		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.WorkflowName, configName, objectName)
 		var err error
 		encodedInput, serialization, err = encodeWorkflowInput(c, input, portable)
 		if err != nil {
