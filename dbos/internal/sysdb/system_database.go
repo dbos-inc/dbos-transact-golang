@@ -151,6 +151,11 @@ type SystemDatabase interface {
 	ListApplicationVersions(ctx context.Context) ([]VersionInfo, error)
 	GetLatestApplicationVersion(ctx context.Context, tx Tx, applicationName string) (*VersionInfo, error)
 	RenameApplication(ctx context.Context, input RenameApplicationDBInput) (ApplicationRowCounts, error)
+
+	// Durable object state
+	GetObjectState(ctx context.Context, input GetObjectStateDBInput) (map[string]ObjectStateValue, error)
+	GetObjectStateKeys(ctx context.Context, input GetObjectStateKeysDBInput) ([]string, error)
+	WriteObjectState(ctx context.Context, input WriteObjectStateDBInput) error
 }
 
 type SysDB struct {
