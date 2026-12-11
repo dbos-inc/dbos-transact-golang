@@ -5801,6 +5801,35 @@ func TestResumeWorkflows(t *testing.T) {
 			require.Equal(t, 0, result)
 		}
 
+		// In one bulk call, each fork takes its own original's queue, key, and priority.
+		direct, err := RunWorkflow(dbosCtx, echoWorkflow, 1)
+		require.NoError(t, err)
+		_, err = direct.GetResult()
+		require.NoError(t, err)
+		forkedOther, err := RunWorkflow(dbosCtx, echoWorkflow, 2, WithQueue(otherQueue), WithPriority(5))
+		require.NoError(t, err)
+		_, err = forkedOther.GetResult(WithHandleTimeout(30 * time.Second))
+		require.NoError(t, err)
+		originals := []string{childID, direct.GetWorkflowID(), forkedOther.GetWorkflowID()}
+		forks, err := ForkWorkflows[int](dbosCtx, ForkWorkflowsInput{Workflows: []ForkWorkflowSpec{
+			{OriginalWorkflowID: originals[0]}, {OriginalWorkflowID: originals[1]}, {OriginalWorkflowID: originals[2]},
+		}})
+		require.NoError(t, err)
+		require.Len(t, forks, len(originals))
+		bulkExpected := [][3]any{
+			{keepQueue.GetName(), "p0", 3},
+			{models.InternalQueueName, "", 0},
+			{otherQueue.GetName(), "", 5},
+		}
+		for i, f := range forks {
+			require.Equal(t, bulkExpected[i], queueColumns(t, f.GetWorkflowID()), "fork of %s", originals[i])
+		}
+		for i, f := range forks {
+			result, err := f.GetResult(WithHandleTimeout(30 * time.Second))
+			require.NoError(t, err)
+			require.Equal(t, []int{0, 1, 2}[i], result)
+		}
+
 		// A queue and a key given together both change.
 		ids := cancelledOnKeepQueue(t, 1)
 		handle, err = ResumeWorkflow[int](dbosCtx, ids[0], WithResumeQueue(ownPartitionedQueue.GetName()), WithResumeQueuePartitionKey("both"))

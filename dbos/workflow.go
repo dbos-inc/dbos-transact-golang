@@ -6569,6 +6569,9 @@ func (c *dbosContext) ForkWorkflows(_ Client, input ForkWorkflowsInput) ([]Workf
 // If StartStep > 0, the forked workflow will reuse the operation outputs from steps 0 to StartStep-1
 // copied from the original workflow.
 //
+// The fork goes on its original's queue (the internal queue if it has none) under its original's
+// partition key and priority, unless the input names another queue or partition key.
+//
 // Parameters:
 //   - ctx: DBOS context for the operation
 //   - input: Configuration parameters for the forked workflow
@@ -6631,6 +6634,9 @@ func ForkWorkflow[R any](ctx Client, input ForkWorkflowInput) (WorkflowHandle[R]
 // Each forked workflow gets a new UUID (unless a custom ForkedWorkflowID is
 // provided) and executes from its specified StartStep, reusing the operation
 // outputs of steps 0 to StartStep-1 copied from the original workflow.
+//
+// Each fork goes on its own original's queue (the internal queue if it has none) under its
+// original's partition key and priority, unless the input names another queue or partition key.
 //
 // The returned handles are in the same order as input.Workflows.
 //
