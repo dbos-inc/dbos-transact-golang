@@ -18,7 +18,8 @@ type setObjectStateOptions struct {
 type SetObjectStateOption func(*setObjectStateOptions)
 
 // WithPortableSetObjectState stores the values in the portable JSON format, which
-// applications in other languages can read. Without it, a value is stored with the
+// applications in other languages can read. Without it, a value is stored in portable JSON
+// when the object's type is registered with WithDurableObjectPortable, else with the
 // context's serializer, the configured one or JSON, whatever the format of the calling
 // workflow.
 func WithPortableSetObjectState() SetObjectStateOption {
@@ -84,14 +85,14 @@ func (c *dbosContext) writeObjectState(stepName string, input sysdb.WriteObjectS
 	}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction))
 }
 
-// encodeObjectState encodes values with the context's serializer, or portable JSON.
-func (c *dbosContext) encodeObjectState(values map[string]any, opts []SetObjectStateOption) (map[string]sysdb.ObjectStateValue, error) {
+// encodeObjectState encodes values in portable JSON when the write or the object's type asks for it, else with the context's serializer.
+func (c *dbosContext) encodeObjectState(identity models.EnqueueObject, values map[string]any, opts []SetObjectStateOption) (map[string]sysdb.ObjectStateValue, error) {
 	options := &setObjectStateOptions{}
 	for _, opt := range opts {
 		opt(options)
 	}
 	ser := nativeEncoder(c)
-	if options.usePortableSerializer {
+	if objectType, ok := c.durableObjects.named(identity.Name); options.usePortableSerializer || (ok && objectType.portable) {
 		ser = newPortableSerializer[any]()
 	}
 	encoded := make(map[string]sysdb.ObjectStateValue, len(values))
@@ -162,7 +163,7 @@ func (c *dbosContext) SetObjectState(_ Context, object any, key string, value an
 	if err != nil {
 		return err
 	}
-	encoded, err := c.encodeObjectState(map[string]any{key: value}, opts)
+	encoded, err := c.encodeObjectState(identity, map[string]any{key: value}, opts)
 	if err != nil {
 		return err
 	}
@@ -178,7 +179,7 @@ func (c *dbosContext) SetObjectStates(_ Context, object any, values map[string]a
 	if err != nil {
 		return err
 	}
-	encoded, err := c.encodeObjectState(values, opts)
+	encoded, err := c.encodeObjectState(identity, values, opts)
 	if err != nil {
 		return err
 	}
@@ -292,7 +293,8 @@ func GetObjectStates[T any](ctx Context, object durableObjectRef, keys []string)
 // SetObjectState stores value under key in the state of object, an object Ref returned,
 // replacing any value stored there. The value is stored with the context's serializer, the
 // configured one or JSON, whatever the format of the calling workflow; with
-// WithPortableSetObjectState, in portable JSON. In a workflow, the write is a step named
+// WithPortableSetObjectState, or on an object whose type is registered with
+// WithDurableObjectPortable, in portable JSON. In a workflow, the write is a step named
 // DBOS.objectState.set that commits with its record, so a replay skips it; from a step, the
 // write commits only while the step's workflow still owns it; elsewhere it is a plain
 // write. Refuses an empty key, an object Ref did not build, and a context not launched.
