@@ -1602,6 +1602,9 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 	// A sharded database stores every workflow under an explicit key, which it never infers.
 	var shardKey, parentShardKey string
 	if s.sharded {
+		if input.Status.ObjectName != "" || input.Status.ObjectID != "" {
+			return nil, unsupportedWhenSharded("A workflow on a durable object")
+		}
 		if input.Status.ShardKey == "" {
 			return nil, models.NewInvalidOptionError(fmt.Sprintf(
 				"Workflow %s has no shard key. On a sharded system database, start or enqueue every workflow under an "+

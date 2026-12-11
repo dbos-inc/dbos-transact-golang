@@ -1021,6 +1021,10 @@ func (c *dbosContext) Launch() error {
 		}
 	}()
 
+	if c.systemDB.Sharded() && !c.durableObjects.empty() {
+		return models.NewInitializationError("Durable objects are not supported on a sharded system database")
+	}
+
 	// Start the system database
 	c.systemDB.Launch(c)
 
