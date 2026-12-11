@@ -8313,11 +8313,12 @@ const DefaultRenameBatchSize = 10_000
 
 // ApplicationRowCounts reports the rows a rename moved, by table.
 type ApplicationRowCounts struct {
-	Queues    int64 `json:"queues"`
-	Schedules int64 `json:"schedules"`
-	Versions  int64 `json:"versions"`
-	Workflows int64 `json:"workflows"`
-	Steps     int64 `json:"steps"`
+	Queues      int64 `json:"queues"`
+	Schedules   int64 `json:"schedules"`
+	Versions    int64 `json:"versions"`
+	Workflows   int64 `json:"workflows"`
+	Steps       int64 `json:"steps"`
+	ObjectState int64 `json:"object_state"`
 }
 
 type RenameApplicationDBInput struct {
@@ -8468,6 +8469,18 @@ func (s *SysDB) RenameApplication(ctx context.Context, input RenameApplicationDB
 	inFlight, err := tag.RowsAffected()
 	if err != nil {
 		return counts, fmt.Errorf("failed to count re-owned in-flight workflow rows: %w", err)
+	}
+
+	// Object state is never unclaimed: every application that writes it has a name.
+	if input.OldName != "" {
+		query := s.RenderSQL(`UPDATE %sdurable_object_state SET application_name = $1 WHERE application_name = $2`, schemaPrefix)
+		tag, err := tx.Exec(ctx, query, input.NewName, input.OldName)
+		if err != nil {
+			return counts, fmt.Errorf("failed to re-own object state rows: %w", err)
+		}
+		if counts.ObjectState, err = tag.RowsAffected(); err != nil {
+			return counts, fmt.Errorf("failed to count re-owned object state rows: %w", err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
