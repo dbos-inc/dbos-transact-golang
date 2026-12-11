@@ -241,9 +241,24 @@ var sqliteMigration135SQL string
 //go:embed migrations/sqlite/136_add_workflow_status_result_waiter_ids.sql
 var sqliteMigration136SQL string
 
+//go:embed migrations/sqlite/137_add_workflow_status_object_columns.sql
+var sqliteMigration137SQL string
+
+//go:embed migrations/sqlite/138_create_durable_object_state.sql
+var sqliteMigration138SQL string
+
+//go:embed migrations/sqlite/139_add_workflow_schedules_object_columns.sql
+var sqliteMigration139SQL string
+
+//go:embed migrations/sqlite/140_create_workflow_status_object_index.sql
+var sqliteMigration140SQL string
+
+//go:embed migrations/sqlite/142_create_workflow_status_object_id_index.sql
+var sqliteMigration142SQL string
+
 // BuildSqliteMigrations returns the SQLite migration list. Versions mirror pg
 // numbering (matching Python's sqlite_migrations); pg migrations 10, 14, 20,
-// 38, 39, 43, 44, 105, 113, 130, 132, and 133 have no SQLite counterpart and are omitted.
+// 38, 39, 43, 44, 105, 113, 130, 132, 133, and 141 have no SQLite counterpart and are omitted.
 func BuildSqliteMigrations() []MigrationFile {
 	return []MigrationFile{
 		{Version: 1, SQL: sqliteMigration1SQL},
@@ -320,6 +335,11 @@ func BuildSqliteMigrations() []MigrationFile {
 		{Version: 134, SQL: sqliteMigration134SQL},
 		{Version: 135, SQL: sqliteMigration135SQL},
 		{Version: 136, SQL: sqliteMigration136SQL},
+		{Version: 137, SQL: sqliteMigration137SQL},
+		{Version: 138, SQL: sqliteMigration138SQL},
+		{Version: 139, SQL: sqliteMigration139SQL},
+		{Version: 140, SQL: sqliteMigration140SQL},
+		{Version: 142, SQL: sqliteMigration142SQL},
 	}
 }
 

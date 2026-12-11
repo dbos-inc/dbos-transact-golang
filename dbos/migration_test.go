@@ -655,9 +655,9 @@ func TestMigrateSqliteConcurrent(t *testing.T) {
 	require.NoError(t, Shutdown(ctx, 30*time.Second))
 }
 
-// TestSharedMigrationsThrough135 checks the schema migrations 131 to 135 add, as every SDK has them, on a new
+// TestSharedMigrationsThrough142 checks the schema migrations 131 to 142 add, as every SDK has them, on a new
 // database and on one upgraded from version 130.
-func TestSharedMigrationsThrough135(t *testing.T) {
+func TestSharedMigrationsThrough142(t *testing.T) {
 	ctx := setupDBOS(t, setupDBOSOptions{dropDB: true})
 	sysDB := ctx.(*dbosContext).systemDB.(*sysdb.SysDB)
 	prefix := sysDB.Dialect().SchemaPrefix(sysDB.Schema())
@@ -680,6 +680,27 @@ func TestSharedMigrationsThrough135(t *testing.T) {
 		var archivePending *bool
 		require.NoError(t, sysDB.Pool().QueryRow(bg, sysDB.RenderSQL(`SELECT archive_pending FROM %sworkflow_status WHERE workflow_uuid = $1`, prefix), workflowID).Scan(&archivePending))
 		assert.Nil(t, archivePending, "archive_pending defaults to NULL")
+		var objectName, objectID *string
+		require.NoError(t, sysDB.Pool().QueryRow(bg, sysDB.RenderSQL(`SELECT object_name, object_id FROM %sworkflow_status WHERE workflow_uuid = $1`, prefix), workflowID).Scan(&objectName, &objectID))
+		assert.Nil(t, objectName, "object_name defaults to NULL")
+		assert.Nil(t, objectID, "object_id defaults to NULL")
+		rows, err := sysDB.Pool().Query(bg, sysDB.RenderSQL(`SELECT object_name, object_id, queue_partition_key FROM %sworkflow_schedules`, prefix))
+		require.NoError(t, err, "migration 139 adds the schedule columns")
+		rows.Close()
+
+		_, err = sysDB.Pool().Exec(bg, sysDB.RenderSQL(`DELETE FROM %sdurable_object_state`, prefix))
+		require.NoError(t, err)
+		insertState := sysDB.RenderSQL(`INSERT INTO %sdurable_object_state (application_name, object_name, object_id, key, value) VALUES ($1, $2, $3, $4, $5)`, prefix)
+		_, err = sysDB.Pool().Exec(bg, insertState, "app", "Agent", "a1", "key", "1")
+		require.NoError(t, err)
+		_, err = sysDB.Pool().Exec(bg, insertState, "app", "Agent", "a1", "key", "2")
+		require.Error(t, err)
+		assert.True(t, sysDB.Dialect().IsUniqueViolation(err), "(application_name, object_name, object_id, key) is the primary key: %v", err)
+		_, err = sysDB.Pool().Exec(bg, insertState, "app", "Agent", "a2", "key", "2")
+		require.NoError(t, err)
+		var updatedAt int64
+		require.NoError(t, sysDB.Pool().QueryRow(bg, sysDB.RenderSQL(`SELECT MIN(updated_at) FROM %sdurable_object_state`, prefix)).Scan(&updatedAt))
+		assert.Greater(t, updatedAt, time.Now().Add(-time.Hour).UnixMilli(), "updated_at defaults to the database clock in milliseconds")
 
 		if sqlite {
 			var columnType string
@@ -690,6 +711,8 @@ func TestSharedMigrationsThrough135(t *testing.T) {
 			for index, want := range map[string][]string{
 				"idx_external_objects_store_created_at": {"store_id", "created_at"},
 				"idx_workflow_status_archive_pending":   {"application_name", "completed_at", "workflow_uuid"},
+				"idx_workflow_status_object":            {"object_name", "created_at", "application_name"},
+				"idx_workflow_status_object_id":         {"object_id", "created_at", "application_name"},
 			} {
 				rows, err := sysDB.Pool().Query(bg, `SELECT name FROM pragma_index_info(?1) ORDER BY seqno`, index)
 				require.NoError(t, err)
@@ -702,9 +725,15 @@ func TestSharedMigrationsThrough135(t *testing.T) {
 				require.NoError(t, rows.Close())
 				assert.Equal(t, want, columns, "index %s", index)
 			}
-			var definition string
-			require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_workflow_status_archive_pending'`).Scan(&definition))
-			assert.Contains(t, definition, `WHERE "archive_pending" IS TRUE`)
+			for index, where := range map[string]string{
+				"idx_workflow_status_archive_pending": `WHERE "archive_pending" IS TRUE`,
+				"idx_workflow_status_object":          `WHERE "object_name" IS NOT NULL`,
+				"idx_workflow_status_object_id":       `WHERE "object_id" IS NOT NULL`,
+			} {
+				var definition string
+				require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1`, index).Scan(&definition))
+				assert.Contains(t, definition, where, "index %s", index)
+			}
 			return
 		}
 
@@ -717,11 +746,13 @@ func TestSharedMigrationsThrough135(t *testing.T) {
 			WHERE table_schema = $1 AND table_name = 'workflow_status' AND column_name = 'result_waiter_ids'`, sysDB.Schema()).Scan(&waitersType, &waitersElement))
 		assert.Equal(t, "ARRAY", waitersType, "migration 136 adds result_waiter_ids as text[]")
 		assert.Equal(t, "_text", waitersElement)
-		// CockroachDB spells out each column's direction and lowercases the literal.
-		normalize := strings.NewReplacer(" ASC", "", "true", "TRUE")
+		// CockroachDB spells out each column's direction, lowercases the literal and names INCLUDE STORING.
+		normalize := strings.NewReplacer(" ASC", "", "true", "TRUE", "STORING", "INCLUDE")
 		for index, want := range map[string][]string{
 			"idx_external_objects_store_created_at": {"(store_id, created_at)"},
 			"idx_workflow_status_archive_pending":   {"(application_name, completed_at, workflow_uuid)", "WHERE (archive_pending IS TRUE)"},
+			"idx_workflow_status_object":            {"(object_name, created_at) INCLUDE (application_name)", "WHERE (object_name IS NOT NULL)"},
+			"idx_workflow_status_object_id":         {"(object_id, created_at) INCLUDE (application_name)", "WHERE (object_id IS NOT NULL)"},
 		} {
 			var definition string
 			require.NoError(t, sysDB.Pool().QueryRow(bg, `SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = $2`, sysDB.Schema(), index).Scan(&definition), "index %s", index)
@@ -744,8 +775,16 @@ func TestSharedMigrationsThrough135(t *testing.T) {
 			`DROP TABLE IF EXISTS %sexternal_objects`,
 			`DROP INDEX IF EXISTS %sidx_workflow_status_archive_pending`,
 			`ALTER TABLE %sworkflow_status DROP COLUMN archive_pending`,
-			// Migration 136 runs again too, and SQLite's ADD COLUMN has no IF NOT EXISTS.
+			// Migrations 136 to 142 run again too, and SQLite's ADD COLUMN has no IF NOT EXISTS.
 			`ALTER TABLE %sworkflow_status DROP COLUMN result_waiter_ids`,
+			`DROP INDEX IF EXISTS %sidx_workflow_status_object`,
+			`DROP INDEX IF EXISTS %sidx_workflow_status_object_id`,
+			`ALTER TABLE %sworkflow_status DROP COLUMN object_name`,
+			`ALTER TABLE %sworkflow_status DROP COLUMN object_id`,
+			`DROP TABLE IF EXISTS %sdurable_object_state`,
+			`ALTER TABLE %sworkflow_schedules DROP COLUMN object_name`,
+			`ALTER TABLE %sworkflow_schedules DROP COLUMN object_id`,
+			`ALTER TABLE %sworkflow_schedules DROP COLUMN queue_partition_key`,
 		}
 		if !sqlite {
 			undo = append(undo,
