@@ -17,7 +17,6 @@ import (
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 
 	"github.com/google/uuid"
-	"github.com/robfig/cron/v3"
 )
 
 const conductorClientFeature = "A Client with a ConductorAPIKey"
@@ -74,22 +73,19 @@ func newConductorClient(ctx context.Context, config ClientConfig) (Client, error
 	}
 	base, cancel := context.WithCancelCause(ctx)
 	c := &dbosContext{
-		ctx:                         base,
-		rootCtx:                     base,
-		ctxCancelFunc:               cancel,
-		root:                        true,
-		launched:                    &atomic.Bool{},
-		launchStarted:               &atomic.Bool{},
-		kafkaRegistration:           &kafkaRegistration{},
-		workflowsWg:                 &sync.WaitGroup{},
-		workflowRegistry:            &sync.Map{},
-		workflowCustomNametoFQN:     &sync.Map{},
-		durableObjects:              newDurableObjectRegistry(),
-		activeExecutions:            &sync.Map{},
-		dataSources:                 &dataSourceRegistry{},
-		workflowScheduler:           cron.New(cron.WithSeconds()),
-		scheduleEntryIDs:            make(map[string]cron.EntryID),
-		scheduleInstalledSignatures: make(map[string]scheduleSignature),
+		ctx:                     base,
+		rootCtx:                 base,
+		ctxCancelFunc:           cancel,
+		root:                    true,
+		launched:                &atomic.Bool{},
+		launchStarted:           &atomic.Bool{},
+		kafkaRegistration:       &kafkaRegistration{},
+		workflowsWg:             &sync.WaitGroup{},
+		workflowRegistry:        &sync.Map{},
+		workflowCustomNametoFQN: &sync.Map{},
+		durableObjects:          newDurableObjectRegistry(),
+		activeExecutions:        &sync.Map{},
+		dataSources:             &dataSourceRegistry{},
 		config: &Config{
 			AppName:      config.AppName,
 			Logger:       logger,

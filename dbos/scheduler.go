@@ -1,9 +1,12 @@
 package dbos
 
 import (
+	"container/heap"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"math/rand/v2"
+	"math"
 	"time"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
@@ -41,7 +44,15 @@ type ScheduleSpec struct {
 
 const (
 	_DEFAULT_SCHEDULE_POLL_INTERVAL = 30 * time.Second
-	_SCHEDULE_MAX_JITTER            = 10 * time.Second
+	// Schedules registered around launch are armed promptly.
+	_SCHEDULE_STARTUP_FAST_POLL_DURATION = 60 * time.Second
+	_SCHEDULE_STARTUP_FAST_POLL_INTERVAL = time.Second
+	// How long a standby keeps a tick no poll has shown fired, or three polling intervals if longer.
+	_SCHEDULE_BUFFER_MIN = time.Hour
+	// How far back a starting process arms each schedule, so a tick missed while its leader died still fires.
+	_SCHEDULE_STARTUP_LOOKBACK = 30 * time.Second
+	// How often a process that isn't firing checks whether it has taken over.
+	_SCHEDULE_STANDBY_CHECK = time.Second
 )
 
 func validateCronSchedule(spec, cronTimezone string) error {
@@ -56,17 +67,6 @@ func validateCronSchedule(spec, cronTimezone string) error {
 		return models.NewInvalidOptionError(fmt.Sprintf("invalid cron schedule %q: %v", spec, err))
 	}
 	return nil
-}
-
-func jitterCap(sched cron.Schedule, scheduledTime time.Time) time.Duration {
-	if sched == nil {
-		return 0
-	}
-	interval := sched.Next(scheduledTime).Sub(scheduledTime)
-	if interval <= 0 {
-		return 0
-	}
-	return min(interval/10, _SCHEDULE_MAX_JITTER)
 }
 
 // ScheduledWorkflowFunc is the signature DB-backed scheduled workflow
@@ -106,219 +106,10 @@ func DecodeScheduleContext[T any](input ScheduledWorkflowInput) (T, error) {
 /******* SCHEDULE MANAGEMENT ********/
 /************************************/
 
-// manage AddFunc to the cron
-func (c *dbosContext) addScheduleCronEntry(
-	scheduleName, cronSchedule string,
-	fn ScheduledWorkflowFunc,
-	scheduleContext json.RawMessage,
-) (cron.EntryID, error) {
-	// A tick can fire before the entryID is published below; wait for it so the
-	// Entry lookup never runs with a bogus zero ID.
-	var entryID cron.EntryID
-	ready := make(chan struct{})
-	assigned, err := c.getWorkflowScheduler().AddFunc(cronSchedule, func() {
-		if !c.launched.Load() {
-			return
-		}
-		select {
-		case <-ready:
-		case <-c.Done():
-			return
-		}
-		entry := c.getWorkflowScheduler().Entry(entryID)
-		scheduledTime := entry.Prev
-		if scheduledTime.IsZero() {
-			scheduledTime = entry.Next
-		}
-
-		// Jitter up to 10% of the interval, capped at _SCHEDULE_MAX_JITTER, to
-		// spread load when many executors share the same schedule.
-		if cap := jitterCap(entry.Schedule, scheduledTime); cap > 0 {
-			select {
-			case <-time.After(rand.N(cap)): // #nosec G404 -- jitter is non-security; weak RNG is fine
-			case <-c.Done():
-				return
-			}
-		}
-
-		input := ScheduledWorkflowInput{ScheduledTime: scheduledTime, Context: scheduleContext}
-		if _, runErr := fn(c, input); runErr != nil {
-			c.logger.Error("failed to run scheduled workflow", "schedule", scheduleName, "error", runErr)
-		}
-	})
-	if err != nil {
-		return 0, err
-	}
-	entryID = assigned
-	close(ready)
-	return assigned, nil
-}
-
-// buildDBScheduleFunc returns a ScheduledWorkflowFunc that enqueues the
-// schedule's workflow by name, client-style. The workflow does not need to be
-// registered on this executor: name -> FQN resolution happens at dequeue time
-// on a worker that has the function.
-func (c *dbosContext) buildDBScheduleFunc(schedule WorkflowSchedule) ScheduledWorkflowFunc {
-	if _, ok := c.workflowCustomNametoFQN.Load(schedule.WorkflowName); !ok {
-		c.logger.Debug("scheduled workflow not registered on this executor; ticks will enqueue by name", "schedule", schedule.ScheduleName, "workflow", schedule.WorkflowName)
-	}
-	scheduleName := schedule.ScheduleName
-	queueName := schedule.QueueName
-	if queueName == "" {
-		queueName = models.InternalQueueName
-	}
-	scheduleOwner := schedule.ApplicationName
-	if scheduleOwner == "" {
-		scheduleOwner = c.ownerAppName()
-	}
-
-	return func(ctx Context, input ScheduledWorkflowInput) (any, error) {
-		wfID := fmt.Sprintf("sched-%s-%s", scheduleName, input.ScheduledTime.Format(time.RFC3339))
-
-		// Skip if this tick's workflow already exists. Another executor may have enqueued it.
-		keyed := bindShardKey(c, wfID, schedule.ShardKey)
-		existing, err := sysdb.RetryWithResult(c, func() ([]WorkflowStatus, error) {
-			return c.systemDB.ListWorkflows(keyed, sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{wfID}})
-		}, sysdb.WithRetrierLogger(c.logger))
-		if err != nil {
-			c.logger.Error("failed to check existing scheduled workflow", "schedule", scheduleName, "workflow_id", wfID, "error", err)
-			return nil, err
-		}
-		if len(existing) > 0 {
-			c.logger.Debug("skipping schedule tick", "schedule", scheduleName, "scheduled_time", input.ScheduledTime)
-			return nil, nil
-		}
-
-		encodedInput, serialization, err := encodeWorkflowInput(c, input, c.isRegisteredPortable(schedule.WorkflowName, "", ""))
-		if err != nil {
-			return nil, fmt.Errorf("failed to encode scheduled workflow input: %w", err)
-		}
-
-		// Scheduled workflows always run against the owner's latest registered application version, so a stale executor does not pick them up after a new deploy.
-		// If lookup fails, leave the version unset: NULL rows are only dequeued by executors on the latest version.
-		var appVersion string
-		latest, err := sysdb.RetryWithResult(c, func() (*VersionInfo, error) {
-			return c.systemDB.GetLatestApplicationVersion(c, nil, scheduleOwner)
-		}, sysdb.WithRetrierLogger(c.logger))
-		if err != nil {
-			c.logger.Error("failed to fetch latest application version for scheduled workflow", "schedule", scheduleName, "workflow_id", wfID, "error", err)
-		} else if latest != nil {
-			appVersion = latest.Name
-		}
-
-		status := WorkflowStatus{
-			Name:               schedule.WorkflowName,
-			ClassName:          schedule.WorkflowClassName,
-			ApplicationVersion: appVersion,
-			ApplicationID:      c.GetApplicationID(),
-			ExecutorID:         c.GetExecutorID(),
-			Status:             WorkflowStatusEnqueued,
-			ID:                 wfID,
-			Input:              encodedInput,
-			QueueName:          queueName,
-			Serialization:      serialization,
-			ScheduleName:       scheduleName,
-			ApplicationName:    scheduleOwner,
-			ShardKey:           schedule.ShardKey,
-		}
-
-		uncancellableCtx := WithoutCancel(c)
-		if err := sysdb.Retry(c, func() error {
-			tx, err := c.systemDB.Pool().BeginTx(uncancellableCtx, TxOptions{})
-			if err != nil {
-				return fmt.Errorf("failed to begin transaction: %w", err)
-			}
-			defer tx.Rollback(uncancellableCtx)
-			if _, err := c.systemDB.InsertWorkflowStatus(uncancellableCtx, sysdb.InsertWorkflowStatusDBInput{Status: status, Tx: tx}); err != nil {
-				return err
-			}
-			return tx.Commit(uncancellableCtx)
-		}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction)); err != nil {
-			c.logger.Error("failed to enqueue scheduled workflow", "schedule", scheduleName, "workflow_id", wfID, "error", err)
-			return nil, err
-		}
-
-		if err := sysdb.Retry(c, func() error {
-			return c.systemDB.UpdateScheduleLastFiredAt(uncancellableCtx, scheduleName, time.Now())
-		}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction)); err != nil {
-			c.logger.Error("failed to update schedule last fired time after retries", "schedule", scheduleName, "error", err)
-		}
-
-		return nil, nil
-	}
-}
-
-func (c *dbosContext) addDBScheduleToScheduler(schedule WorkflowSchedule) {
-	sig := c.calculateSignature(schedule)
-
-	fn := c.buildDBScheduleFunc(schedule)
-
-	spec := schedule.Schedule
-	if schedule.CronTimezone != "" {
-		spec = "CRON_TZ=" + schedule.CronTimezone + " " + spec
-	}
-
-	entryID, err := c.addScheduleCronEntry(schedule.ScheduleName, spec, fn, schedule.Context)
-	if err != nil {
-		c.logger.Error("failed to add schedule to scheduler", "schedule", schedule.ScheduleName, "error", err)
-		return
-	}
-
-	c.scheduleMu.Lock()
-	c.scheduleEntryIDs[schedule.ScheduleName] = entryID
-	c.scheduleInstalledSignatures[schedule.ScheduleName] = sig
-	c.scheduleMu.Unlock()
-	c.logger.Info("Added schedule to scheduler", "schedule", schedule.ScheduleName, "workflow", schedule.WorkflowName)
-}
-
-func (c *dbosContext) installedScheduleEntryID(scheduleName string) (cron.EntryID, bool) {
-	c.scheduleMu.Lock()
-	defer c.scheduleMu.Unlock()
-	id, ok := c.scheduleEntryIDs[scheduleName]
-	return id, ok
-}
-
-func (c *dbosContext) removeDBScheduleFromScheduler(scheduleName string) {
-	c.scheduleMu.Lock()
-	entryID, exists := c.scheduleEntryIDs[scheduleName]
-	if exists {
-		delete(c.scheduleEntryIDs, scheduleName)
-		delete(c.scheduleInstalledSignatures, scheduleName)
-	}
-	c.scheduleMu.Unlock()
-	if !exists {
-		c.logger.Warn("attempted to remove non-existent schedule from scheduler", "schedule", scheduleName)
-		return
-	}
-	c.getWorkflowScheduler().Remove(entryID)
-	c.logger.Info("Removed schedule from scheduler", "schedule", scheduleName)
-}
-
-// Periodically lists schedules from the system database and reconciles the cron scheduler's entries
-// New active schedules are added (with optional automatic backfill), paused or deleted schedules are removed.
-func (c *dbosContext) runScheduleReconciler() {
-	interval := c.config.SchedulerPollingInterval
-	if interval <= 0 {
-		interval = _DEFAULT_SCHEDULE_POLL_INTERVAL
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		c.reconcileSchedules()
-
-		select {
-		case <-c.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
-// scheduleSignature holds definition fields used to detect when an installed
-// cron entry must be restarted after ApplySchedules / reconciler updates.
-// Identity, lifecycle, and runtime fields (schedule_id, status, last_fired_at,
-// automatic_backfill) are intentionally omitted.
+// scheduleSignature holds definition fields used to detect when an armed
+// schedule must be re-armed. Identity, lifecycle, and runtime fields
+// (schedule_id, status, last_fired_at, automatic_backfill, application_name)
+// are intentionally omitted.
 type scheduleSignature struct {
 	WorkflowName      string
 	WorkflowClassName string
@@ -341,83 +132,327 @@ func (c *dbosContext) calculateSignature(s WorkflowSchedule) scheduleSignature {
 	}
 }
 
-func (c *dbosContext) maybeAutomaticBackfill(sched *WorkflowSchedule) {
-	if !sched.AutomaticBackfill || sched.LastFiredAt == nil {
-		return
-	}
-	start := sched.LastFiredAt.Add(time.Second)
-	end := time.Now()
-	if !start.Before(end) {
-		return
-	}
-	c.logger.Info("performing automatic backfill", "schedule", sched.ScheduleName, "start", start, "end", end)
-	if _, err := sysdb.RetryWithResult(c, func() ([]string, error) {
-		return c.systemDB.BackfillSchedule(c, sysdb.BackfillScheduleDBInput{
-			ScheduleName: sched.ScheduleName,
-			StartTime:    start,
-			EndTime:      end,
-		})
-	}, sysdb.WithRetrierLogger(c.logger)); err != nil {
-		c.logger.Error("automatic backfill failed", "schedule", sched.ScheduleName, "error", err)
-	}
+// scheduleEntry is an armed schedule and its next tick.
+type scheduleEntry struct {
+	schedule  WorkflowSchedule // As armed; its runs are enqueued with this definition
+	signature scheduleSignature
+	cron      cron.Schedule
+	next      time.Time
+	seq       uint64 // Heap order among entries due at the same time
 }
 
-func (c *dbosContext) reconcileSchedules() {
+func (c *dbosContext) newScheduleEntry(schedule WorkflowSchedule, after time.Time) (*scheduleEntry, error) {
+	spec := schedule.Schedule
+	if schedule.CronTimezone != "" {
+		spec = "CRON_TZ=" + schedule.CronTimezone + " " + spec
+	}
+	parsed, err := models.NewScheduleCronParser().Parse(spec)
+	if err != nil {
+		return nil, fmt.Errorf("invalid cron schedule %q: %w", schedule.Schedule, err)
+	}
+	if len(schedule.Context) > 0 && !json.Valid(schedule.Context) {
+		return nil, errors.New("its context is not valid JSON")
+	}
+	// Ticks are in the host's time zone, which a scheduled run's workflow ID renders.
+	entry := &scheduleEntry{schedule: schedule, signature: c.calculateSignature(schedule), cron: parsed, next: after.In(time.Local)}
+	if err := entry.advance(); err != nil {
+		return nil, err
+	}
+	return entry, nil
+}
+
+func (e *scheduleEntry) advance() error {
+	next := e.cron.Next(e.next)
+	if next.IsZero() {
+		return fmt.Errorf("cron schedule %q has no tick in the next five years", e.schedule.Schedule)
+	}
+	e.next = next
+	return nil
+}
+
+func (e *scheduleEntry) advancePast(lastFired time.Time) error {
+	for !e.next.After(lastFired) {
+		if err := e.advance(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type scheduleHeap []*scheduleEntry
+
+func (h scheduleHeap) Len() int { return len(h) }
+func (h scheduleHeap) Less(i, j int) bool {
+	if !h[i].next.Equal(h[j].next) {
+		return h[i].next.Before(h[j].next)
+	}
+	return h[i].seq < h[j].seq
+}
+func (h scheduleHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *scheduleHeap) Push(x any)   { *h = append(*h, x.(*scheduleEntry)) }
+func (h *scheduleHeap) Pop() any {
+	old := *h
+	entry := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return entry
+}
+
+// scheduler fires every active schedule from one goroutine, enqueueing ticks in batches.
+type scheduler struct {
+	c         *dbosContext
+	batchSize int
+	// Armed schedules keyed by schedule ID, and one heap item per entry, rebuilt by every poll.
+	entries map[string]*scheduleEntry
+	heap    scheduleHeap
+	seq     uint64
+	// Whether a poll has armed the schedules this process started with.
+	started bool
+	// Test hook, called on the scheduler's goroutine after each poll.
+	afterPoll func()
+}
+
+func newScheduler(c *dbosContext) *scheduler {
+	return &scheduler{c: c, batchSize: sysdb.ScheduleFireBatchSize, entries: make(map[string]*scheduleEntry)}
+}
+
+func (s *scheduler) push(entry *scheduleEntry) {
+	s.seq++
+	entry.seq = s.seq
+	heap.Push(&s.heap, entry)
+}
+
+// poll syncs the armed schedules with the database, then rebuilds the heap from them.
+func (s *scheduler) poll() error {
+	defer func() {
+		// Even after a partial reconcile, so the heap never holds dropped entries or misses one.
+		s.heap = s.heap[:0]
+		for _, entry := range s.entries {
+			s.seq++
+			entry.seq = s.seq
+			s.heap = append(s.heap, entry)
+		}
+		heap.Init(&s.heap)
+		if s.afterPoll != nil {
+			s.afterPoll()
+		}
+	}()
+	return s.reconcile()
+}
+
+func (s *scheduler) reconcile() error {
+	c := s.c
 	schedules, err := sysdb.RetryWithResult(c, func() ([]WorkflowSchedule, error) {
 		return c.systemDB.ListSchedules(c, sysdb.ListSchedulesDBInput{})
 	}, sysdb.WithRetrierLogger(c.logger))
 	if err != nil {
-		if c.Err() != nil {
-			return // shutting down
+		return err
+	}
+	current := make(map[string]bool, len(schedules))
+	for _, schedule := range schedules {
+		current[schedule.ScheduleID] = true
+	}
+	for id := range s.entries {
+		if !current[id] {
+			delete(s.entries, id)
 		}
-		c.logger.Warn("failed to list schedules for reconciler", "error", err)
+	}
+	for _, schedule := range schedules {
+		entry, running := s.entries[schedule.ScheduleID]
+		if schedule.Status != ScheduleStatusActive {
+			// Paused: drop it; resuming re-arms it, backfilling if enabled.
+			delete(s.entries, schedule.ScheduleID)
+			continue
+		}
+		if running {
+			// Running: re-arm on a changed definition, without backfill.
+			if entry.signature != c.calculateSignature(schedule) {
+				delete(s.entries, schedule.ScheduleID)
+				s.arm(schedule, time.Now())
+			} else {
+				s.skipFired(entry, schedule)
+			}
+			continue
+		}
+		// Not running: arm it, then backfill missed executions if enabled; a broken one is retried next poll.
+		after := time.Now()
+		if !s.started {
+			after = startupAfter(schedule)
+		}
+		if s.arm(schedule, after) == nil {
+			continue
+		}
+		if schedule.AutomaticBackfill && schedule.LastFiredAt != nil {
+			now := time.Now()
+			if schedule.LastFiredAt.Before(now) {
+				if _, err := sysdb.RetryWithResult(c, func() ([]string, error) {
+					return c.systemDB.BackfillSchedule(c, sysdb.BackfillScheduleDBInput{
+						ScheduleName: schedule.ScheduleName,
+						StartTime:    schedule.LastFiredAt.In(time.Local),
+						EndTime:      now,
+					})
+				}, sysdb.WithRetrierLogger(c.logger)); err != nil && c.Err() == nil {
+					c.logger.Warn("Exception during automatic backfill", "schedule", schedule.ScheduleName, "error", err)
+				}
+			}
+		}
+	}
+	s.started = true
+	return nil
+}
+
+// startupAfter is where a starting process arms a schedule.
+func startupAfter(schedule WorkflowSchedule) time.Time {
+	now := time.Now()
+	if schedule.LastFiredAt == nil {
+		return now
+	}
+	floor := now.Add(-_SCHEDULE_STARTUP_LOOKBACK)
+	if schedule.LastFiredAt.After(floor) {
+		return *schedule.LastFiredAt
+	}
+	return floor
+}
+
+// skipFired passes over the ticks last_fired_at shows enqueued; an unreadable one reads as none.
+func (s *scheduler) skipFired(entry *scheduleEntry, schedule WorkflowSchedule) {
+	if schedule.LastFiredAt == nil {
 		return
 	}
-
-	current := make(map[string]*WorkflowSchedule, len(schedules))
-	for i := range schedules {
-		current[schedules[i].ScheduleName] = &schedules[i]
+	if err := entry.advancePast(*schedule.LastFiredAt); err != nil {
+		s.drop(entry, err)
 	}
+}
 
-	// Remove entries that were deleted or paused. Collect names first to avoid
-	// mutating the map while iterating.
-	var toRemove []string
-	c.scheduleMu.Lock()
-	for name := range c.scheduleEntryIDs {
-		sched, ok := current[name]
-		if !ok || sched.Status != ScheduleStatusActive {
-			toRemove = append(toRemove, name)
+// arm registers a new entry for this schedule, or logs why it can't run and returns nil.
+func (s *scheduler) arm(schedule WorkflowSchedule, after time.Time) *scheduleEntry {
+	entry, err := s.c.newScheduleEntry(schedule, after)
+	if err != nil {
+		s.c.logger.Error("Cannot run schedule", "schedule", schedule.ScheduleName, "error", err)
+		return nil
+	}
+	s.entries[schedule.ScheduleID] = entry
+	return entry
+}
+
+// untilDue is how long until the earliest tick is lag old, the longest duration if none.
+func (s *scheduler) untilDue(lag time.Duration) time.Duration {
+	if len(s.heap) == 0 {
+		return math.MaxInt64
+	}
+	return time.Until(s.heap[0].next.Add(lag))
+}
+
+// fireDue fires every due tick, batch by batch, until stop is done.
+func (s *scheduler) fireDue(stop context.Context) {
+	now := time.Now()
+	var due []*scheduleEntry
+	for len(s.heap) > 0 && !s.heap[0].next.After(now) {
+		due = append(due, heap.Pop(&s.heap).(*scheduleEntry))
+	}
+	fired := 0
+	for fired < len(due) && stop.Err() == nil {
+		s.fire(due[fired:min(fired+s.batchSize, len(due))])
+		fired = min(fired+s.batchSize, len(due))
+	}
+	for _, entry := range due[:fired] {
+		s.advance(entry)
+	}
+	// Left unstamped, so the process that takes over fires them.
+	for _, entry := range due[fired:] {
+		s.push(entry)
+	}
+}
+
+// skipDue passes over ticks at or before before without firing them.
+func (s *scheduler) skipDue(before time.Time) {
+	for len(s.heap) > 0 && !s.heap[0].next.After(before) {
+		s.advance(heap.Pop(&s.heap).(*scheduleEntry))
+	}
+}
+
+func (s *scheduler) advance(entry *scheduleEntry) {
+	// A late tick's successor may already be due; it fires on the next pass.
+	if err := entry.advance(); err != nil {
+		s.drop(entry, err)
+		return
+	}
+	s.push(entry)
+}
+
+// drop disarms an entry; the next poll tries to arm it again.
+func (s *scheduler) drop(entry *scheduleEntry, err error) {
+	delete(s.entries, entry.schedule.ScheduleID)
+	s.c.logger.Error("Cannot run schedule", "schedule", entry.schedule.ScheduleName, "error", err)
+}
+
+func (s *scheduler) fire(batch []*scheduleEntry) {
+	ticks := make([]sysdb.ScheduledTick, len(batch))
+	for i, entry := range batch {
+		ticks[i] = sysdb.ScheduledTick{Schedule: entry.schedule, At: entry.next}
+	}
+	// Inputs are encoded with this context's serializer.
+	_, err := s.c.systemDB.EnqueueScheduledWorkflows(s.c, sysdb.EnqueueScheduledWorkflowsDBInput{Ticks: ticks, StampLastFired: true})
+	if err == nil || s.c.Err() != nil {
+		return // Stopping: what failed is left unstamped.
+	}
+	if len(batch) == 1 {
+		s.c.logger.Warn("Exception in schedule", "schedule", batch[0].schedule.ScheduleName, "error", err)
+		return
+	}
+	// Logged here, as the per-schedule retries may succeed and never show it.
+	s.c.logger.Warn(fmt.Sprintf("Exception enqueueing %d scheduled workflows, retrying each schedule alone", len(batch)), "error", err)
+	// One failing schedule must not hold back the rest of its batch.
+	for _, entry := range batch {
+		s.fire([]*scheduleEntry{entry})
+	}
+}
+
+// run polls schedules until stop is done, firing only while leading(). A standby keeps
+// each tick until a poll shows it fired, so a taker fires all its predecessor missed.
+func (s *scheduler) run(stop context.Context, pollingInterval time.Duration, leading func() bool) {
+	buffer := max(_SCHEDULE_BUFFER_MIN, 3*pollingInterval)
+	startupDeadline := time.Now().Add(_SCHEDULE_STARTUP_FAST_POLL_DURATION)
+	pollTimeout := func() time.Duration {
+		if time.Now().Before(startupDeadline) {
+			return min(_SCHEDULE_STARTUP_FAST_POLL_INTERVAL, pollingInterval)
 		}
+		return pollingInterval
 	}
-	c.scheduleMu.Unlock()
-	for _, name := range toRemove {
-		c.removeDBScheduleFromScheduler(name)
-	}
-
-	// Start, restart, or leave running based on definition signature.
-	for name, sched := range current {
-		if sched.Status != ScheduleStatusActive {
-			continue
-		}
-
-		c.scheduleMu.Lock()
-		_, exists := c.scheduleEntryIDs[name]
-		installedSig := c.scheduleInstalledSignatures[name]
-		c.scheduleMu.Unlock()
-
-		if exists {
-			// Running — restart on a changed definition; no backfill needed.
-			sig := c.calculateSignature(*sched)
-			if installedSig == sig {
-				continue
+	nextPoll := time.Now()
+	for stop.Err() == nil {
+		if !time.Now().Before(nextPoll) {
+			if err := s.poll(); err != nil && s.c.Err() == nil {
+				s.c.logger.Warn("Exception polling schedules", "error", err)
 			}
-			c.removeDBScheduleFromScheduler(name)
-			c.addDBScheduleToScheduler(*sched)
-			continue
+			nextPoll = time.Now().Add(pollTimeout())
 		}
-
-		// Not running — start it, backfilling missed executions first if enabled.
-		c.maybeAutomaticBackfill(sched)
-		c.addDBScheduleToScheduler(*sched)
+		// Checked once per pass: a holder losing the lease mid-pass still fires all it took.
+		firing := leading()
+		var wait time.Duration
+		if firing {
+			s.fireDue(stop)
+			wait = min(time.Until(nextPoll), s.untilDue(0))
+		} else {
+			s.skipDue(time.Now().Add(-buffer))
+			wait = min(time.Until(nextPoll), s.untilDue(buffer), _SCHEDULE_STANDBY_CHECK)
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-stop.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
 	}
+}
+
+// runScheduler runs this process's scheduler, firing while it holds the background lease.
+func (c *dbosContext) runScheduler() {
+	interval := c.config.SchedulerPollingInterval
+	if interval <= 0 {
+		interval = _DEFAULT_SCHEDULE_POLL_INTERVAL
+	}
+	c.scheduler.run(c, interval, c.backgroundLease.held)
 }

@@ -140,9 +140,9 @@ type SystemDatabase interface {
 	ListSchedules(ctx context.Context, input ListSchedulesDBInput) ([]models.WorkflowSchedule, error)
 	GetSchedule(ctx context.Context, input GetScheduleDBInput) (*models.WorkflowSchedule, error)
 	UpdateSchedule(ctx context.Context, input UpdateScheduleDBInput) error
-	UpdateScheduleLastFiredAt(ctx context.Context, scheduleName string, lastFiredAt time.Time) error
 	DeleteSchedule(ctx context.Context, input DeleteScheduleDBInput) error
 	BackfillSchedule(ctx context.Context, input BackfillScheduleDBInput) ([]string, error)
+	EnqueueScheduledWorkflows(ctx context.Context, input EnqueueScheduledWorkflowsDBInput) ([]string, error)
 	TriggerSchedule(ctx context.Context, scheduleName string) (workflowID, shardKey string, err error)
 
 	// Applications
@@ -7874,19 +7874,6 @@ func (s *SysDB) UpdateSchedule(ctx context.Context, input UpdateScheduleDBInput)
 	return nil
 }
 
-func (s *SysDB) UpdateScheduleLastFiredAt(ctx context.Context, scheduleName string, lastFiredAt time.Time) error {
-	args := []any{lastFiredAt.Format(time.RFC3339Nano), scheduleName}
-	query := s.RenderSQL(`
-		UPDATE %sworkflow_schedules
-		SET last_fired_at = $1
-		WHERE schedule_name = $2`+andKey(s.globalKey(), &args), s.dialect.SchemaPrefix(s.schema))
-	_, err := s.pool.Exec(ctx, query, args...)
-	if err != nil {
-		return fmt.Errorf("failed to update schedule last_fired_at: %w", err)
-	}
-	return nil
-}
-
 type DeleteScheduleDBInput struct {
 	ScheduleName string
 	Tx           Tx // optional: run inside an existing transaction
@@ -7914,10 +7901,9 @@ type BackfillScheduleDBInput struct {
 	EndTime      time.Time
 }
 
+// BackfillSchedule enqueues a run for every tick after StartTime and before EndTime,
+// leaving last_fired_at alone. Returns every tick's workflow ID.
 func (s *SysDB) BackfillSchedule(ctx context.Context, input BackfillScheduleDBInput) ([]string, error) {
-	if s.encodeScheduledInput == nil {
-		return nil, errors.New("scheduled input encoder is not configured")
-	}
 	schedule, err := s.GetSchedule(ctx, GetScheduleDBInput{ScheduleName: input.ScheduleName})
 	if err != nil {
 		return nil, err
@@ -7930,95 +7916,24 @@ func (s *SysDB) BackfillSchedule(ctx context.Context, input BackfillScheduleDBIn
 	if schedule.CronTimezone != "" {
 		spec = "CRON_TZ=" + schedule.CronTimezone + " " + spec
 	}
-
 	scheduleEntry, err := models.NewScheduleCronParser().Parse(spec)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse cron schedule: %w", err)
 	}
 
-	queueName := models.InternalQueueName
-	if schedule.QueueName != "" {
-		queueName = schedule.QueueName
+	var ticks []ScheduledTick
+	for next := scheduleEntry.Next(input.StartTime); !next.IsZero() && next.Before(input.EndTime); next = scheduleEntry.Next(next) {
+		ticks = append(ticks, ScheduledTick{Schedule: *schedule, At: next})
 	}
-
-	// Claim the schedule if it doesn't have a registered app name
-	scheduleOwner := schedule.ApplicationName
-	if scheduleOwner == "" {
-		scheduleOwner = s.appName
-	}
-
-	// Backfilled workflows always run against the owner's latest registered
-	// version. If lookup fails (e.g. no versions registered yet) leave it unset.
-	var backfillAppVersion string
-	backfillLatest, err := RetryWithResult(ctx, func() (*VersionInfo, error) {
-		return s.GetLatestApplicationVersion(ctx, nil, scheduleOwner)
-	}, WithRetrierLogger(s.logger))
-	if err != nil {
-		s.logger.Error("failed to fetch latest application version for schedule backfill", "schedule", input.ScheduleName, "error", err)
-	} else if backfillLatest != nil {
-		backfillAppVersion = backfillLatest.Name
-	}
-
-	tx, err := s.pool.BeginTx(ctx, TxOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer tx.Rollback(ctx)
-
-	checkKey := ""
-	if schedule.ShardKey != "" {
-		checkKey = " AND shard_key = $2"
-	}
-	checkQuery := s.RenderSQL(`SELECT 1 FROM %sworkflow_status WHERE workflow_uuid = $1`+checkKey+` LIMIT 1`, s.dialect.SchemaPrefix(s.schema))
-
-	nextTime := scheduleEntry.Next(input.StartTime)
 	var workflowIDs []string
-
-	for nextTime.Before(input.EndTime) {
-		workflowID := fmt.Sprintf("sched-%s-%s", input.ScheduleName, nextTime.Format(time.RFC3339))
-		workflowIDs = append(workflowIDs, workflowID)
-
-		checkArgs := []any{workflowID}
-		if schedule.ShardKey != "" {
-			checkArgs = append(checkArgs, schedule.ShardKey)
+	for start := 0; start < len(ticks); start += ScheduleFireBatchSize {
+		ids, err := s.enqueueScheduledWorkflows(ctx, ctx, EnqueueScheduledWorkflowsDBInput{
+			Ticks: ticks[start:min(start+ScheduleFireBatchSize, len(ticks))],
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to enqueue backfill workflows: %w", err)
 		}
-		var dummy int
-		err := tx.QueryRow(ctx, checkQuery, checkArgs...).Scan(&dummy)
-		if err == nil {
-			nextTime = scheduleEntry.Next(nextTime)
-			continue
-		}
-		if err != pgx.ErrNoRows {
-			return nil, fmt.Errorf("failed to check workflow existence for %s: %w", workflowID, err)
-		}
-
-		encodedInput, serName, encErr := s.encodeScheduledInput(ctx, schedule.WorkflowName, nextTime, schedule.Context)
-		if encErr != nil {
-			return nil, fmt.Errorf("failed to encode scheduled workflow input for %s: %w", workflowID, encErr)
-		}
-
-		status := models.WorkflowStatus{
-			ID:                 workflowID,
-			Status:             models.WorkflowStatusEnqueued,
-			Name:               schedule.WorkflowName,
-			ClassName:          schedule.WorkflowClassName,
-			QueueName:          queueName,
-			Input:              encodedInput,
-			Serialization:      serName,
-			ApplicationVersion: backfillAppVersion,
-			ScheduleName:       input.ScheduleName,
-			ApplicationName:    scheduleOwner,
-			ShardKey:           schedule.ShardKey,
-		}
-		if _, err := s.InsertWorkflowStatus(ctx, InsertWorkflowStatusDBInput{Status: status, Tx: tx}); err != nil {
-			return nil, fmt.Errorf("failed to enqueue backfill workflow %s: %w", workflowID, err)
-		}
-
-		nextTime = scheduleEntry.Next(nextTime)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("failed to commit backfill transaction: %w", err)
+		workflowIDs = append(workflowIDs, ids...)
 	}
 	return workflowIDs, nil
 }

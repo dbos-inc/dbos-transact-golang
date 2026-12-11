@@ -7739,9 +7739,9 @@ func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
 	}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction))
 }
 
-// CreateSchedule creates a new schedule for a workflow. The reconciler loop
-// picks the new schedule up on its next tick and installs it in the cron
-// scheduler.
+// CreateSchedule creates a new schedule for a workflow. Every process's
+// scheduler arms it at its next poll, and the process holding the background
+// jobs lock fires it.
 //
 // The target workflow is identified by spec.WorkflowName, so schedules can be
 // created from a Client for workflows owned by any process or language. From a
@@ -7799,7 +7799,11 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 		}
 		defer tx.Rollback(c)
 
-		for _, spec := range schedules {
+		// Sorted, so concurrent writers lock schedule rows in one order.
+		sorted := slices.SortedStableFunc(slices.Values(schedules), func(a, b ScheduleSpec) int {
+			return strings.Compare(a.ScheduleName, b.ScheduleName)
+		})
+		for _, spec := range sorted {
 			workflowName, err := c.resolveScheduleWorkflowName(spec)
 			if err != nil {
 				return err

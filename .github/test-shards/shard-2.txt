@@ -1,3 +1,4 @@
+TestAHolderLosingTheLeaseMidPassFiresTheRest
 TestAPlainErrorReadBackIsStoredAsItsMessage
 TestApplicationNameListScoping
 TestApplicationNameQueueIsolation
@@ -34,6 +35,7 @@ TestGetStepAggregates
 TestGetWorkflowAggregates
 TestGoRunningStepsInsideGoRoutines
 TestLifecycleRequiresRootContext
+TestManySchedulesFireFromOneGoroutine
 TestMigrateSqliteConcurrent
 TestNewSystemDatabaseErrorPathNoDeadlock
 TestPartitionLimitsBoundBothScopes
@@ -51,10 +53,12 @@ TestRewindWorkflows
 TestSQLiteFoundation
 TestScheduleSpecApplicationName
 TestScheduleWithOptions
+TestScheduledRunsAreStampedFromTheDatabaseClock
 TestSendBulk
 TestSendIdempotencyKey
 TestSendRecv
 TestSendToForks
+TestShutdownWaitsForTheScheduledBatchInFlight
 TestSpecialSteps
 TestSuspendModeWiring
 TestSuspendedErrorNamesTheAwaitedWorkflow
