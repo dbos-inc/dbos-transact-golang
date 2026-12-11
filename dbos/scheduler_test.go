@@ -693,7 +693,7 @@ func seedPartitionAhead(t *testing.T, ctx Context, queueName, partitionKey, work
 // Only the lease holder fires, so after another process's backfill runs that process's cursor
 // ahead of the clock, the live ticks of a partition keep their tick order.
 func TestPartitionedLiveTicksKeepTickOrderAfterAnotherProcesssBackfill(t *testing.T) {
-	skipIfSqlite(t, "one process per database")
+	skipUnlessAdvisoryLocks(t)
 	local := setupDBOS(t, setupDBOSOptions{dropDB: true})
 	peer := setupDBOS(t, setupDBOSOptions{dropDB: false})
 	RegisterWorkflow(local, testWorkflowForSchedule)
