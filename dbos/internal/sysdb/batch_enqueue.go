@@ -45,9 +45,6 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 	if len(input.Workflows) == 0 {
 		return nil, nil
 	}
-	rows := make([]batchRow, len(input.Workflows))
-	counts := make(map[batchCursorKey]int64)
-	var keys []batchCursorKey
 	for i := range input.Workflows {
 		status := &input.Workflows[i]
 		if status.Status != models.WorkflowStatusEnqueued {
@@ -65,41 +62,12 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 		if status.ObjectName != "" && (status.ClassName != "" || status.ConfigName != nil) {
 			return nil, fmt.Errorf("EnqueueWorkflows does not combine a durable object with a class or config name, but %s has both", status.ID)
 		}
-		rows[i] = batchRow{status: status}
-		if status.QueuePartitionKey == "" {
-			continue
-		}
-		key := batchCursorKey{queueName: status.QueueName, partitionKey: status.QueuePartitionKey}
-		if _, ok := counts[key]; !ok {
-			keys = append(keys, key)
-		}
-		rows[i].keyed, rows[i].key, rows[i].index = true, key, counts[key]
-		counts[key]++
 	}
-	// A batch with no keyed row reads nothing.
-	var nowMs int64
-	var seeds map[batchCursorKey]int64
-	if len(keys) > 0 {
-		var err error
-		if nowMs, seeds, err = s.readClockAndSeeds(ctx, s.unseenBatchKeys(keys)); err != nil {
-			return nil, err
-		}
+	rows, keys, counts := keyedBatchRows(input.Workflows)
+	firsts, err := s.reserveCreatedAt(ctx, keys, counts)
+	if err != nil {
+		return nil, err
 	}
-	// Reserve each key's range and move its cursor past it before the insert: concurrent batches
-	// on a key get disjoint ranges, and a failed or unacknowledged batch leaves a gap.
-	firsts := make(map[batchCursorKey]int64, len(keys))
-	s.batchCursorsMu.Lock()
-	if s.batchCursors == nil {
-		s.batchCursors = make(map[batchCursorKey]int64)
-	}
-	for key, seed := range seeds {
-		s.batchCursors[key] = max(s.batchCursors[key], seed+1)
-	}
-	for _, key := range keys {
-		firsts[key] = max(nowMs, s.batchCursors[key])
-		s.batchCursors[key] = firsts[key] + counts[key]
-	}
-	s.batchCursorsMu.Unlock()
 
 	tx, err := s.pool.BeginTx(ctx, TxOptions{})
 	if err != nil {
@@ -207,6 +175,55 @@ func (s *SysDB) insertWorkflowBatch(ctx context.Context, tx Tx, rows []batchRow,
 		}
 	}
 	return inserted, nil
+}
+
+// keyedBatchRows wraps the statuses as batch rows, in order, keying each row that has a queue partition key.
+func keyedBatchRows(statuses []models.WorkflowStatus) ([]batchRow, []batchCursorKey, map[batchCursorKey]int64) {
+	rows := make([]batchRow, len(statuses))
+	counts := make(map[batchCursorKey]int64)
+	var keys []batchCursorKey
+	for i := range statuses {
+		status := &statuses[i]
+		rows[i] = batchRow{status: status}
+		if status.QueuePartitionKey == "" {
+			continue
+		}
+		key := batchCursorKey{queueName: status.QueueName, partitionKey: status.QueuePartitionKey}
+		if _, ok := counts[key]; !ok {
+			keys = append(keys, key)
+		}
+		rows[i].keyed, rows[i].key, rows[i].index = true, key, counts[key]
+		counts[key]++
+	}
+	return rows, keys, counts
+}
+
+// reserveCreatedAt reserves counts[key] consecutive created_at values for each key and returns each key's first.
+func (s *SysDB) reserveCreatedAt(ctx context.Context, keys []batchCursorKey, counts map[batchCursorKey]int64) (map[batchCursorKey]int64, error) {
+	// A batch with no keyed row reads nothing.
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	nowMs, seeds, err := s.readClockAndSeeds(ctx, s.unseenBatchKeys(keys))
+	if err != nil {
+		return nil, err
+	}
+	// Reserve each key's range and move its cursor past it before the insert: concurrent batches
+	// on a key get disjoint ranges, and a failed or unacknowledged batch leaves a gap.
+	firsts := make(map[batchCursorKey]int64, len(keys))
+	s.batchCursorsMu.Lock()
+	defer s.batchCursorsMu.Unlock()
+	if s.batchCursors == nil {
+		s.batchCursors = make(map[batchCursorKey]int64)
+	}
+	for key, seed := range seeds {
+		s.batchCursors[key] = max(s.batchCursors[key], seed+1)
+	}
+	for _, key := range keys {
+		firsts[key] = max(nowMs, s.batchCursors[key])
+		s.batchCursors[key] = firsts[key] + counts[key]
+	}
+	return firsts, nil
 }
 
 func (s *SysDB) unseenBatchKeys(keys []batchCursorKey) []batchCursorKey {
