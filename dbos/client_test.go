@@ -509,6 +509,50 @@ func TestClientEnqueue(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("EnqueueOntoAnObject", func(t *testing.T) {
+		// Nothing serves this queue: the rows stay ENQUEUED.
+		const objectQueue = "client-object-queue"
+		var enqueued []string
+		for _, enqueuer := range []Client{client, serverCtx} {
+			handle, err := Enqueue[string](enqueuer, objectQueue, "Inbox.receive", "hello", WithEnqueueObject("Inbox", "i1"))
+			require.NoError(t, err)
+			enqueued = append(enqueued, handle.GetWorkflowID())
+			status, err := handle.GetStatus()
+			require.NoError(t, err)
+			assert.Equal(t, WorkflowStatusEnqueued, status.Status)
+			assert.Equal(t, "Inbox", status.ObjectName)
+			assert.Equal(t, "i1", status.ObjectID)
+			assert.Empty(t, status.ClassName)
+			assert.Nil(t, status.ConfigName)
+
+			for _, refused := range []struct {
+				opts []EnqueueOption
+				msg  string
+			}{
+				{[]EnqueueOption{WithEnqueueObject("Inbox", "")}, "the object name and ID cannot be empty"},
+				{[]EnqueueOption{WithEnqueueObject("", "i1")}, "the object name and ID cannot be empty"},
+				{[]EnqueueOption{WithEnqueueObject("Inbox", "i1"), WithEnqueueClassName("Inbox")}, "cannot be combined with WithEnqueueClassName or WithEnqueueConfigName"},
+				{[]EnqueueOption{WithEnqueueObject("Inbox", "i1"), WithEnqueueConfigName("")}, "cannot be combined with WithEnqueueClassName or WithEnqueueConfigName"},
+			} {
+				_, err := Enqueue[string](enqueuer, objectQueue, "Inbox.receive", "refused", refused.opts...)
+				require.ErrorIs(t, err, ErrInvalidOption)
+				assert.Contains(t, err.Error(), refused.msg)
+			}
+		}
+
+		// A fork keeps the object.
+		forked, err := ForkWorkflow[string](client, ForkWorkflowInput{OriginalWorkflowID: enqueued[0], QueueName: objectQueue})
+		require.NoError(t, err)
+		enqueued = append(enqueued, forked.GetWorkflowID())
+		status, err := forked.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, enqueued[0], status.ForkedFrom)
+		assert.Equal(t, "Inbox", status.ObjectName)
+		assert.Equal(t, "i1", status.ObjectID)
+
+		require.NoError(t, CancelWorkflows(client, enqueued))
+	})
+
 	// Verify all queue entries are cleaned up
 	require.True(t, queueEntriesAreCleanedUp(serverCtx), "expected queue entries to be cleaned up after client tests")
 }

@@ -1672,10 +1672,10 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 	keyColumns, keyValues := "", ""
 	if shardKey != "" {
 		keyArgs = append(keyArgs, shardKey)
-		keyColumns, keyValues = "shard_key, ", "$29, "
+		keyColumns, keyValues = "shard_key, ", "$31, "
 		if parentShardKey != "" {
 			keyArgs = append(keyArgs, parentShardKey)
-			keyColumns, keyValues = keyColumns+"parent_shard_key, ", keyValues+"$30, "
+			keyColumns, keyValues = keyColumns+"parent_shard_key, ", keyValues+"$32, "
 		}
 	}
 	query := s.RenderSQL(`INSERT INTO %sworkflow_status (
@@ -1708,8 +1708,10 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
         schedule_name,
         debounce_deadline_epoch_ms,
         is_debounced,
-        application_name
-    ) VALUES(`+keyValues+`$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, %s, $11, %s, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+        application_name,
+        object_name,
+        object_id
+    ) VALUES(`+keyValues+`$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, %s, $11, %s, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
     ON CONFLICT (`+s.keyedColumns("workflow_uuid")+`)
         DO UPDATE SET creator_xid = workflow_status.creator_xid
         RETURNING status, name, class_name, config_name, queue_name, queue_partition_key, workflow_timeout_ms, workflow_deadline_epoch_ms, creator_xid`, s.dialect.SchemaPrefix(s.schema), nowMs, nowMs)
@@ -1761,6 +1763,8 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 		debounceDeadlineEpochMs,
 		input.Status.IsDebounced,
 		owner,
+		nonEmpty(input.Status.ObjectName),
+		nonEmpty(input.Status.ObjectID),
 	}
 	err = input.Tx.QueryRow(ctx, query, append(args, keyArgs...)...).Scan(
 		&result.Status,
@@ -1944,6 +1948,7 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 		"deduplication_id", "priority", "queue_partition_key", "forked_from", "parent_workflow_id",
 		"serialization", "delay_until_epoch_ms", "was_forked_from", "completed_at", "class_name", "config_name",
 		"attributes", "schedule_name", "debounce_deadline_epoch_ms", "is_debounced", "application_name",
+		"object_name", "object_id",
 	}
 	if s.sharded {
 		loadColumns = append(loadColumns, "shard_key", "parent_shard_key")
@@ -2148,6 +2153,7 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 		var scheduleName *string
 		var debounceDeadlineEpochMs *int64
 		var applicationName *string
+		var objectName, objectID *string
 		var shardKey, parentShardKey *string
 
 		// Build scan arguments dynamically based on loaded columns.
@@ -2159,6 +2165,7 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 			&deadlineMs, &startedAtMs, &deduplicationID, &wf.Priority, &queuePartitionKey, &forkedFrom, &parentWorkflowID,
 			&serialization, &delayUntilEpochMs, &wf.WasForkedFrom, &completedAtMs, &className, &wf.ConfigName,
 			&attributesJSON, &scheduleName, &debounceDeadlineEpochMs, &wf.IsDebounced, &applicationName,
+			&objectName, &objectID,
 		}
 		if s.sharded {
 			scanArgs = append(scanArgs, &shardKey, &parentShardKey)
@@ -2191,6 +2198,7 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 		if className != nil {
 			wf.ClassName = *className
 		}
+		wf.ObjectName, wf.ObjectID = derefStr(objectName), derefStr(objectID)
 		if assumedRole != nil {
 			wf.AssumedRole = *assumedRole
 		}
