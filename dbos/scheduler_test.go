@@ -698,10 +698,18 @@ func TestPartitionedLiveTicksKeepTickOrderAfterAnotherProcesssBackfill(t *testin
 	peer := setupDBOS(t, setupDBOSOptions{dropDB: false})
 	RegisterWorkflow(local, testWorkflowForSchedule)
 	RegisterWorkflow(peer, testWorkflowForSchedule)
-	require.NoError(t, Launch(local))
 	// Nothing serves this queue: the runs stay ENQUEUED.
 	const unserved, partition, name = "partition-unserved", "p", "partition-ticks"
 	const prefix = "sched-" + name + "-"
+	var peerFired atomic.Int32
+	spyOnEnqueues(peer, func(input sysdb.EnqueueScheduledWorkflowsDBInput) error {
+		for _, id := range tickWorkflowIDs(input) {
+			if strings.HasPrefix(id, prefix) {
+				peerFired.Add(1)
+			}
+		}
+		return nil
+	})
 	liveTicks := func(after time.Time) []WorkflowStatus {
 		wfs, err := ListWorkflows(local, WithFilterScheduleName(name))
 		require.NoError(t, err)
@@ -717,6 +725,10 @@ func TestPartitionedLiveTicksKeepTickOrderAfterAnotherProcesssBackfill(t *testin
 		return live
 	}
 
+	require.NoError(t, Launch(local))
+	require.Eventually(t, local.(*dbosContext).backgroundLease.held, 15*time.Second, 100*time.Millisecond)
+	// The peer takes part in the lease, and stands by while local holds it.
+	require.NoError(t, Launch(peer))
 	require.NoError(t, CreateSchedule(local, ScheduleSpec{
 		ScheduleName: name, Schedule: "* * * * * *", Workflow: testWorkflowForSchedule, QueueName: unserved, QueuePartitionKey: partition,
 	}))
@@ -725,16 +737,31 @@ func TestPartitionedLiveTicksKeepTickOrderAfterAnotherProcesssBackfill(t *testin
 		"the lease holder fires the schedule")
 
 	// The peer, which has not seen the partition, seeds its cursor an hour ahead and backfills from there.
-	seedPartitionAhead(t, local, unserved, partition, funcName(testWorkflowForSchedule))
+	seed := seedPartitionAhead(t, local, unserved, partition, funcName(testWorkflowForSchedule))
 	start := time.Now().Add(-time.Hour)
 	backfilled, err := BackfillSchedule(peer, name, start, start.Add(5*time.Second))
 	require.NoError(t, err)
 	require.NotEmpty(t, backfilled)
-	// The peer runs a scheduler too, standing by.
-	startScheduler(t, newScheduler(peer.(*dbosContext)), func() bool { return false })
+	slices.Sort(backfilled)
+	runs, err := ListWorkflows(local, WithFilterWorkflowIDs(append([]string{seed}, backfilled...)...))
+	require.NoError(t, err)
+	require.Len(t, runs, len(backfilled)+1)
+	createdAt := make(map[string]time.Time, len(runs))
+	for _, run := range runs {
+		createdAt[run.ID] = run.CreatedAt
+	}
+	previous, previousID := createdAt[seed], seed
+	for _, id := range backfilled {
+		assert.True(t, createdAt[id].After(previous), "backfilled run %s, created at %v, is not after %s, created at %v",
+			id, createdAt[id], previousID, previous)
+		previous, previousID = createdAt[id], id
+	}
 
 	backfilledAt := time.Now()
 	require.Eventually(t, func() bool { return len(liveTicks(backfilledAt)) >= 8 }, 20*time.Second, 100*time.Millisecond)
+	require.True(t, local.(*dbosContext).backgroundLease.held(), "local kept the lease")
+	assert.False(t, peer.(*dbosContext).backgroundLease.held(), "the peer stood by")
+	assert.Zero(t, peerFired.Load(), "the peer, standing by, enqueued live ticks")
 	live := liveTicks(started.Add(-time.Second))
 	for i := 1; i < len(live); i++ {
 		assert.True(t, live[i].CreatedAt.After(live[i-1].CreatedAt), "live tick %s, created at %v, is not after %s, created at %v",

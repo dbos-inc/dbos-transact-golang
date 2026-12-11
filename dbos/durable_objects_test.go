@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -952,6 +953,8 @@ func TestDurableObjectSchedules(t *testing.T) {
 	RegisterObjectWorkflow(dbosCtx, (*testTicker).Tick, WithWorkflowPortable())
 	RegisterDurableObject[testInbox](dbosCtx, "Inbox", nil)
 	RegisterWorkflow(dbosCtx, testWorkflowForSchedule)
+	const other = "ticker-other-workflow"
+	RegisterWorkflow(dbosCtx, testWorkflowForScheduleCustomName, WithWorkflowName(other))
 	mailbox, err := RegisterQueue(dbosCtx, "ticker-mailbox", WithPartitionConcurrency(1), WithQueueBasePollingInterval(10*time.Millisecond))
 	require.NoError(t, err)
 	require.NoError(t, Launch(dbosCtx))
@@ -1096,6 +1099,28 @@ func TestDurableObjectSchedules(t *testing.T) {
 		require.NoError(t, DeleteSchedule(dbosCtx, "ticker-apply"))
 	})
 
+	t.Run("ApplyKeepsEachWorkflow", func(t *testing.T) {
+		// Out of name order, each on a workflow of its own.
+		specs := []ScheduleSpec{
+			{ScheduleName: "ticker-each-c", Schedule: "0 0 0 1 1 *", Workflow: testWorkflowForSchedule},
+			{ScheduleName: "ticker-each-a", Schedule: "0 0 0 1 1 *", Workflow: (*testTicker).Tick,
+				ObjectName: "Ticker", ObjectID: "t6", QueueName: mailbox.GetName(), QueuePartitionKey: "t6"},
+			{ScheduleName: "ticker-each-b", Schedule: "0 0 0 1 1 *", WorkflowName: other},
+		}
+		require.NoError(t, ApplySchedules(dbosCtx, specs))
+		for _, want := range []struct{ name, workflow, objectName, objectID, partitionKey string }{
+			{"ticker-each-c", funcName(testWorkflowForSchedule), "", "", ""},
+			{"ticker-each-a", tick, "Ticker", "t6", "t6"},
+			{"ticker-each-b", other, "", "", ""},
+		} {
+			schedule, err := GetSchedule(dbosCtx, want.name)
+			require.NoError(t, err)
+			assert.Equal(t, []string{want.workflow, want.objectName, want.objectID, want.partitionKey},
+				[]string{schedule.WorkflowName, schedule.ObjectName, schedule.ObjectID, schedule.QueuePartitionKey}, want.name)
+			require.NoError(t, DeleteSchedule(dbosCtx, want.name))
+		}
+	})
+
 	t.Run("TickAfterBackfill", func(t *testing.T) {
 		// Nothing serves this queue: the runs stay ENQUEUED. The partition's cursor starts an hour ahead of the clock.
 		const unserved = "ticker-unserved"
@@ -1110,7 +1135,27 @@ func TestDurableObjectSchedules(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, backfilled)
 
-		// A live tick after the backfill sorts after every backfilled run.
+		// The backfilled runs are stamped from the seeded partition: above the seeded row, in tick order.
+		slices.Sort(backfilled)
+		createdAtOf := func(ids ...string) map[string]time.Time {
+			runs, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDs(ids...))
+			require.NoError(t, err)
+			require.Len(t, runs, len(ids))
+			createdAt := make(map[string]time.Time, len(runs))
+			for _, run := range runs {
+				createdAt[run.ID] = run.CreatedAt
+			}
+			return createdAt
+		}
+		createdAt := createdAtOf(append([]string{ahead}, backfilled...)...)
+		previous, previousID := createdAt[ahead], ahead
+		for _, id := range backfilled {
+			assert.True(t, createdAt[id].After(previous), "backfilled run %s, created at %v, is not after %s, created at %v",
+				id, createdAt[id], previousID, previous)
+			previous, previousID = createdAt[id], id
+		}
+
+		// A live tick after the backfill sorts after the last backfilled run.
 		c := dbosCtx.(*dbosContext)
 		tickTime := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
 		ticked, err := c.systemDB.EnqueueScheduledWorkflows(c, sysdb.EnqueueScheduledWorkflowsDBInput{
@@ -1119,19 +1164,13 @@ func TestDurableObjectSchedules(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Len(t, ticked, 1)
-		runs, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDs(append([]string{ticked[0], ahead}, backfilled...)...))
-		require.NoError(t, err)
-		require.Len(t, runs, len(backfilled)+2)
-		createdAt := make(map[string]time.Time, len(runs))
-		for _, run := range runs {
-			createdAt[run.ID] = run.CreatedAt
-		}
-		for _, id := range backfilled {
-			assert.True(t, createdAt[ticked[0]].After(createdAt[id]), "the tick, created at %v, is not after backfilled run %s, created at %v", createdAt[ticked[0]], id, createdAt[id])
-		}
+		last := backfilled[len(backfilled)-1]
+		createdAt = createdAtOf(ticked[0], last)
+		assert.True(t, createdAt[ticked[0]].After(createdAt[last]), "the tick, created at %v, is not after the last backfilled run %s, created at %v",
+			createdAt[ticked[0]], last, createdAt[last])
 
-		for _, run := range runs {
-			require.NoError(t, CancelWorkflow(dbosCtx, run.ID))
+		for _, id := range append([]string{ticked[0], ahead}, backfilled...) {
+			require.NoError(t, CancelWorkflow(dbosCtx, id))
 		}
 		require.NoError(t, DeleteSchedule(dbosCtx, "ticker-t9"))
 	})
