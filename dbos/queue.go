@@ -1146,6 +1146,12 @@ func (qr *queueRunner) startDequeuedWorkflows(ctx *dbosContext, queueLogger *slo
 			continue
 		}
 
+		// No durable object type is registered in this process: a row that names one is not in the registry.
+		if status.ObjectName != "" {
+			queueLogger.Error("Workflow not found in registry", "workflow_name", status.Name, "object_name", status.ObjectName)
+			continue
+		}
+
 		// Find the workflow in the registry. Configured instance workflows are
 		// registered under a name qualified with their config name.
 		lookupName := status.Name

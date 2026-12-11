@@ -553,6 +553,26 @@ func TestClientEnqueue(t *testing.T) {
 		require.NoError(t, CancelWorkflows(client, enqueued))
 	})
 
+	t.Run("ObjectRowIsNotRunAsAPlainWorkflow", func(t *testing.T) {
+		// A row on an object under a plain workflow's name, on a served queue, then a plain row behind it.
+		onObject, err := Enqueue[string](client, queue.GetName(), "QuickWorkflow", "object",
+			WithEnqueueObject("Inbox", "i1"), WithEnqueueApplicationVersion(serverCtx.GetApplicationVersion()))
+		require.NoError(t, err)
+		plain, err := Enqueue[string](client, queue.GetName(), "QuickWorkflow", "plain",
+			WithEnqueueApplicationVersion(serverCtx.GetApplicationVersion()))
+		require.NoError(t, err)
+		result, err := plain.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, "quick: plain", result)
+
+		// Claimed before the plain row, and not run.
+		status, err := onObject.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, WorkflowStatusPending, status.Status)
+		assert.Nil(t, status.Output)
+		require.NoError(t, CancelWorkflow(client, onObject.GetWorkflowID()))
+	})
+
 	// Verify all queue entries are cleaned up
 	require.True(t, queueEntriesAreCleanedUp(serverCtx), "expected queue entries to be cleaned up after client tests")
 }
