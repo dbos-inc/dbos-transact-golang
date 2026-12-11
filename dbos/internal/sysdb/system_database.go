@@ -1875,6 +1875,8 @@ type ListWorkflowsDBInput struct {
 	IsDebounced        *bool
 	ShardKeys          []string
 	ParentShardKeys    []string
+	ObjectName         []string
+	ObjectID           []string
 	Limit              *int
 	Offset             *int
 	SortDesc           bool
@@ -1944,7 +1946,8 @@ func (s *SysDB) ListWorkflows(ctx context.Context, input ListWorkflowsDBInput) (
 	return rows, nil
 }
 
-func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, idGroups map[string][]string) ([]models.WorkflowStatus, error) {
+// listWorkflowsQuery builds the statement listWorkflows runs, rendered for the dialect.
+func (s *SysDB) listWorkflowsQuery(input ListWorkflowsDBInput, idGroups map[string][]string) (string, []any, error) {
 	qb := newQueryBuilder(s.dialect)
 
 	// Build the base query with conditional column selection
@@ -2034,6 +2037,12 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 	if len(input.ScheduleName) > 0 {
 		qb.addWhereAny("schedule_name", input.ScheduleName)
 	}
+	if len(input.ObjectName) > 0 {
+		qb.addWhereAny("object_name", input.ObjectName)
+	}
+	if len(input.ObjectID) > 0 {
+		qb.addWhereAny("object_id", input.ObjectID)
+	}
 	// ID-keyed reads shouldn't be defaulted to this application.
 	appNames := input.ApplicationName
 	if appNames == nil && len(input.WorkflowIDs) == 0 {
@@ -2076,11 +2085,11 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 	}
 	if len(input.Attributes) > 0 {
 		if !s.dialect.SupportsAttributesContainment() {
-			return nil, fmt.Errorf("filtering workflows by attributes is not supported on %s; use a Postgres system database to filter by attributes", s.dialect.Name())
+			return "", nil, fmt.Errorf("filtering workflows by attributes is not supported on %s; use a Postgres system database to filter by attributes", s.dialect.Name())
 		}
 		attributesJSON, err := json.Marshal(input.Attributes)
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal attributes filter: %w", err)
+			return "", nil, fmt.Errorf("failed to marshal attributes filter: %w", err)
 		}
 		// JSONB containment (@>), served by the GIN index on the attributes column
 		qb.argCounter++
@@ -2117,15 +2126,21 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 		query += fmt.Sprintf(" OFFSET $%d", qb.argCounter)
 		qb.args = append(qb.args, *input.Offset)
 	}
+	return s.dialect.RewriteQuery(query), qb.args, nil
+}
+
+func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, idGroups map[string][]string) ([]models.WorkflowStatus, error) {
+	query, args, err := s.listWorkflowsQuery(input, idGroups)
+	if err != nil {
+		return nil, err
+	}
 
 	// Execute the query against the input tx if provided, else the pool.
-	query = s.dialect.RewriteQuery(query)
 	var rows Rows
-	var err error
 	if input.Tx != nil {
-		rows, err = input.Tx.Query(ctx, query, qb.args...)
+		rows, err = input.Tx.Query(ctx, query, args...)
 	} else {
-		rows, err = s.pool.Query(ctx, query, qb.args...)
+		rows, err = s.pool.Query(ctx, query, args...)
 	}
 
 	if err != nil {
