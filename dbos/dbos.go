@@ -323,6 +323,11 @@ type Context interface {
 	// Durable objects
 	Ref(_ Context, objectType reflect.Type, objectID string) (any, error) // Build the object with an ID of a registered durable object type, given as its pointer type; call dbos.Ref[T] instead
 
+	// Durable object state
+	GetObjectState(_ Context, object any, key string) (any, bool, error)                              // Read one key of a durable object's state; returns an opaque envelope, call dbos.GetObjectState[T] instead
+	GetObjectStates(_ Context, object any, keys []string) (map[string]any, error)                     // Read keys of a durable object's state, leaving out unset ones; returns opaque envelopes, call dbos.GetObjectStates[T] instead
+	ObjectStateKeys(_ Context, object any) ([]string, error)                                          // List the keys set in a durable object's state, sorted
+
 	// Workflow management
 	RecoverWorkflows(_ Context, executorIDs []string) ([]WorkflowHandle[any], error) // Re-enqueue the given executors' PENDING workflows, on every application version, and return their handles (not available within workflows)
 
