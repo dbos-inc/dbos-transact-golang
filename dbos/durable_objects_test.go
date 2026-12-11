@@ -423,3 +423,121 @@ func TestDurableObjectWorkflows(t *testing.T) {
 
 	require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up")
 }
+
+// On a queue partitioned by object ID with partition concurrency 1, each object runs one
+// workflow at a time, an init function that fails fails its workflow, and one that blocks
+// does not hold up another object.
+func TestDurableObjectQueues(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
+
+	var mu sync.Mutex
+	failing, blocking := false, false
+	building, releaseBuild := NewEvent(), NewEvent()
+	RegisterDurableObject(dbosCtx, "Agent", func(a *testAgent) error {
+		mu.Lock()
+		fail, block := failing, blocking
+		mu.Unlock()
+		if fail {
+			return errors.New("dependency unavailable")
+		}
+		if block && a.ObjectID() == "slow" {
+			building.Set()
+			releaseBuild.Wait()
+		}
+		a.builtFor = a.ObjectID()
+		return nil
+	})
+	RegisterObjectWorkflow(dbosCtx, (*testAgent).OnMessage)
+	RegisterObjectWorkflow(dbosCtx, (*testAgent).Block)
+	mailbox, err := RegisterQueue(dbosCtx, "object-mailbox", WithPartitionConcurrency(1), WithQueueBasePollingInterval(10*time.Millisecond))
+	require.NoError(t, err)
+	require.NoError(t, Launch(dbosCtx))
+
+	ref := func(id string) *testAgent {
+		object, err := Ref[testAgent](dbosCtx, id)
+		require.NoError(t, err)
+		return object
+	}
+	send := func(object *testAgent, text string) WorkflowHandle[string] {
+		handle, err := RunWorkflow(dbosCtx, object.OnMessage, text, WithQueue(mailbox), WithQueuePartitionKey(object.ObjectID()), WithRunObject(object))
+		require.NoError(t, err)
+		return handle
+	}
+
+	t.Run("OneWorkflowPerObject", func(t *testing.T) {
+		objectGates = map[string]objectGate{}
+		release := NewEvent()
+		for _, tag := range []string{"a1", "a2", "b1"} {
+			objectGates[tag] = objectGate{started: NewEvent(), release: release}
+		}
+		a, b := ref("a"), ref("b")
+		var handles []WorkflowHandle[string]
+		for _, call := range []struct {
+			object *testAgent
+			tag    string
+		}{{a, "a1"}, {a, "a2"}, {b, "b1"}} {
+			handle, err := RunWorkflow(dbosCtx, call.object.Block, call.tag, WithQueue(mailbox), WithQueuePartitionKey(call.object.ObjectID()), WithRunObject(call.object))
+			require.NoError(t, err)
+			handles = append(handles, handle)
+		}
+		// The other object's workflow runs alongside, but a's second waits for its first.
+		objectGates["a1"].started.Wait()
+		objectGates["b1"].started.Wait()
+		status, err := handles[1].GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, WorkflowStatusEnqueued, status.Status)
+		release.Set()
+		for i, want := range []string{"a1", "a2", "b1"} {
+			result, err := handles[i].GetResult(WithHandleTimeout(objectTestWait))
+			require.NoError(t, err)
+			assert.Equal(t, want, result)
+		}
+	})
+
+	t.Run("FailingInitFailsTheWorkflow", func(t *testing.T) {
+		flaky := ref("f")
+		mu.Lock()
+		failing = true
+		mu.Unlock()
+		first := send(flaky, "1")
+		_, err := first.GetResult(WithHandleTimeout(objectTestWait))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "dependency unavailable")
+		status, err := first.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, WorkflowStatusError, status.Status)
+
+		// The object's partition is free again, and a fork re-runs the failed call.
+		mu.Lock()
+		failing = false
+		mu.Unlock()
+		result, err := send(flaky, "2").GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, "f:2/f", result)
+		forked, err := ForkWorkflow[string](dbosCtx, ForkWorkflowInput{OriginalWorkflowID: first.GetWorkflowID()})
+		require.NoError(t, err)
+		result, err = forked.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, "f:1/f", result)
+	})
+
+	t.Run("BlockedInitDoesNotHoldUpAnotherObject", func(t *testing.T) {
+		slow, fast := ref("slow"), ref("fast")
+		mu.Lock()
+		blocking = true
+		mu.Unlock()
+		slowHandle := send(slow, "s")
+		building.Wait()
+		// The init function blocks a dequeued workflow, not the queue's dispatch.
+		fastResult, err := send(fast, "x").GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, "fast:x/fast", fastResult)
+		releaseBuild.Set()
+		slowResult, err := slowHandle.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, "slow:s/slow", slowResult)
+	})
+
+	require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up")
+}

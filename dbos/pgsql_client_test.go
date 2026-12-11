@@ -145,6 +145,10 @@ func TestPgsqlClient(t *testing.T) {
 	}
 	RegisterWorkflow(serverCtx, recvWorkflow, WithWorkflowName("pgsql_recv_test"))
 
+	// A durable object's method, which returns "<object ID>:<input>".
+	RegisterDurableObject[testInbox](serverCtx, "SqlEnqueued", nil)
+	RegisterObjectWorkflow(serverCtx, (*testInbox).Receive, WithWorkflowName("SqlEnqueued.run"))
+
 	err = Launch(serverCtx)
 	require.NoError(t, err)
 
@@ -447,6 +451,22 @@ func TestPgsqlClient(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), refused.msg)
 		}
+
+		t.Run("RunsOnTheObject", func(t *testing.T) {
+			wfID, err := callEnqueueWorkflow(context.Background(), pool, schema, map[string]any{
+				"workflow_name":   "SqlEnqueued.run",
+				"queue_name":      queue.GetName(),
+				"positional_args": []string{`"v"`},
+				"object_name":     "SqlEnqueued",
+				"object_id":       "s1",
+			})
+			require.NoError(t, err)
+			handle, err := RetrieveWorkflow[string](serverCtx, wfID)
+			require.NoError(t, err)
+			result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+			require.NoError(t, err)
+			assert.Equal(t, "s1:v", result, "the dequeued workflow runs on the object with the enqueued ID")
+		})
 
 		t.Run("NoOtherOverload", func(t *testing.T) {
 			skipIfCockroach(t, "reads the function's arity from Postgres' pg_proc")

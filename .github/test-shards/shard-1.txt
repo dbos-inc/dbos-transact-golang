@@ -24,6 +24,7 @@ TestDebounceDeadlineCapsBounce
 TestDebounceKeyConflicts
 TestDebouncerClient
 TestDirectRunPortableWorkflow
+TestDurableObjectQueues
 TestEnablePatchingIsDeprecated
 TestForkPreservesSerialization
 TestGetEventStaleExecutionRefusesOwnerCheckpoint

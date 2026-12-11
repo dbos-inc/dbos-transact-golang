@@ -152,6 +152,19 @@ func (c *dbosContext) loadWorkflowEntry(fqn string) (WorkflowRegistryEntry, bool
 	return WorkflowRegistryEntry{}, false
 }
 
+// objectWorkflowEntry returns the entry of a method registered on the object type objectName under workflowName.
+func (c *dbosContext) objectWorkflowEntry(objectName, workflowName string) (WorkflowRegistryEntry, bool) {
+	fqn, ok := c.durableObjects.method(objectName, workflowName)
+	if !ok {
+		return WorkflowRegistryEntry{}, false
+	}
+	entry, ok := c.workflowRegistry.Load(fqn)
+	if !ok {
+		return WorkflowRegistryEntry{}, false
+	}
+	return entry.(WorkflowRegistryEntry), true
+}
+
 // checkRunObject checks WithRunObject against the workflow's object type, and returns the object's identity.
 func checkRunObject(objectType *durableObjectType, workflowName string, object durableObjectRef) (*models.EnqueueObject, error) {
 	if objectType == nil {
