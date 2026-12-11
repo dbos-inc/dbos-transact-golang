@@ -576,8 +576,9 @@ func (p *slowTxPool) BeginTx(ctx context.Context, opts sysdb.TxOptions) (sysdb.T
 	return tx, nil
 }
 
-// A scheduled run's created_at, updated_at and input retention_timestamp are the
-// database's time, not the firing process's.
+// A scheduled run's created_at, updated_at and input retention_timestamp are the database's
+// clock at the insert statement, not the transaction's start, which slowTxPool reads a second
+// before handing the transaction over, nor the firing process's clock.
 func TestScheduledRunsAreStampedFromTheDatabaseClock(t *testing.T) {
 	skipIfSqlite(t, "SQLite's clock is the process's")
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true})
@@ -615,7 +616,7 @@ func TestScheduledRunsAreStampedFromTheDatabaseClock(t *testing.T) {
 	require.Len(t, stamps, 3)
 	for _, stamp := range stamps {
 		for _, ms := range stamp {
-			assert.True(t, ms >= slow.txNow[0] && ms <= after, "stamp %d is outside the batch's transaction [%d, %d]", ms, slow.txNow[0], after)
+			assert.True(t, ms > slow.txNow[0] && ms <= after, "stamp %d is not the statement's clock, within (%d, %d]", ms, slow.txNow[0], after)
 		}
 	}
 }

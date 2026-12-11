@@ -111,7 +111,6 @@ func (s *SysDB) EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBIn
 }
 
 // insertWorkflowBatch inserts the rows and their inputs in tx, skipping existing IDs, and returns the IDs inserted.
-// A keyed row's created_at counts up from its key's entry in firsts; any other row's is the statement time.
 func (s *SysDB) insertWorkflowBatch(ctx context.Context, tx Tx, rows []batchRow, firsts map[batchCursorKey]int64) (map[string]bool, error) {
 	// One global insert order, so batches overlapping across processes wait on each other instead of deadlocking.
 	slices.SortStableFunc(rows, func(a, b batchRow) int { return strings.Compare(a.status.ID, b.status.ID) })
