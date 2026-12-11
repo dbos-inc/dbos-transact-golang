@@ -4846,6 +4846,7 @@ type GetWorkflowAggregatesDBInput struct {
 	GroupByExecutorID         bool
 	GroupByApplicationVersion bool
 	GroupByApplicationName    bool
+	GroupByObjectName         bool
 	SelectCount               bool
 	SelectMinCreatedAt        bool
 	SelectMaxQueueWaitMs      bool
@@ -4868,6 +4869,8 @@ type GetWorkflowAggregatesDBInput struct {
 	ForkedFrom                []string
 	ParentWorkflowID          []string
 	ApplicationName           []string
+	ObjectName                []string
+	ObjectID                  []string
 	WasForkedFrom             *bool
 	IsFork                    *bool
 	HasParent                 *bool
@@ -4904,6 +4907,9 @@ func (s *SysDB) GetWorkflowAggregates(ctx context.Context, input GetWorkflowAggr
 	}
 	if input.GroupByApplicationName {
 		groups = append(groups, groupCol{name: "application_name", expr: "application_name"})
+	}
+	if input.GroupByObjectName {
+		groups = append(groups, groupCol{name: "object_name", expr: "object_name"})
 	}
 
 	qb := newQueryBuilder(s.dialect)
@@ -4971,6 +4977,12 @@ func (s *SysDB) GetWorkflowAggregates(ctx context.Context, input GetWorkflowAggr
 	}
 	if len(input.ParentWorkflowID) > 0 {
 		qb.addWhereAny("parent_workflow_id", input.ParentWorkflowID)
+	}
+	if len(input.ObjectName) > 0 {
+		qb.addWhereAny("object_name", input.ObjectName)
+	}
+	if len(input.ObjectID) > 0 {
+		qb.addWhereAny("object_id", input.ObjectID)
 	}
 	if input.WasForkedFrom != nil {
 		qb.addWhere("was_forked_from", *input.WasForkedFrom)

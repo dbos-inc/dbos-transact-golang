@@ -7362,6 +7362,7 @@ func (c *dbosContext) GetWorkflowAggregates(_ Client, input GetWorkflowAggregate
 		GroupByExecutorID:         input.GroupByExecutorID,
 		GroupByApplicationVersion: input.GroupByApplicationVersion,
 		GroupByApplicationName:    input.GroupByApplicationName,
+		GroupByObjectName:         input.GroupByObjectName,
 		SelectCount:               input.SelectCount,
 		SelectMinCreatedAt:        input.SelectMinCreatedAt,
 		SelectMaxQueueWaitMs:      input.SelectMaxQueueWaitMs,
@@ -7384,6 +7385,8 @@ func (c *dbosContext) GetWorkflowAggregates(_ Client, input GetWorkflowAggregate
 		ForkedFrom:                input.ForkedFrom,
 		ParentWorkflowID:          input.ParentWorkflowID,
 		ApplicationName:           input.ApplicationName,
+		ObjectName:                input.ObjectName,
+		ObjectID:                  input.ObjectID,
 		WasForkedFrom:             input.WasForkedFrom,
 		IsFork:                    input.IsFork,
 		HasParent:                 input.HasParent,
@@ -7410,13 +7413,14 @@ func (c *dbosContext) GetWorkflowAggregates(_ Client, input GetWorkflowAggregate
 // At least one GroupBy* flag in the input must be true, or TimeBucketSize must be > 0.
 // Filter fields (Status, StartTime, EndTime, Name, ApplicationVersion, ExecutorID,
 // QueueName, WorkflowIDPrefix, WorkflowIDs, AuthenticatedUser, ForkedFrom,
-// ParentWorkflowID, WasForkedFrom, IsFork, HasParent, Attributes) narrow which workflows are
-// counted before grouping. Attributes filtering requires a Postgres-compatible system database.
+// ParentWorkflowID, ObjectName, ObjectID, WasForkedFrom, IsFork, HasParent, Attributes) narrow
+// which workflows are counted before grouping. Attributes filtering requires a
+// Postgres-compatible system database.
 //
 // At least one Select* flag must be true. Returns one WorkflowAggregateRow per non-empty
 // group. Each row's Group map contains an entry per enabled grouping column ("status",
 // "name", "queue_name", "executor_id", "application_version", "application_name",
-// "time_bucket"). Map values are
+// "object_name", "time_bucket"). Map values are
 // pointers to allow representing NULL grouping values (e.g. workflows without a queue_name).
 // Count, MinCreatedAt, MaxQueueWaitMs and MaxTotalLatencyMs are populated only for the
 // corresponding enabled Select* flag; the rest are nil.
