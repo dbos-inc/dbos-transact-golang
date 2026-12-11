@@ -138,6 +138,14 @@ func PgxPool(p Pool) *pgxpool.Pool {
 // NewPgxTx wraps a pgx transaction the caller owns so it satisfies Tx.
 func NewPgxTx(tx pgx.Tx) Tx { return &pgxTxAdapter{tx: tx} }
 
+// PgxTx unwraps the underlying pgx.Tx. Returns nil if the Tx is not pgx-backed.
+func PgxTx(tx Tx) pgx.Tx {
+	if a, ok := tx.(*pgxTxAdapter); ok {
+		return a.tx
+	}
+	return nil
+}
+
 type pgxTxAdapter struct{ tx pgx.Tx }
 
 func (t *pgxTxAdapter) Exec(ctx context.Context, q string, args ...any) (Result, error) {
@@ -278,6 +286,14 @@ func SameEngine(a, b Pool) bool {
 
 // NewSQLTx wraps a database/sql transaction the caller owns so it satisfies Tx.
 func NewSQLTx(tx *sql.Tx) Tx { return &sqlTxAdapter{tx: tx} }
+
+// SQLTx unwraps the underlying *sql.Tx, or returns nil if not sql-backed.
+func SQLTx(tx Tx) *sql.Tx {
+	if a, ok := tx.(*sqlTxAdapter); ok {
+		return a.tx
+	}
+	return nil
+}
 
 type sqlTxAdapter struct{ tx *sql.Tx }
 
