@@ -689,6 +689,35 @@ func TestDurableObjectQueues(t *testing.T) {
 		assert.Equal(t, "f:1/f", result)
 	})
 
+	t.Run("ForkKeepsTheObjectAndItsPartition", func(t *testing.T) {
+		// A fork, alone or in a bulk call, takes its own original's object, queue, partition key, and priority.
+		var originals []string
+		for i, object := range []*testAgent{ref("k1"), ref("k2")} {
+			handle, err := RunWorkflow(dbosCtx, object.OnMessage, "m", WithQueue(mailbox), WithQueuePartitionKey(object.ObjectID()), WithPriority(uint(i+1)), WithRunObject(object))
+			require.NoError(t, err)
+			_, err = handle.GetResult(WithHandleTimeout(objectTestWait))
+			require.NoError(t, err)
+			originals = append(originals, handle.GetWorkflowID())
+		}
+		single, err := ForkWorkflow[string](dbosCtx, ForkWorkflowInput{OriginalWorkflowID: originals[0]})
+		require.NoError(t, err)
+		bulk, err := ForkWorkflows[string](dbosCtx, ForkWorkflowsInput{Workflows: []ForkWorkflowSpec{{OriginalWorkflowID: originals[0]}, {OriginalWorkflowID: originals[1]}}})
+		require.NoError(t, err)
+		want := [][]any{
+			{"Agent", "k1", mailbox.GetName(), "k1", 1},
+			{"Agent", "k1", mailbox.GetName(), "k1", 1},
+			{"Agent", "k2", mailbox.GetName(), "k2", 2},
+		}
+		for i, fork := range append([]WorkflowHandle[string]{single}, bulk...) {
+			result, err := fork.GetResult(WithHandleTimeout(objectTestWait))
+			require.NoError(t, err)
+			assert.Equal(t, fmt.Sprintf("%s:m/%s", want[i][1], want[i][1]), result)
+			status, err := fork.GetStatus()
+			require.NoError(t, err)
+			assert.Equal(t, want[i], []any{status.ObjectName, status.ObjectID, status.QueueName, status.QueuePartitionKey, status.Priority}, "fork %d", i)
+		}
+	})
+
 	t.Run("BlockedInitDoesNotHoldUpAnotherObject", func(t *testing.T) {
 		slow, fast := ref("slow"), ref("fast")
 		mu.Lock()
