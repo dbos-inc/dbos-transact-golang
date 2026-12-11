@@ -1000,6 +1000,23 @@ func RegisterWorkflow[P any, R any](ctx Context, fn Workflow[P, R], opts ...Work
 		fqn = instanceQualifiedName(fqn, configName)
 	}
 
+	typedErasedWorkflow, registeredWorkflow := workflowFuncs(fqn, fn)
+	registerWorkflow(ctx, WorkflowRegistryEntry{
+		typeErasedFn: typedErasedWorkflow,
+		workflowFn:   registeredWorkflow,
+		FQN:          fqn,
+		MaxRetries:   registrationParams.maxRetries,
+		Name:         registrationParams.name,
+		ClassName:    className,
+		ConfigName:   configName,
+		autoUpgrade:  registrationParams.autoUpgrade,
+		portable:     registrationParams.portable,
+	})
+
+}
+
+// workflowFuncs returns a workflow's two type-erased forms, for an encoded input and for a raw one.
+func workflowFuncs[P any, R any](fqn string, fn Workflow[P, R]) (typeErasedWorkflowFunc, WorkflowFunc) {
 	// Register a type-erased version of the durable workflow for the queue runner.
 	// Input will always come, encoded, from the database, so we decode it into the target type (captured by this wrapped closure)
 	// inputSerialization is the DB-stored serialization format for the encoded input.
@@ -1036,19 +1053,7 @@ func RegisterWorkflow[P any, R any](ctx Context, fn Workflow[P, R], opts ...Work
 		}
 		return fn(ctx, typedInput)
 	})
-
-	registerWorkflow(ctx, WorkflowRegistryEntry{
-		typeErasedFn: typedErasedWorkflow,
-		workflowFn:   registeredWorkflow,
-		FQN:          fqn,
-		MaxRetries:   registrationParams.maxRetries,
-		Name:         registrationParams.name,
-		ClassName:    className,
-		ConfigName:   configName,
-		autoUpgrade:  registrationParams.autoUpgrade,
-		portable:     registrationParams.portable,
-	})
-
+	return typedErasedWorkflow, registeredWorkflow
 }
 
 // resolveWorkflowName returns either the FQN or the custom name of a function, if present in the workflow registry
