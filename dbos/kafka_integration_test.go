@@ -500,7 +500,7 @@ func TestKafkaRuntimeAccessors(t *testing.T) {
 			assert.NotContains(t, err.Error(), "scheduled workflows")
 		}
 		// The scheduler's resolution keeps its hint.
-		_, err = c.resolveWorkflowName(unregistered)
+		_, err = c.resolveScheduleWorkflowName(ScheduleSpec{Workflow: func(ctx Context, _ ScheduledWorkflowInput) (string, error) { return "", nil }})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "scheduled workflows")
 	})
