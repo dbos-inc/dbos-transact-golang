@@ -773,6 +773,10 @@ func TestClassifyBounce(t *testing.T) {
 		"a same-name debounced holder that left DELAYED mid-bounce is retried")
 	assert.Equal(t, bounceRetry, classifyBounce(&sysdb.DebounceResult{HolderWorkflowID: &id, HolderIsDebounced: true, HolderWorkflowName: "wf"}, "wf", appA),
 		"an unclaimed same-name debounced holder is extendable, so the miss was a transient race")
+	assert.Equal(t, bounceRaise, classifyBounce(&sysdb.DebounceResult{HolderWorkflowID: &id, HolderIsDebounced: true, HolderWorkflowName: "wf", HolderIdentityMatches: new(false)}, "wf", appA),
+		"a same-name debounced holder on another durable object is a key collision")
+	assert.Equal(t, bounceRetry, classifyBounce(&sysdb.DebounceResult{HolderWorkflowID: &id, HolderIsDebounced: true, HolderWorkflowName: "wf", HolderIdentityMatches: new(true)}, "wf", appA),
+		"a same-name debounced holder on the same durable object is retried")
 }
 
 // TestDebounceDeadlineCapsBounce verifies a bounce cannot push the start past
