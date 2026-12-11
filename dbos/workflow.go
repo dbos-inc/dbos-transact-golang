@@ -7788,7 +7788,12 @@ func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
 // The target workflow is identified by spec.WorkflowName, so schedules can be
 // created from a Client for workflows owned by any process or language. From a
 // Context, spec.Workflow can reference a registered Go workflow function
-// directly instead.
+// directly instead. A durable object's workflow method runs on the object that
+// spec.ObjectName and spec.ObjectID name: from a Context, spec.Workflow takes its
+// method expression, such as (*Ticker).Tick, and refuses a method value; from a
+// Client, spec.WorkflowName takes its registered name. A sharded system database
+// refuses a schedule on a durable object. On a partitioned queue, spec.QueuePartitionKey
+// gives the partition its runs are enqueued under.
 //
 // Example:
 //
@@ -7797,6 +7802,16 @@ func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
 //	    Workflow:     myWorkflow,
 //	    Schedule:     "*/5 * * * *",
 //	    Context:      "my context",
+//	})
+//
+//	err = dbos.CreateSchedule(ctx, dbos.ScheduleSpec{
+//	    ScheduleName:      "ticker-t1",
+//	    Workflow:          (*Ticker).Tick,
+//	    ObjectName:        "Ticker",
+//	    ObjectID:          "t1",
+//	    Schedule:          "* * * * * *",
+//	    QueueName:         "ticker-mailbox",
+//	    QueuePartitionKey: "t1",
 //	})
 func CreateSchedule(ctx Client, spec ScheduleSpec) error {
 	if ctx == nil {
@@ -7822,6 +7837,7 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 		return nil
 	}
 
+	workflowNames := make([]string, len(schedules))
 	for i, spec := range schedules {
 		if spec.ScheduleName == "" {
 			return models.NewInvalidOptionError(fmt.Sprintf("schedule entry %d is missing required field 'schedule_name'", i))
@@ -7829,9 +7845,11 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 		if err := validateCronSchedule(spec.Schedule, spec.CronTimezone); err != nil {
 			return fmt.Errorf("schedule entry %d: %w", i, err)
 		}
-		if _, err := c.resolveScheduleWorkflowName(spec); err != nil {
+		workflowName, err := c.resolveScheduleWorkflowName(spec)
+		if err != nil {
 			return fmt.Errorf("schedule entry %d: %w", i, err)
 		}
+		workflowNames[i] = workflowName
 	}
 
 	return sysdb.Retry(c, func() error {
@@ -7842,15 +7860,15 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 		defer tx.Rollback(c)
 
 		// Sorted, so concurrent writers lock schedule rows in one order.
-		sorted := slices.SortedStableFunc(slices.Values(schedules), func(a, b ScheduleSpec) int {
-			return strings.Compare(a.ScheduleName, b.ScheduleName)
+		order := make([]int, len(schedules))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortStableFunc(order, func(a, b int) int {
+			return strings.Compare(schedules[a].ScheduleName, schedules[b].ScheduleName)
 		})
-		for _, spec := range sorted {
-			workflowName, err := c.resolveScheduleWorkflowName(spec)
-			if err != nil {
-				return err
-			}
-
+		for _, i := range order {
+			spec := schedules[i]
 			contextJSON, err := json.Marshal(spec.Context)
 			if err != nil {
 				return fmt.Errorf("failed to serialize context: %w", err)
@@ -7865,7 +7883,7 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 			if err := c.systemDB.UpsertSchedule(c, sysdb.UpsertScheduleDBInput{
 				ScheduleID:        scheduleID,
 				ScheduleName:      spec.ScheduleName,
-				WorkflowName:      workflowName,
+				WorkflowName:      workflowNames[i],
 				WorkflowClassName: spec.WorkflowClassName,
 				Schedule:          spec.Schedule,
 				Context:           string(contextJSON),
@@ -7894,7 +7912,8 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 // ApplySchedules applies a list of schedules, creating new ones or updating existing ones.
 // Existing rows are upserted by schedule_name: definition fields are replaced while
 // schedule_id, status, and last_fired_at are preserved. Useful for defining a set of
-// static schedules to be created on program start.
+// static schedules to be created on program start. Each schedule names its workflow,
+// its durable object, and its queue partition key as CreateSchedule describes.
 //
 // Example:
 //
