@@ -131,10 +131,7 @@ func (s *SysDB) insertAndStampScheduledRuns(ctx, dbCtx context.Context, runs []m
 	}
 	// A run with a queue partition key takes its created_at from the cursor of its queue and key, reserved
 	// once, before the transaction and its retries: the cursor's read runs on another connection.
-	rows, keys, counts := keyedBatchRows(runs)
-	firsts, err := RetryWithResult(ctx, func() (map[batchCursorKey]int64, error) {
-		return s.reserveCreatedAt(dbCtx, keys, counts)
-	}, WithRetrierLogger(s.logger))
+	rows, firsts, err := s.reserveScheduledRuns(ctx, dbCtx, runs)
 	if err != nil {
 		return err
 	}
@@ -176,9 +173,14 @@ func (s *SysDB) insertAndStampShardedRuns(ctx, dbCtx context.Context, runs []mod
 		err = errors.Join(err, stampErr)
 	}()
 	for _, key := range keys {
+		// The cursor's seed and clock are read on the key's shard.
+		rows, firsts, err := s.reserveScheduledRuns(ctx, WithShardKeyScope(dbCtx, key), byKey[key])
+		if err != nil {
+			return err
+		}
 		var keyInserted map[string]bool
 		if err := s.retriedTx(ctx, dbCtx, func(tx Tx) (err error) {
-			keyInserted, err = s.insertScheduledRuns(dbCtx, tx, unkeyedBatchRows(byKey[key]), nil)
+			keyInserted, err = s.insertScheduledRuns(dbCtx, tx, rows, firsts)
 			return err
 		}); err != nil {
 			return err
@@ -197,13 +199,13 @@ func (s *SysDB) insertScheduledRuns(ctx context.Context, tx Tx, rows []batchRow,
 	return inserted, nil
 }
 
-// unkeyedBatchRows wraps the runs as batch rows that take the statement's clock.
-func unkeyedBatchRows(runs []models.WorkflowStatus) []batchRow {
-	rows := make([]batchRow, len(runs))
-	for i := range runs {
-		rows[i] = batchRow{status: &runs[i]}
-	}
-	return rows
+// reserveScheduledRuns keys the runs and reserves their created_at, under the SDK's retry.
+func (s *SysDB) reserveScheduledRuns(ctx, dbCtx context.Context, runs []models.WorkflowStatus) ([]batchRow, map[batchCursorKey]int64, error) {
+	rows, keys, counts := keyedBatchRows(runs)
+	firsts, err := RetryWithResult(ctx, func() (map[batchCursorKey]int64, error) {
+		return s.reserveCreatedAt(dbCtx, keys, counts)
+	}, WithRetrierLogger(s.logger))
+	return rows, firsts, err
 }
 
 // stampLastFiredAt sets each schedule's last_fired_at to its last tick inserted.
