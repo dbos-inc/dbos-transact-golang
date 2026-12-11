@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,7 +71,7 @@ type SystemDatabase interface {
 	RewindWorkflows(ctx context.Context, input RewindWorkflowsDBInput) error
 	CheckRewindable(ctx context.Context, workflowIDs []string, tx Tx) error
 
-	GetDeduplicatedWorkflow(ctx context.Context, queueName, deduplicationID string) (*string, error)
+	GetDeduplicatedWorkflow(ctx context.Context, tx Tx, queueName, deduplicationID string) (*string, error)
 	// EnqueueWorkflows inserts ENQUEUED workflows in one transaction, skipping existing IDs, and returns the IDs inserted.
 	EnqueueWorkflows(ctx context.Context, input EnqueueWorkflowsDBInput) ([]string, error)
 
@@ -127,11 +128,11 @@ type SystemDatabase interface {
 	GetQueuePartitions(ctx context.Context, queueName string) ([]string, error)
 
 	// Database-backed queue registry (the queues table)
-	GetQueue(ctx context.Context, name string) (*models.QueueConfig, error) // returns nil if the queue does not exist
+	GetQueue(ctx context.Context, tx Tx, name string) (*models.QueueConfig, error) // returns nil if the queue does not exist
 	ListQueues(ctx context.Context, applicationNames []string) ([]models.QueueConfig, error)
 	UpsertQueue(ctx context.Context, input UpsertQueueDBInput) (bool, error)
 	UpdateQueueConfig(ctx context.Context, name string, mutate func(*models.QueueConfig) error) (*models.QueueConfig, error)
-	DeleteQueue(ctx context.Context, name string) error
+	DeleteQueue(ctx context.Context, tx Tx, name string) error
 
 	// Schedules
 	CreateSchedule(ctx context.Context, input CreateScheduleDBInput) error
@@ -165,7 +166,7 @@ type SysDB struct {
 	notificationCoalesceInterval time.Duration
 
 	logger               *slog.Logger
-	encodeScheduledInput func(ctx context.Context, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error)
+	encodeScheduledInput func(ctx context.Context, workflowName string, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error)
 	schema               string
 	launched             bool
 	disableListener      bool
@@ -1064,7 +1065,7 @@ type NewSystemDatabaseInput struct {
 	// EncodeScheduledInput serializes the input of a schedule-created workflow
 	// (backfill/trigger). Injected by the caller to keep serialization concerns
 	// out of the system database.
-	EncodeScheduledInput func(ctx context.Context, scheduledTime time.Time, scheduleContext json.RawMessage) (encoded *string, serialization string, err error)
+	EncodeScheduledInput func(ctx context.Context, workflowName string, scheduledTime time.Time, scheduleContext json.RawMessage) (encoded *string, serialization string, err error)
 }
 
 func startupError(ctx context.Context, timeout time.Duration, phase string, pool *pgxpool.Pool, err error) error {
@@ -1101,6 +1102,28 @@ func roundUpMilliseconds(d time.Duration) int64 {
 		ms++
 	}
 	return int64(ms)
+}
+
+// maxEpochMs is the largest value a millisecond column can hold. A deadline that
+// would pass it saturates here, as in the other SDKs: a queued timeout from
+// another language (Java's Long.MAX_VALUE) must not overflow the dequeue.
+const maxEpochMs = "9223372036854775807"
+
+// msToDuration converts stored milliseconds to a Duration, saturating at the
+// largest Duration instead of wrapping around to a negative one.
+func msToDuration(ms int64) time.Duration {
+	if ms > math.MaxInt64/int64(time.Millisecond) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// maxTimeMs is the start of year 9999 UTC: a later time fails Time.MarshalJSON in some time zone.
+var maxTimeMs = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+
+// msToTime converts stored epoch milliseconds to a Time, clamped at maxTimeMs.
+func msToTime(ms int64) time.Time {
+	return time.UnixMilli(min(ms, maxTimeMs))
 }
 
 const DefaultIdleTransactionTimeout = time.Minute
@@ -1694,12 +1717,13 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
     ) VALUES(`+keyValues+`$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, %s, $11, %s, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
     ON CONFLICT (`+s.keyedColumns("workflow_uuid")+`)
         DO UPDATE SET creator_xid = workflow_status.creator_xid
-        RETURNING status, name, queue_name, queue_partition_key, workflow_timeout_ms, workflow_deadline_epoch_ms, creator_xid`, s.dialect.SchemaPrefix(s.schema), nowMs, nowMs)
+        RETURNING status, name, class_name, config_name, queue_name, queue_partition_key, workflow_timeout_ms, workflow_deadline_epoch_ms, creator_xid`, s.dialect.SchemaPrefix(s.schema), nowMs, nowMs)
 
 	var result InsertWorkflowResult
 	var timeoutMSResult *int64
 	var workflowDeadlineEpochMS *int64
 	var creatorXIDReturn *string
+	var storedClassName, storedConfigName *string
 
 	// Marshal authenticated roles (slice of strings) to JSON for TEXT column
 	authenticatedRoles, err := json.Marshal(input.Status.AuthenticatedRoles)
@@ -1746,6 +1770,8 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 	err = input.Tx.QueryRow(ctx, query, append(args, keyArgs...)...).Scan(
 		&result.Status,
 		&result.Name,
+		&storedClassName,
+		&storedConfigName,
 		&result.QueueName,
 		&result.QueuePartitionKey,
 		&timeoutMSResult,
@@ -1771,6 +1797,29 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 		return nil, models.NewWorkflowIDInUseError(input.Status.ID, result.Status, result.Name)
 	}
 
+	// The row must describe the same workflow, field by field in this order. An unset value equals an empty one.
+	providedName := input.Status.Name
+	if providedName == "" { // A start that names no workflow matches any name.
+		providedName = result.Name
+	}
+	storedClass, providedClass := derefStr(storedClassName), input.Status.ClassName
+	if storedClass == "" || providedClass == "" { // A start or a row with no class name matches any class name.
+		providedClass = storedClass
+	}
+	for _, field := range []struct{ label, stored, provided string }{
+		{"name", result.Name, providedName},
+		{"class name", storedClass, providedClass},
+		{"config name", derefStr(storedConfigName), derefStr(input.Status.ConfigName)},
+	} {
+		if field.stored != field.provided {
+			return nil, models.NewUnexpectedWorkflowError(input.Status.ID, fmt.Sprintf("Workflow already exists with a different %s: %s, but the provided %s is: %s", field.label, field.stored, field.label, field.provided))
+		}
+	}
+	if storedQueue := derefStr(result.QueueName); storedQueue != input.Status.QueueName {
+		s.logger.Warn("Workflow already exists in another queue; the queue is not updated", "workflow_id", input.Status.ID, "queue_name", storedQueue, "provided_queue_name", input.Status.QueueName)
+	}
+
+	// After the checks above, so a rejected start writes no inputs.
 	inputArgs := []any{input.Status.ID, input.Status.Input}
 	inputsQuery := s.RenderSQL(`INSERT INTO %sworkflow_input (`+keyColumn(shardKey)+`workflow_uuid, inputs)
 		VALUES (`+keyValue(shardKey, &inputArgs)+`$1, $2) ON CONFLICT (`+s.keyedColumns("workflow_uuid")+`) DO NOTHING`, s.dialect.SchemaPrefix(s.schema))
@@ -1780,19 +1829,12 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 
 	// Convert timeout milliseconds to time.Duration
 	if timeoutMSResult != nil && *timeoutMSResult > 0 {
-		result.Timeout = time.Duration(*timeoutMSResult) * time.Millisecond
+		result.Timeout = msToDuration(*timeoutMSResult)
 	}
 
 	// Convert deadline milliseconds to time.Time
 	if workflowDeadlineEpochMS != nil {
-		result.WorkflowDeadline = time.Unix(0, *workflowDeadlineEpochMS*int64(time.Millisecond))
-	}
-
-	if len(input.Status.Name) > 0 && result.Name != input.Status.Name {
-		return nil, models.NewUnexpectedWorkflowError(input.Status.ID, fmt.Sprintf("Workflow already exists with a different name: %s, but the provided name is: %s", result.Name, input.Status.Name))
-	}
-	if len(input.Status.QueueName) > 0 && result.QueueName != nil && input.Status.QueueName != *result.QueueName {
-		return nil, models.NewUnexpectedWorkflowError(input.Status.ID, fmt.Sprintf("Workflow already exists in a different queue: %s, but the provided queue is: %s", *result.QueueName, input.Status.QueueName))
+		result.WorkflowDeadline = msToTime(*workflowDeadlineEpochMS)
 	}
 
 	return &result, nil
@@ -2215,12 +2257,12 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 
 		// Convert timeout milliseconds to time.Duration
 		if timeoutMs != nil && *timeoutMs > 0 {
-			wf.Timeout = time.Duration(*timeoutMs) * time.Millisecond
+			wf.Timeout = msToDuration(*timeoutMs)
 		}
 
 		// Convert deadline milliseconds to time.Time
 		if deadlineMs != nil {
-			wf.Deadline = time.Unix(0, *deadlineMs*int64(time.Millisecond))
+			wf.Deadline = msToTime(*deadlineMs)
 		}
 
 		// Convert started at milliseconds to time.Time
@@ -2550,60 +2592,153 @@ func (s *SysDB) wakeResultWaiters(ctx context.Context, q Querier, completed []co
 }
 
 type SetWorkflowAttributesDBInput struct {
-	WorkflowID string
-	Attributes map[string]any
+	// WorkflowID addresses one workflow. WorkflowIDs, when non-nil, addresses a
+	// batch instead (duplicates count once, and an empty batch is a no-op); set
+	// one of the two.
+	WorkflowID  string
+	WorkflowIDs []string
+	Attributes  map[string]any
 	// Merge shallow-merges top-level keys into the stored object. A nil map is
 	// rejected. An empty map leaves an existing object unchanged.
 	Merge bool
-	Tx    Tx
+	// Remove deletes these top-level keys after the set keys are written.
+	// Requires Merge, and must not name a key of Attributes. Removing the last
+	// key leaves an empty object, not NULL.
+	Remove []string
+	Tx     Tx
 }
 
-// SetWorkflowAttributes replaces the custom attributes attached to an existing
-// workflow. A nil/empty attributes map clears them (stored as NULL) unless
-// Merge is set, in which case top-level keys are shallow-merged in one update.
-// Returns a non-existent workflow error if no workflow with the given ID exists.
+// SetWorkflowAttributes replaces the custom attributes attached to existing
+// workflows. A nil/empty attributes map clears them (stored as NULL) unless
+// Merge is set, in which case top-level keys are shallow-merged and the Remove
+// keys deleted. Every addressed workflow is updated in one statement, all or
+// nothing: if any is missing, nothing changes and it returns a non-existent
+// workflow error whose MissingWorkflowIDs names each missing ID.
 func (s *SysDB) SetWorkflowAttributes(ctx context.Context, input SetWorkflowAttributesDBInput) error {
 	if input.Merge && input.Attributes == nil {
 		return models.NewInvalidOptionError("cannot merge nil into workflow attributes")
 	}
-
-	var attributesJSON *string
-	if input.Merge || len(input.Attributes) > 0 {
-		marshaled, err := json.Marshal(input.Attributes)
-		if err != nil {
-			return fmt.Errorf("failed to marshal workflow attributes: %w", err)
+	if len(input.Remove) > 0 && !input.Merge {
+		return models.NewInvalidOptionError("removing workflow attribute keys requires merge")
+	}
+	var conflicting []string
+	for _, key := range input.Remove {
+		if _, ok := input.Attributes[key]; ok {
+			conflicting = append(conflicting, strconv.Quote(key))
 		}
-		attributesStr := string(marshaled)
-		attributesJSON = &attributesStr
+	}
+	if len(conflicting) > 0 {
+		return models.NewInvalidOptionError(fmt.Sprintf("workflow attribute keys both set and removed: %s", strings.Join(conflicting, ", ")))
+	}
+	workflowIDs := []string{input.WorkflowID}
+	if input.WorkflowIDs != nil {
+		if input.WorkflowID != "" {
+			return models.NewInvalidOptionError("set WorkflowID or WorkflowIDs, not both")
+		}
+		workflowIDs = make([]string, 0, len(input.WorkflowIDs))
+		seen := make(map[string]struct{}, len(input.WorkflowIDs))
+		for _, id := range input.WorkflowIDs {
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				workflowIDs = append(workflowIDs, id)
+			}
+		}
+		if len(workflowIDs) == 0 {
+			return nil
+		}
 	}
 
-	key, err := s.keyOf(ctx, input.WorkflowID)
+	key, err := s.singleKeyOf(ctx, workflowIDs, "SetWorkflowAttributes")
 	if err != nil {
 		return err
 	}
-	value := "$1"
+	// One ID is bound as itself: SQLite's JSON-encoded list would turn invalid UTF-8 into
+	// U+FFFD, and so name another workflow.
+	idClause := "workflow_uuid = $1"
+	var idsArg any = workflowIDs[0]
+	if len(workflowIDs) > 1 {
+		idClause = dialectAnyClause(s.dialect, "workflow_uuid", 1)
+		idsArg, err = encodeArrayParam(s.dialect, workflowIDs)
+		if err != nil {
+			return fmt.Errorf("set workflow attributes: %w", err)
+		}
+	}
+	args := []any{idsArg}
+	value := "$2"
 	if input.Merge {
-		value = s.dialect.MergeJSONObjectSQL("attributes", 1)
-	}
-	args := []any{attributesJSON, input.WorkflowID}
-	query := s.RenderSQL(`UPDATE %sworkflow_status SET attributes = %s, updated_at = %s WHERE workflow_uuid = $2`+andKey(key, &args),
-		s.dialect.SchemaPrefix(s.schema), value, s.dialect.NowMsSQL())
-
-	var res Result
-	if input.Tx != nil {
-		res, err = input.Tx.Exec(ctx, query, args...)
+		var valueArgs []any
+		value, valueArgs, err = s.dialect.UpdateJSONObjectSQL("attributes", 2, input.Attributes, input.Remove)
+		if err != nil {
+			return err
+		}
+		args = append(args, valueArgs...)
 	} else {
-		res, err = s.pool.Exec(ctx, query, args...)
+		var attributesJSON *string
+		if len(input.Attributes) > 0 {
+			marshaled, err := json.Marshal(input.Attributes)
+			if err != nil {
+				return fmt.Errorf("failed to marshal workflow attributes: %w", err)
+			}
+			attributesStr := string(marshaled)
+			attributesJSON = &attributesStr
+		}
+		args = append(args, attributesJSON)
 	}
+	query := s.RenderSQL(`UPDATE %sworkflow_status SET attributes = %s, updated_at = %s WHERE %s%s RETURNING workflow_uuid`,
+		s.dialect.SchemaPrefix(s.schema), value, s.dialect.NowMsSQL(),
+		idClause, andKey(key, &args))
+
+	update := func(q Querier) error {
+		rows, err := q.Query(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("failed to update workflow attributes: %w", err)
+		}
+		updated := make(map[string]struct{}, len(workflowIDs))
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("failed to read updated workflow IDs: %w", err)
+			}
+			updated[id] = struct{}{}
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("failed to update workflow attributes: %w", err)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("failed to update workflow attributes: %w", err)
+		}
+		var missing []string
+		for _, id := range workflowIDs {
+			if _, ok := updated[id]; !ok {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) > 0 {
+			return models.NewNonExistentWorkflowsError(missing)
+		}
+		return nil
+	}
+
+	if input.Tx != nil {
+		// The caller must discard its transaction's writes on an error, as runAsTxn's savepoint does.
+		return update(input.Tx)
+	}
+	if len(workflowIDs) == 1 {
+		// One statement is atomic, and writes nothing if the workflow is missing. Outside an
+		// explicit transaction, CockroachDB also retries its conflicts itself.
+		return update(s.pool)
+	}
+	tx, err := s.pool.BeginTx(ctx, TxOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to update workflow attributes: %w", err)
+		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to read rows affected: %w", err)
+	defer tx.Rollback(ctx)
+	if err := update(tx); err != nil {
+		return err
 	}
-	if affected == 0 {
-		return models.NewNonExistentWorkflowError(input.WorkflowID)
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit workflow attributes update: %w", err)
 	}
 	return nil
 }
@@ -2692,7 +2827,7 @@ func (s *SysDB) cancelWorkflowIDs(ctx context.Context, tx Tx, workflowIDs []stri
 	if !s.dialect.SupportsDataModifyingCTE() {
 		updateQuery := s.RenderSQL(`UPDATE %sworkflow_status
 			SET status = $1, updated_at = %s, completed_at = %s, started_at_epoch_ms = NULL,
-			    queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
+			    deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
 			WHERE %s AND status NOT IN ($3, $4, $5)%s`, schemaPrefix, nowMs, nowMs, anyClause, ownerClause)
 		selectAnyClause := dialectAnyClause(s.dialect, "workflow_uuid", 1)
 		selectQuery := s.RenderSQL(`SELECT workflow_uuid FROM %sworkflow_status WHERE %s`, schemaPrefix, selectAnyClause)
@@ -2735,7 +2870,7 @@ func (s *SysDB) cancelWorkflowIDs(ctx context.Context, tx Tx, workflowIDs []stri
 		), updated AS (
 			UPDATE %sworkflow_status
 			SET status = $1, updated_at = %s, completed_at = %s, started_at_epoch_ms = NULL,
-			    queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
+			    deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
 			WHERE %s AND status NOT IN ($3, $4, $5)%s
 			RETURNING workflow_uuid
 		)
@@ -2747,7 +2882,7 @@ func (s *SysDB) cancelWorkflowIDs(ctx context.Context, tx Tx, workflowIDs []stri
 		), updated AS (
 			UPDATE %sworkflow_status
 			SET status = $1, updated_at = %s, completed_at = %s, started_at_epoch_ms = NULL,
-			    queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
+			    deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
 			WHERE %s AND status NOT IN ($3, $4, $5)%s
 			RETURNING workflow_uuid, result_waiter_ids
 		)
@@ -3095,14 +3230,16 @@ func (s *SysDB) shardedWorkflowChildren(ctx context.Context, workflowID string) 
 }
 
 type ResumeWorkflowsDBInput struct {
-	WorkflowIDs []string
-	QueueName   string
-	Tx          Tx
+	WorkflowIDs       []string
+	QueueName         string
+	QueuePartitionKey string
+	Tx                Tx
 }
 
-// ResumeWorkflows re-enqueues the given workflows onto the specified queue (or the internal
-// queue if unset). It returns the subset of IDs that existed in workflow_status; IDs in
-// terminal states are considered existing even though they are not updated.
+// ResumeWorkflows re-enqueues the given workflows onto the specified queue and partition key,
+// each keeping its own where unset (the internal queue if it has none). It returns the subset
+// of IDs that existed in workflow_status; IDs in terminal states are considered existing even
+// though they are not updated.
 func (s *SysDB) ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInput) ([]string, error) {
 	if len(input.WorkflowIDs) == 0 {
 		return nil, nil
@@ -3116,9 +3253,13 @@ func (s *SysDB) ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInpu
 	anyClause := dialectAnyClause(s.dialect, "workflow_uuid", 4)
 	nowMs := s.dialect.NowMsSQL()
 
+	// Unset, the queue and partition key stay the row's own.
 	queueName := input.QueueName
+	queueSet := "queue_name = $2"
 	if queueName == "" {
 		queueName = models.InternalQueueName
+		// NULLIF: legacy rows stored not-enqueued as '' rather than NULL
+		queueSet = "queue_name = COALESCE(NULLIF(queue_name, ''), $2)"
 	}
 
 	encodedIDs, err := encodeArrayParam(s.dialect, input.WorkflowIDs)
@@ -3134,6 +3275,10 @@ func (s *SysDB) ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInpu
 		models.WorkflowStatusSuccess,
 		models.WorkflowStatusError,
 	}
+	if input.QueuePartitionKey != "" {
+		args = append(args, input.QueuePartitionKey)
+		queueSet += fmt.Sprintf(", queue_partition_key = $%d", len(args))
+	}
 	anyClause += andKey(key, &args)
 
 	// Dialects without data-modifying CTEs (sqlite) split the pg
@@ -3141,10 +3286,10 @@ func (s *SysDB) ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInpu
 	// Needs repeatable read. Reuse the caller's tx when supplied.
 	if !s.dialect.SupportsDataModifyingCTE() {
 		updateQuery := s.RenderSQL(`UPDATE %sworkflow_status
-			SET status = $1, queue_name = $2, recovery_attempts = $3,
+			SET status = $1, %s, recovery_attempts = $3,
 			    workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL,
 			    started_at_epoch_ms = NULL, updated_at = %s, completed_at = NULL
-			WHERE %s AND status NOT IN ($5, $6)`, schemaPrefix, nowMs, anyClause)
+			WHERE %s AND status NOT IN ($5, $6)`, schemaPrefix, queueSet, nowMs, anyClause)
 		selectAnyClause := dialectAnyClause(s.dialect, "workflow_uuid", 1)
 		selectQuery := s.RenderSQL(`SELECT workflow_uuid FROM %sworkflow_status WHERE %s`, schemaPrefix, selectAnyClause)
 
@@ -3199,13 +3344,13 @@ func (s *SysDB) ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInpu
 			SELECT workflow_uuid FROM %sworkflow_status WHERE %s
 		), updated AS (
 			UPDATE %sworkflow_status
-			SET status = $1, queue_name = $2, recovery_attempts = $3,
+			SET status = $1, %s, recovery_attempts = $3,
 			    workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL,
 			    started_at_epoch_ms = NULL, updated_at = %s, completed_at = NULL
 			WHERE %s AND status NOT IN ($5, $6)
 			RETURNING workflow_uuid
 		)
-		SELECT workflow_uuid FROM existing`, schemaPrefix, anyClause, schemaPrefix, nowMs, anyClause)
+		SELECT workflow_uuid FROM existing`, schemaPrefix, anyClause, schemaPrefix, queueSet, nowMs, anyClause)
 
 	var rows Rows
 	if input.Tx != nil {
@@ -4354,7 +4499,8 @@ func (s *SysDB) CheckChildWorkflow(ctx context.Context, workflowID string, funct
 
 // GetDeduplicatedWorkflow returns the ID of the workflow currently holding the
 // deduplication slot for (queueName, deduplicationID), or nil if the slot is free.
-func (s *SysDB) GetDeduplicatedWorkflow(ctx context.Context, queueName, deduplicationID string) (*string, error) {
+// It reads in tx when tx is not nil.
+func (s *SysDB) GetDeduplicatedWorkflow(ctx context.Context, tx Tx, queueName, deduplicationID string) (*string, error) {
 	if s.sharded {
 		return nil, unsupportedWhenSharded("Deduplication (a deduplication ID could only be unique within one shard key)")
 	}
@@ -4362,8 +4508,12 @@ func (s *SysDB) GetDeduplicatedWorkflow(ctx context.Context, queueName, deduplic
               FROM %sworkflow_status
               WHERE queue_name = $1 AND deduplication_id = $2`, s.dialect.SchemaPrefix(s.schema))
 
+	var db Querier = s.pool
+	if tx != nil {
+		db = tx
+	}
 	var workflowID *string
-	err := s.pool.QueryRow(ctx, query, queueName, deduplicationID).Scan(&workflowID)
+	err := db.QueryRow(ctx, query, queueName, deduplicationID).Scan(&workflowID)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, nil
@@ -4486,17 +4636,17 @@ func (s *SysDB) CheckOperationExecution(ctx context.Context, input CheckOperatio
 	return result, nil
 }
 
-// StepInfo contains information about a workflow step execution.
+// StepRow is a workflow step as stored in operation_outputs.
 type StepRow struct {
 	StepID          int       `json:"function_id"`                 // The sequential ID of the step within the workflow
 	StepName        string    `json:"function_name"`               // The name of the step function
 	Output          *string   `json:"output,omitempty"`            // The output returned by the step (if any)
-	Error           error     `json:"error,omitempty"`             // The error returned by the step (if any)
 	ChildWorkflowID string    `json:"child_workflow_id,omitempty"` // The ID of a child workflow spawned by this step (if applicable)
 	ChildShardKey   string    `json:"child_shard_key,omitempty"`   // That child workflow's shard key; empty on an unsharded system database
 	StartedAt       time.Time `json:"started_at,omitzero"`         // When the step execution started
 	CompletedAt     time.Time `json:"completed_at,omitzero"`       // When the step execution completed
 	Serialization   string    `json:"serialization,omitempty"`     // The serialization format used for this step
+	Error           *string   `json:"error,omitempty"`             // The stored, still-encoded error (if any)
 }
 
 type GetWorkflowStepsInput struct {
@@ -4579,9 +4729,9 @@ func (s *SysDB) GetWorkflowSteps(ctx context.Context, input GetWorkflowStepsInpu
 			storedSerialization = *serialization
 		}
 		step.Serialization = storedSerialization
-		// Convert error string to error if present
+		// Keep the stored error, if any, still encoded
 		if errorString != nil && *errorString != "" {
-			step.Error = errors.New(*errorString)
+			step.Error = errorString
 		}
 
 		// Set child workflow ID if present
@@ -6103,7 +6253,7 @@ func (s *SysDB) CancelTimedOutWorkflows(ctx context.Context, input CancelTimedOu
 	// Status literals: bound parameters would stop a generic plan from proving idx_workflow_status_deadline_v2's predicate.
 	query := s.RenderSQL(`UPDATE %sworkflow_status
 		SET status = $1, updated_at = `+nowMs+`, completed_at = `+nowMs+`,
-		    started_at_epoch_ms = NULL, queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
+		    started_at_epoch_ms = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
 		WHERE workflow_uuid IN (
 		    SELECT workflow_uuid FROM %sworkflow_status
 		    WHERE status IN ('`+string(models.WorkflowStatusEnqueued)+`', '`+string(models.WorkflowStatusPending)+`', '`+string(models.WorkflowStatusDelayed)+`', '`+string(models.WorkflowStatusSuspended)+`')
@@ -6183,7 +6333,7 @@ func (s *SysDB) cancelTimedOutShardedWorkflows(ctx context.Context, input Cancel
 	}
 	cancelQuery := s.RenderSQL(`UPDATE %sworkflow_status
 		SET status = $1, updated_at = $2, completed_at = $2,
-		    started_at_epoch_ms = NULL, queue_name = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
+		    started_at_epoch_ms = NULL, deduplication_id = NULL, owner_xid = NULL, suspend_key = NULL
 		WHERE shard_key = $3 AND workflow_uuid = ANY($4)
 		  AND status IN `+active+` AND workflow_deadline_epoch_ms <= $2
 		RETURNING workflow_uuid`, s.dialect.SchemaPrefix(s.schema))
@@ -6653,6 +6803,8 @@ func (s *SysDB) dequeueWorkflows(ctx context.Context, input DequeueWorkflowsInpu
 		    rate_limited = $4,
 		    recovery_attempts = recovery_attempts + 1,
 		    workflow_deadline_epoch_ms = CASE
+		        WHEN workflow_deadline_epoch_ms IS NULL AND workflow_timeout_ms >= `+maxEpochMs+` - `+deadlineStart+`
+		        THEN `+maxEpochMs+`
 		        WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL
 		        THEN `+deadlineStart+` + 1 + workflow_timeout_ms
 		        ELSE workflow_deadline_epoch_ms
@@ -6696,7 +6848,7 @@ func (s *SysDB) dequeueWorkflows(ctx context.Context, input DequeueWorkflowsInpu
 	return claimedIDs, false, nil
 }
 
-// DeadLetterWorkflows moves claimed workflows that exhausted their attempts off the queue.
+// DeadLetterWorkflows dead-letters claimed workflows that exhausted their attempts, keeping their queue.
 // Guarded on PENDING like every other claim-owning write, and on the attempt count the
 // decision was read from, so a row someone else already moved on, or resume gave a fresh
 // budget, is left alone.
@@ -6720,7 +6872,7 @@ func (s *SysDB) DeadLetterWorkflows(ctx context.Context, workflowIDs []string, m
 		minAttempts,
 	}
 	query := s.RenderSQL(`UPDATE %sworkflow_status
-		SET status = $1, deduplication_id = NULL, started_at_epoch_ms = NULL, queue_name = NULL, owner_xid = NULL,
+		SET status = $1, deduplication_id = NULL, started_at_epoch_ms = NULL, owner_xid = NULL,
 		    updated_at = `+nowMs+`, completed_at = `+nowMs+`
 		WHERE `+dialectAnyClause(s.dialect, "workflow_uuid", 2)+` AND status = $3 AND recovery_attempts >= $4`+andKey(key, &args), s.dialect.SchemaPrefix(s.schema))
 	if s.wakesResultWaiters() {
@@ -6961,6 +7113,7 @@ type UpsertQueueDBInput struct {
 	Queue           models.QueueConfig
 	UpdateExisting  bool
 	ApplicationName *string
+	Tx              Tx // Run in this transaction instead of a new one
 }
 
 // scanQueueRow builds a database-backed models.QueueConfig from a row selecting
@@ -6997,7 +7150,7 @@ func scanQueueRow(row Row) (*models.QueueConfig, error) {
 	if applicationName != nil {
 		q.ApplicationName = *applicationName
 	}
-	base := time.Duration(pollingIntervalSec * float64(time.Second))
+	base := time.Duration(math.Round(pollingIntervalSec * float64(time.Second)))
 	if base <= 0 {
 		base = models.DefaultBasePollingInterval
 	}
@@ -7012,7 +7165,7 @@ func rateLimitFromColumns(max *int, periodSec *float64) *models.RateLimiter {
 	}
 	var period time.Duration
 	if periodSec != nil {
-		period = time.Duration(*periodSec * float64(time.Second))
+		period = time.Duration(math.Round(*periodSec * float64(time.Second)))
 	}
 	return &models.RateLimiter{Limit: *max, Period: period}
 }
@@ -7027,8 +7180,11 @@ func rateLimitToColumns(rl *models.RateLimiter) (*int, *float64) {
 }
 
 // GetQueue returns the database-backed queue with the given name, or nil (with a
-// nil error) when no such queue exists.
-func (s *SysDB) GetQueue(ctx context.Context, name string) (*models.QueueConfig, error) {
+// nil error) when no such queue exists. It reads in tx when tx is not nil.
+func (s *SysDB) GetQueue(ctx context.Context, tx Tx, name string) (*models.QueueConfig, error) {
+	if tx != nil {
+		return s.getQueueRow(ctx, tx, name)
+	}
 	return s.getQueueRow(ctx, s.pool, name)
 }
 
@@ -7080,11 +7236,15 @@ func (s *SysDB) ListQueues(ctx context.Context, applicationNames []string) ([]mo
 }
 
 // DeleteQueue removes a database-backed queue's row, if it exists. Workflows
-// still enqueued on it become unrecoverable.
-func (s *SysDB) DeleteQueue(ctx context.Context, name string) error {
+// still enqueued on it become unrecoverable. It deletes in tx when tx is not nil.
+func (s *SysDB) DeleteQueue(ctx context.Context, tx Tx, name string) error {
 	args := []any{name}
 	query := s.RenderSQL(`DELETE FROM %squeues WHERE name = $1`+andKey(s.globalKey(), &args), s.dialect.SchemaPrefix(s.schema))
-	if _, err := s.pool.Exec(ctx, s.dialect.RewriteQuery(query), args...); err != nil {
+	var db Querier = s.pool
+	if tx != nil {
+		db = tx
+	}
+	if _, err := db.Exec(ctx, s.dialect.RewriteQuery(query), args...); err != nil {
 		return fmt.Errorf("failed to delete queue %s: %w", name, err)
 	}
 	return nil
@@ -7102,11 +7262,15 @@ func (s *SysDB) UpsertQueue(ctx context.Context, input UpsertQueueDBInput) (bool
 	}
 	schemaPrefix := s.dialect.SchemaPrefix(s.schema)
 
-	tx, err := s.pool.BeginTx(ctx, TxOptions{})
-	if err != nil {
-		return false, fmt.Errorf("failed to begin transaction: %w", err)
+	tx := input.Tx
+	if tx == nil {
+		var err error
+		tx, err = s.pool.BeginTx(ctx, TxOptions{})
+		if err != nil {
+			return false, fmt.Errorf("failed to begin transaction: %w", err)
+		}
+		defer tx.Rollback(ctx)
 	}
-	defer tx.Rollback(ctx)
 
 	owner, err := s.resolveRowOwner(ctx, tx, "queues", "name", q.Name, input.ApplicationName, "Queue")
 	if err != nil {
@@ -7157,8 +7321,10 @@ func (s *SysDB) UpsertQueue(ctx context.Context, input UpsertQueueDBInput) (bool
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("failed to commit transaction: %w", err)
+	if input.Tx == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return false, fmt.Errorf("failed to commit transaction: %w", err)
+		}
 	}
 	return inserted, nil
 }
@@ -7774,7 +7940,7 @@ func (s *SysDB) BackfillSchedule(ctx context.Context, input BackfillScheduleDBIn
 			return nil, fmt.Errorf("failed to check workflow existence for %s: %w", workflowID, err)
 		}
 
-		encodedInput, serName, encErr := s.encodeScheduledInput(ctx, nextTime, schedule.Context)
+		encodedInput, serName, encErr := s.encodeScheduledInput(ctx, schedule.WorkflowName, nextTime, schedule.Context)
 		if encErr != nil {
 			return nil, fmt.Errorf("failed to encode scheduled workflow input for %s: %w", workflowID, encErr)
 		}
@@ -7817,9 +7983,22 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 		return "", "", errors.New("scheduled input encoder is not configured")
 	}
 
+	// One ID for every attempt, so a retry after a commit whose reply was lost enqueues nothing new.
+	now := time.Now()
+	workflowID := fmt.Sprintf("sched-%s-trigger-%s", scheduleName, now.Format(time.RFC3339Nano))
+	shardKey, err := RetryWithResult(ctx, func() (string, error) {
+		return s.triggerScheduleAs(ctx, scheduleName, workflowID, now)
+	}, WithRetrierLogger(s.logger))
+	if err != nil {
+		return "", "", err
+	}
+	return workflowID, shardKey, nil
+}
+
+func (s *SysDB) triggerScheduleAs(ctx context.Context, scheduleName, workflowID string, now time.Time) (string, error) {
 	tx, err := s.pool.BeginTx(ctx, TxOptions{})
 	if err != nil {
-		return "", "", fmt.Errorf("failed to begin transaction: %w", err)
+		return "", fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
@@ -7831,10 +8010,10 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 	}
 	schedule, err := s.GetSchedule(ctx, GetScheduleDBInput{ScheduleName: scheduleName, Tx: readTx})
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	if schedule == nil {
-		return "", "", fmt.Errorf("schedule not found: %s", scheduleName)
+		return "", fmt.Errorf("schedule not found: %s", scheduleName)
 	}
 
 	queueName := schedule.QueueName
@@ -7842,12 +8021,9 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 		queueName = models.InternalQueueName
 	}
 
-	now := time.Now()
-	workflowID := fmt.Sprintf("sched-%s-trigger-%s", scheduleName, now.Format(time.RFC3339Nano))
-
-	encodedInput, serName, err := s.encodeScheduledInput(ctx, now, schedule.Context)
+	encodedInput, serName, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, now, schedule.Context)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to encode scheduled workflow input: %w", err)
+		return "", fmt.Errorf("failed to encode scheduled workflow input: %w", err)
 	}
 
 	// The schedule's owner routes its runs, whoever fires them; an unclaimed
@@ -7884,14 +8060,14 @@ func (s *SysDB) TriggerSchedule(ctx context.Context, scheduleName string) (strin
 	}
 
 	if _, err := s.InsertWorkflowStatus(ctx, InsertWorkflowStatusDBInput{Status: status, Tx: tx}); err != nil {
-		return "", "", fmt.Errorf("failed to enqueue triggered workflow: %w", err)
+		return "", fmt.Errorf("failed to enqueue triggered workflow: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return "", "", fmt.Errorf("failed to commit transaction: %w", err)
+		return "", fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
-	return workflowID, schedule.ShardKey, nil
+	return schedule.ShardKey, nil
 }
 
 /*******************************/
@@ -8517,6 +8693,7 @@ func (qb *queryBuilder) addWhereLessEqual(column string, value any) {
 func MaskPassword(dbURL string) (string, error) {
 	parsedURL, err := url.Parse(dbURL)
 	if err == nil && parsedURL.Scheme != "" {
+		parsedURL.RawQuery = maskPasswordInQuery(parsedURL.RawQuery)
 
 		// Check if there is user info with a password
 		if parsedURL.User != nil {
@@ -8542,13 +8719,29 @@ func MaskPassword(dbURL string) (string, error) {
 	return maskPasswordInKeyValueFormat(dbURL), nil
 }
 
+// maskPasswordInQuery masks the password and sslpassword URL query parameters,
+// leaving the other parameters and their order untouched
+func maskPasswordInQuery(rawQuery string) string {
+	params := strings.Split(rawQuery, "&")
+	for i, param := range params {
+		key, _, hasValue := strings.Cut(param, "=")
+		name, err := url.QueryUnescape(key)
+		if hasValue && err == nil && (strings.EqualFold(name, "password") || strings.EqualFold(name, "sslpassword")) {
+			params[i] = key + "=***"
+		}
+	}
+	return strings.Join(params, "&")
+}
+
 // maskPasswordInKeyValueFormat masks password in libpq-style key-value connection strings
 // Format: "user=foo password=bar database=db host=localhost"
 // Supports all spacing variations: password=value, password =value, password= value, password = value
 func maskPasswordInKeyValueFormat(connStr string) string {
 	// Match password=value (case insensitive, handles spaces around =)
-	// Pattern matches: password (case insensitive), optional spaces, =, optional spaces, then value until next space or end
-	re := regexp.MustCompile(`(?i)password\s*=\s*[^\s]+`)
+	// Pattern matches: password (case insensitive), optional spaces, =, optional spaces, then the value:
+	// either single-quoted (may contain spaces) or unquoted up to the next space.
+	// A backslash escapes the following character in both forms, a newline included.
+	re := regexp.MustCompile(`(?is)password\s*=\s*(?:'(?:[^'\\]|\\.)*'?|(?:[^\s\\]|\\.?)+)`)
 	return re.ReplaceAllString(connStr, "password=***")
 }
 

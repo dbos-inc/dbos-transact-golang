@@ -37,6 +37,8 @@ type ListWorkflowsInput struct {
 	IsDebounced      *bool
 	ShardKeys        []string
 	ParentShardKeys  []string
+
+	SkipSerialization bool // Input, output and error as stored, not decoded
 }
 
 // Docs for the exported option and input types below live on their public
@@ -63,7 +65,8 @@ type GetWorkflowStepsInput struct {
 type GetWorkflowStepsOption func(*GetWorkflowStepsInput)
 
 type ResumeWorkflowInput struct {
-	QueueName string
+	QueueName         string
+	QueuePartitionKey string
 }
 
 type ResumeWorkflowOption func(*ResumeWorkflowInput)
@@ -177,3 +180,64 @@ type SetWorkflowAttributesInput struct {
 }
 
 type SetWorkflowAttributesOption func(*SetWorkflowAttributesInput)
+
+// EnqueueSerializedInput is an enqueue whose input arrives already serialized.
+type EnqueueSerializedInput struct {
+	Input            *string
+	Serialization    string
+	ParentWorkflowID string
+	ParentShardKey   string
+	CreatorXID       string // Empty draws a fresh one
+}
+
+type DeduplicationPolicy int
+
+const (
+	DeduplicationPolicyReject DeduplicationPolicy = iota
+	DeduplicationPolicyReturnExisting
+)
+
+type WorkflowIDReusePolicy int
+
+const (
+	WorkflowIDReusePolicyReturnExisting WorkflowIDReusePolicy = iota
+	WorkflowIDReusePolicyReject
+)
+
+type EnqueueOptions struct {
+	WorkflowName        string
+	WorkflowID          string
+	WorkflowIDReuse     WorkflowIDReusePolicy
+	ApplicationVersion  string
+	ApplicationName     string
+	DeduplicationID     string
+	DeduplicationPolicy DeduplicationPolicy
+	Priority            uint
+	WorkflowTimeout     time.Duration
+	WorkflowInput       any
+	QueuePartitionKey   string
+	ClassName           string
+	ConfigName          *string
+	DelayDuration       time.Duration
+	AuthenticatedUser   string
+	AssumedRole         string
+	AuthenticatedRoles  []string
+	Attributes          map[string]any
+	DebounceDeadline    time.Time
+	IsDebounced         bool
+	IsPortableWorkflow  bool
+	Tx                  any
+	TxSet               bool
+	ShardKey            *string
+	Parent              *EnqueueParent
+	Serialized          *EnqueueSerializedInput // set by EnqueueSerialized
+}
+
+// EnqueueParent is the workflow a bound client enqueues from, in another system database.
+type EnqueueParent struct {
+	WorkflowID string
+	ShardKey   string
+	CreatorXID string
+}
+
+type EnqueueOption func(*EnqueueOptions)

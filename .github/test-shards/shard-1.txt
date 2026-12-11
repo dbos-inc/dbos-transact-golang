@@ -9,6 +9,7 @@ TestBackgroundJobLockSessionHoldsNoSnapshot
 TestCancelResume
 TestCancelWorkflows
 TestClientCustomPool
+TestClientMessageKey
 TestClientReadStream
 TestClientSend
 TestClientTransactionalOps
@@ -26,7 +27,11 @@ TestDirectRunPortableWorkflow
 TestEnablePatchingIsDeprecated
 TestForkPreservesSerialization
 TestGetEventStaleExecutionRefusesOwnerCheckpoint
+TestInternalQueues
 TestInvalidOptionErrors
+TestKafkaIntegrationWiring
+TestKafkaRegistrations
+TestKafkaRuntimeAccessors
 TestListQueuedWorkflows
 TestListenQueues
 TestLocalWaitersAreWokenWithoutTheDatabase
@@ -38,6 +43,7 @@ TestNotificationsReachOtherProcesses
 TestOnlineMigrationsAreIdempotent
 TestPortableInterop
 TestQueueApplicationName
+TestQueueOperationsInAWorkflow
 TestQueueRateLimiter
 TestRecoverWorkflows
 TestRenameApplication
@@ -52,6 +58,9 @@ TestShutdownJoinsScheduleReconciler
 TestSystemDBIdleTransactionTimeout
 TestSystemDBStartupTimeoutConfig
 TestTriggerSchedule
+TestTriggerScheduleRetriesALostCommit
 TestVersionNotBumpedOnMigrationFailure
 TestWorkflowIdentity
 TestWorkflowOutcomeIsOwnedByThePendingRow
+TestWorkflowPortableRegistration
+TestWorkflowPortableScheduled

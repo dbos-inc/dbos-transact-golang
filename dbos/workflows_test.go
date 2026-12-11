@@ -1235,6 +1235,8 @@ func TestSteps(t *testing.T) {
 				err = SetWorkflowAttributes(dbosStepCtx, input.TargetID, map[string]any{"k": "v"})
 			case "setWorkflowDelay":
 				err = SetWorkflowDelay(dbosStepCtx, input.TargetID, WithDelayDuration(time.Second))
+			case "deleteWorkflow":
+				err = DeleteWorkflow(dbosStepCtx, input.TargetID)
 			case "deleteWorkflows":
 				err = DeleteWorkflows(dbosStepCtx, []string{input.TargetID})
 			case "resumeWorkflow":
@@ -1716,6 +1718,7 @@ func TestSteps(t *testing.T) {
 			{"cancelWorkflows", "DBOS.cancelWorkflows"},
 			{"setWorkflowAttributes", "DBOS.updateWorkflowAttributes"},
 			{"setWorkflowDelay", "DBOS.setWorkflowDelay"},
+			{"deleteWorkflow", "DBOS.deleteWorkflow"},
 			{"deleteWorkflows", "DBOS.deleteWorkflows"},
 			{"resumeWorkflow", "DBOS.resumeWorkflow"},
 			{"forkWorkflow", "DBOS.forkWorkflow"},
@@ -3567,6 +3570,7 @@ func TestChildWorkflow(t *testing.T) {
 	t.Run("DeleteNonExistentWorkflowIsNoOp", func(t *testing.T) {
 		err := DeleteWorkflows(dbosCtx, []string{"non-existent-delete-wf-id"})
 		require.NoError(t, err, "expected no error when deleting non-existent workflow")
+		require.NoError(t, DeleteWorkflow(dbosCtx, "non-existent-delete-wf-id"), "expected no error when deleting non-existent workflow")
 	})
 
 	t.Run("DeleteCascadesRelatedData", func(t *testing.T) {
@@ -4956,7 +4960,6 @@ func TestCancelWorkflows(t *testing.T) {
 			status, err := handle.GetStatus()
 			require.NoError(t, err, "failed to get status for workflow %s", id)
 			assert.Equal(t, WorkflowStatusCancelled, status.Status, "workflow %s should be CANCELLED", id)
-			assert.Empty(t, status.QueueName, "workflow %s queue should be cleared", id)
 		}
 	})
 
@@ -5387,6 +5390,7 @@ func TestWorkflowOutcomeIsOwnedByThePendingRow(t *testing.T) {
 
 func TestResumeWorkflows(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	databaseURL := backendDatabaseURL(t)
 
 	resumeBatchQueue, err := RegisterQueue(dbosCtx, "resume-batch-target-queue",
 		WithQueueBasePollingInterval(50*time.Millisecond))
@@ -5422,8 +5426,88 @@ func TestResumeWorkflows(t *testing.T) {
 	RegisterWorkflow(dbosCtx, handoffWorkflow)
 	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
 
+	// Queues for the queue-keeping subtests: a busy queue, a busy partition, and a
+	// partitioned queue whose workflows are cancelled before their delay ends.
+	ownQueue, err := RegisterQueue(dbosCtx, "resume-own-queue",
+		WithGlobalConcurrency(1), WithQueueBasePollingInterval(50*time.Millisecond))
+	require.NoError(t, err, "failed to register queue")
+	ownPartitionedQueue, err := RegisterQueue(dbosCtx, "resume-own-partitioned-queue",
+		WithPartitionConcurrency(1), WithQueueBasePollingInterval(50*time.Millisecond))
+	require.NoError(t, err, "failed to register queue")
+	keepQueue, err := RegisterQueue(dbosCtx, "resume-keep-queue",
+		WithPartitionConcurrency(2), WithQueueBasePollingInterval(50*time.Millisecond))
+	require.NoError(t, err, "failed to register queue")
+	otherQueue, err := RegisterQueue(dbosCtx, "resume-other-queue",
+		WithQueueBasePollingInterval(50*time.Millisecond))
+	require.NoError(t, err, "failed to register queue")
+
+	stuckStarted := NewEvent()
+	stuckRelease := NewEvent()
+	stuckWorkflow := func(ctx Context, _ string) (string, error) {
+		stuckStarted.Set()
+		stuckRelease.Wait()
+		return "stuck", nil
+	}
+	RegisterWorkflow(dbosCtx, stuckWorkflow)
+	echoWorkflow := func(ctx Context, x int) (int, error) {
+		return x, nil
+	}
+	RegisterWorkflow(dbosCtx, echoWorkflow)
+	delayedChildParent := func(ctx Context, _ string) (string, error) {
+		child, err := RunWorkflow(ctx, echoWorkflow, 0, WithQueue(keepQueue),
+			WithQueuePartitionKey("p0"), WithPriority(3), WithDelay(time.Hour))
+		if err != nil {
+			return "", err
+		}
+		return child.GetWorkflowID(), nil
+	}
+	RegisterWorkflow(dbosCtx, delayedChildParent)
+
 	err = Launch(dbosCtx)
 	require.NoError(t, err, "failed to launch DBOS instance")
+
+	queueColumns := func(t *testing.T, workflowID string) [3]any {
+		t.Helper()
+		workflows, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDs(workflowID))
+		require.NoError(t, err)
+		require.Len(t, workflows, 1)
+		return [3]any{workflows[0].QueueName, workflows[0].QueuePartitionKey, workflows[0].Priority}
+	}
+	requireStatus := func(t *testing.T, workflowID string, status WorkflowStatusType) {
+		t.Helper()
+		workflows, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDs(workflowID))
+		require.NoError(t, err)
+		require.Len(t, workflows, 1)
+		require.Equal(t, status, workflows[0].Status, workflowID)
+	}
+	// Delayed workflows on the partitioned queue, cancelled before they run.
+	cancelledOnKeepQueue := func(t *testing.T, n int) []string {
+		t.Helper()
+		ids := make([]string, n)
+		for i := range ids {
+			h, err := RunWorkflow(dbosCtx, echoWorkflow, i, WithQueue(keepQueue),
+				WithQueuePartitionKey("p0"), WithPriority(3), WithDelay(time.Hour))
+			require.NoError(t, err)
+			ids[i] = h.GetWorkflowID()
+			requireStatus(t, ids[i], WorkflowStatusDelayed)
+		}
+		require.NoError(t, CancelWorkflows(dbosCtx, ids))
+		for _, id := range ids {
+			requireStatus(t, id, WorkflowStatusCancelled)
+		}
+		return ids
+	}
+	// startStuck runs stuckWorkflow and waits until it holds its queue's (or partition's) only slot.
+	startStuck := func(t *testing.T, opts ...WorkflowOption) WorkflowHandle[string] {
+		t.Helper()
+		stuckStarted.Clear()
+		stuckRelease.Clear()
+		h, err := RunWorkflow(dbosCtx, stuckWorkflow, "", opts...)
+		require.NoError(t, err)
+		stuckStarted.Wait()
+		requireStatus(t, h.GetWorkflowID(), WorkflowStatusPending)
+		return h
+	}
 
 	cancelledIDs := func(t *testing.T, n int, prefix string) []string {
 		t.Helper()
@@ -5551,6 +5635,181 @@ func TestResumeWorkflows(t *testing.T) {
 		steps, err := GetWorkflowSteps(dbosCtx, wfID)
 		require.NoError(t, err)
 		require.Len(t, steps, 2)
+	})
+
+	t.Run("ResumeQueuedKeepsItsQueue", func(t *testing.T) {
+		blocked := startStuck(t, WithQueue(ownQueue))
+		defer stuckRelease.Set()
+		regular1, err := RunWorkflow(dbosCtx, echoWorkflow, 1, WithQueue(ownQueue))
+		require.NoError(t, err)
+		regular2, err := RunWorkflow(dbosCtx, echoWorkflow, 2, WithQueue(ownQueue))
+		require.NoError(t, err)
+		requireStatus(t, regular1.GetWorkflowID(), WorkflowStatusEnqueued)
+		requireStatus(t, regular2.GetWorkflowID(), WorkflowStatusEnqueued)
+
+		// Resuming without a queue leaves the workflow waiting on its own queue.
+		_, err = ResumeWorkflow[int](dbosCtx, regular1.GetWorkflowID())
+		require.NoError(t, err)
+		requireStatus(t, regular1.GetWorkflowID(), WorkflowStatusEnqueued)
+		require.Equal(t, ownQueue.GetName(), queueColumns(t, regular1.GetWorkflowID())[0])
+
+		// Resuming onto the internal queue starts it immediately, bypassing its queue.
+		_, err = ResumeWorkflow[int](dbosCtx, regular1.GetWorkflowID(), WithResumeQueue(models.InternalQueueName))
+		require.NoError(t, err)
+		result, err := regular1.GetResult(WithHandleTimeout(30 * time.Second))
+		require.NoError(t, err)
+		require.Equal(t, 1, result)
+		requireStatus(t, blocked.GetWorkflowID(), WorkflowStatusPending)
+
+		// The blocked workflow completes, and so does the second regular workflow.
+		stuckRelease.Set()
+		_, err = blocked.GetResult()
+		require.NoError(t, err)
+		result, err = regular2.GetResult(WithHandleTimeout(30 * time.Second))
+		require.NoError(t, err)
+		require.Equal(t, 2, result)
+	})
+
+	t.Run("ResumeQueuedPartitionedMovesPartition", func(t *testing.T) {
+		blocked := startStuck(t, WithQueue(ownPartitionedQueue), WithQueuePartitionKey("key"))
+		defer stuckRelease.Set()
+		regular1, err := RunWorkflow(dbosCtx, echoWorkflow, 1, WithQueue(ownPartitionedQueue), WithQueuePartitionKey("key"))
+		require.NoError(t, err)
+		regular2, err := RunWorkflow(dbosCtx, echoWorkflow, 2, WithQueue(ownPartitionedQueue), WithQueuePartitionKey("key"))
+		require.NoError(t, err)
+		requireStatus(t, regular1.GetWorkflowID(), WorkflowStatusEnqueued)
+		requireStatus(t, regular2.GetWorkflowID(), WorkflowStatusEnqueued)
+
+		// Resuming without a queue leaves the workflow waiting on its own queue.
+		_, err = ResumeWorkflow[int](dbosCtx, regular1.GetWorkflowID())
+		require.NoError(t, err)
+		requireStatus(t, regular1.GetWorkflowID(), WorkflowStatusEnqueued)
+		require.Equal(t, [3]any{ownPartitionedQueue.GetName(), "key", 0}, queueColumns(t, regular1.GetWorkflowID()))
+
+		// Resuming onto the internal queue starts it immediately, bypassing its queue.
+		_, err = ResumeWorkflow[int](dbosCtx, regular1.GetWorkflowID(), WithResumeQueue(models.InternalQueueName))
+		require.NoError(t, err)
+		result, err := regular1.GetResult(WithHandleTimeout(30 * time.Second))
+		require.NoError(t, err)
+		require.Equal(t, 1, result)
+
+		// A new partition key alone moves it out of the busy partition, still on its queue.
+		_, err = ResumeWorkflow[int](dbosCtx, regular2.GetWorkflowID(), WithResumeQueuePartitionKey("other"))
+		require.NoError(t, err)
+		require.Equal(t, [3]any{ownPartitionedQueue.GetName(), "other", 0}, queueColumns(t, regular2.GetWorkflowID()))
+		result, err = regular2.GetResult(WithHandleTimeout(30 * time.Second))
+		require.NoError(t, err)
+		require.Equal(t, 2, result)
+		requireStatus(t, blocked.GetWorkflowID(), WorkflowStatusPending)
+
+		stuckRelease.Set()
+		_, err = blocked.GetResult()
+		require.NoError(t, err)
+	})
+
+	t.Run("ManagementKeepsQueue", func(t *testing.T) {
+		client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: databaseURL})
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+
+		// Cancelling children keeps their queue, partition key, and priority.
+		parent, err := RunWorkflow(dbosCtx, delayedChildParent, "")
+		require.NoError(t, err)
+		childID, err := parent.GetResult()
+		require.NoError(t, err)
+		require.NoError(t, CancelWorkflow(dbosCtx, parent.GetWorkflowID(), WithCancelChildren()))
+		requireStatus(t, childID, WorkflowStatusCancelled)
+		require.Equal(t, [3]any{keepQueue.GetName(), "p0", 3}, queueColumns(t, childID))
+
+		// A plain resume puts it back where it was.
+		handle, err := ResumeWorkflow[int](dbosCtx, childID)
+		require.NoError(t, err)
+		require.Equal(t, [3]any{keepQueue.GetName(), "p0", 3}, queueColumns(t, childID))
+		result, err := handle.GetResult(WithHandleTimeout(30 * time.Second))
+		require.NoError(t, err)
+		require.Equal(t, 0, result)
+
+		// Each resume variant changes only the partition key. Columns are checked before
+		// each result, so a regression fails instead of hanging on a stuck partition.
+		each := func(ctx Client) func([]string, string) ([]WorkflowHandle[int], error) {
+			return func(ids []string, key string) ([]WorkflowHandle[int], error) {
+				handles := make([]WorkflowHandle[int], 0, len(ids))
+				for _, id := range ids {
+					h, err := ResumeWorkflow[int](ctx, id, WithResumeQueuePartitionKey(key))
+					if err != nil {
+						return nil, err
+					}
+					handles = append(handles, h)
+				}
+				return handles, nil
+			}
+		}
+		bulk := func(ctx Client) func([]string, string) ([]WorkflowHandle[int], error) {
+			return func(ids []string, key string) ([]WorkflowHandle[int], error) {
+				return ResumeWorkflows[int](ctx, ids, WithResumeQueuePartitionKey(key))
+			}
+		}
+		variants := []func([]string, string) ([]WorkflowHandle[int], error){
+			each(client), bulk(client), each(dbosCtx), bulk(dbosCtx),
+		}
+		for n, resume := range variants {
+			ids := cancelledOnKeepQueue(t, 2)
+			key := fmt.Sprintf("k%d", n)
+			handles, err := resume(ids, key)
+			require.NoError(t, err)
+			require.Len(t, handles, len(ids))
+			for _, id := range ids {
+				require.Equal(t, [3]any{keepQueue.GetName(), key, 3}, queueColumns(t, id), "variant %d", n)
+			}
+			for i, id := range ids {
+				h, err := RetrieveWorkflow[int](dbosCtx, id)
+				require.NoError(t, err)
+				result, err := h.GetResult(WithHandleTimeout(30 * time.Second))
+				require.NoError(t, err)
+				require.Equal(t, i, result)
+			}
+		}
+
+		// A queue name changes only the queue; naming its own partitioned queue keeps the key.
+		for _, queue := range []Queue{keepQueue, otherQueue} {
+			ids := cancelledOnKeepQueue(t, 1)
+			handle, err := ResumeWorkflow[int](dbosCtx, ids[0], WithResumeQueue(queue.GetName()))
+			require.NoError(t, err)
+			require.Equal(t, [3]any{queue.GetName(), "p0", 3}, queueColumns(t, ids[0]))
+			result, err := handle.GetResult(WithHandleTimeout(30 * time.Second))
+			require.NoError(t, err)
+			require.Equal(t, 0, result)
+		}
+
+		// A queue and a key given together both change.
+		ids := cancelledOnKeepQueue(t, 1)
+		handle, err = ResumeWorkflow[int](dbosCtx, ids[0], WithResumeQueue(ownPartitionedQueue.GetName()), WithResumeQueuePartitionKey("both"))
+		require.NoError(t, err)
+		require.Equal(t, [3]any{ownPartitionedQueue.GetName(), "both", 3}, queueColumns(t, ids[0]))
+		result, err = handle.GetResult(WithHandleTimeout(30 * time.Second))
+		require.NoError(t, err)
+		require.Equal(t, 0, result)
+
+		// The timeout sweep's cancel keeps the queue too. The background sweep may get there first.
+		timedOut, err := RunWorkflow(dbosCtx, echoWorkflow, 0, WithQueue(keepQueue),
+			WithQueuePartitionKey("p0"), WithPriority(3), WithDelay(time.Hour))
+		require.NoError(t, err)
+		expire := sysDB.Dialect().RewriteQuery(fmt.Sprintf(`UPDATE %sworkflow_status SET workflow_deadline_epoch_ms = 1 WHERE workflow_uuid = $1`,
+			sysDB.Dialect().SchemaPrefix(sysDB.Schema())))
+		_, err = sysDB.Pool().Exec(context.Background(), expire, timedOut.GetWorkflowID())
+		require.NoError(t, err)
+		_, err = sysDB.CancelTimedOutWorkflows(context.Background(), sysdb.CancelTimedOutWorkflowsDBInput{Limit: 100})
+		require.NoError(t, err)
+		requireStatus(t, timedOut.GetWorkflowID(), WorkflowStatusCancelled)
+		require.Equal(t, [3]any{keepQueue.GetName(), "p0", 3}, queueColumns(t, timedOut.GetWorkflowID()))
+		handle, err = ResumeWorkflow[int](dbosCtx, timedOut.GetWorkflowID())
+		require.NoError(t, err)
+		require.Equal(t, [3]any{keepQueue.GetName(), "p0", 3}, queueColumns(t, timedOut.GetWorkflowID()))
+		result, err = handle.GetResult(WithHandleTimeout(30 * time.Second))
+		require.NoError(t, err)
+		require.Equal(t, 0, result)
+
+		require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up")
 	})
 }
 
@@ -7737,6 +7996,12 @@ func TestWorkflowExecutionMismatch(t *testing.T) {
 	RegisterWorkflow(dbosCtx, conflictWorkflowA)
 	RegisterWorkflow(dbosCtx, conflictWorkflowB)
 	RegisterWorkflow(dbosCtx, workflowWithMultipleSteps)
+	slack := &configuredNotifier{channel: "slack"}
+	email := &configuredNotifier{channel: "email"}
+	RegisterWorkflow(dbosCtx, slack.Send, WithInstance(slack))
+	RegisterWorkflow(dbosCtx, email.Send, WithInstance(email))
+	queue, err := RegisterQueue(dbosCtx, "execution-mismatch-queue")
+	require.NoError(t, err)
 	require.NoError(t, Launch(dbosCtx), "failed to launch DBOS")
 
 	t.Run("WorkflowNameConflict", func(t *testing.T) {
@@ -7762,6 +8027,127 @@ func TestWorkflowExecutionMismatch(t *testing.T) {
 		// Check that the error message contains the workflow names
 		expectedMsgPart := "Workflow already exists with a different name"
 		require.Contains(t, err.Error(), expectedMsgPart)
+	})
+
+	t.Run("ClassNameConflict", func(t *testing.T) {
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, slack.Send, "hi", WithWorkflowID(workflowID), WithRunInstance(slack))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		require.NotEmpty(t, status.ClassName)
+
+		_, err = Enqueue[string](dbosCtx, queue.GetName(), status.Name, "hi",
+			WithEnqueueWorkflowID(workflowID), WithEnqueueClassName("OtherClass"), WithEnqueueConfigName("slack"))
+		require.ErrorIs(t, err, ErrUnexpectedWorkflow)
+		require.Contains(t, err.Error(), "Workflow already exists with a different class name: "+status.ClassName+", but the provided class name is: OtherClass")
+	})
+
+	// RunWorkflow stores the registry's class name, Enqueue by name stores none without WithEnqueueClassName.
+	t.Run("UnsetClassNameMatchesAny", func(t *testing.T) {
+		runFirstID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, slack.Send, "first", WithWorkflowID(runFirstID), WithRunInstance(slack))
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "slack: first", result)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		require.NotEmpty(t, status.ClassName)
+
+		enqueued, err := Enqueue[string](dbosCtx, queue.GetName(), status.Name, "second",
+			WithEnqueueWorkflowID(runFirstID), WithEnqueueConfigName("slack"))
+		require.NoError(t, err)
+		result, err = enqueued.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "slack: first", result, "expected the existing workflow's result")
+
+		enqueueFirstID := uuid.NewString()
+		enqueued, err = Enqueue[string](dbosCtx, queue.GetName(), status.Name, "first",
+			WithEnqueueWorkflowID(enqueueFirstID), WithEnqueueConfigName("slack"))
+		require.NoError(t, err)
+		result, err = enqueued.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "slack: first", result)
+		enqueuedStatus, err := enqueued.GetStatus()
+		require.NoError(t, err)
+		require.Empty(t, enqueuedStatus.ClassName)
+
+		handle, err = RunWorkflow(dbosCtx, slack.Send, "second", WithWorkflowID(enqueueFirstID), WithRunInstance(slack))
+		require.NoError(t, err)
+		result, err = handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "slack: first", result, "expected the existing workflow's result")
+	})
+
+	// A stored empty class name or config name counts as unset.
+	t.Run("EmptyMatchesUnset", func(t *testing.T) {
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, conflictWorkflowA, "test-input", WithWorkflowID(workflowID))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+
+		_, err = Enqueue[string](dbosCtx, queue.GetName(), status.Name, "test-input",
+			WithEnqueueWorkflowID(workflowID), WithEnqueueConfigName(""))
+		require.NoError(t, err, "an empty config name must match an unset one")
+
+		rawExec(t, dbosCtx, `UPDATE %sworkflow_status SET class_name = '', config_name = '' WHERE workflow_uuid = $1`, workflowID)
+		_, err = RunWorkflow(dbosCtx, conflictWorkflowA, "test-input", WithWorkflowID(workflowID))
+		require.NoError(t, err, "an unset config name must match an empty one")
+		_, err = Enqueue[string](dbosCtx, queue.GetName(), status.Name, "test-input",
+			WithEnqueueWorkflowID(workflowID), WithEnqueueClassName("OtherClass"))
+		require.NoError(t, err, "a row with an empty class name must match any class name")
+	})
+
+	t.Run("ConfigNameConflict", func(t *testing.T) {
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, slack.Send, "hi", WithWorkflowID(workflowID), WithRunInstance(slack))
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "slack: hi", result)
+
+		_, err = RunWorkflow(dbosCtx, email.Send, "hi", WithWorkflowID(workflowID), WithRunInstance(email))
+		require.ErrorIs(t, err, ErrUnexpectedWorkflow)
+		require.Contains(t, err.Error(), "Workflow already exists with a different config name: slack, but the provided config name is: email")
+	})
+
+	t.Run("RejectedStartWritesNoInputs", func(t *testing.T) {
+		pool := dbosCtx.(*dbosContext).systemDB.Pool()
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, slack.Send, "hi", WithWorkflowID(workflowID), WithRunInstance(slack))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		stored, err := handle.GetStatus()
+		require.NoError(t, err)
+
+		// Without its recorded inputs, the row would keep any inputs a rejected start wrote.
+		rawExec(t, dbosCtx, `DELETE FROM %sworkflow_input WHERE workflow_uuid = $1`, workflowID)
+		// Each start differs in the field it is refused on and in every field checked after it.
+		for _, start := range []struct{ name, className, configName, refusedOn string }{
+			{"other-name", "OtherClass", "email", "name"},
+			{stored.Name, "OtherClass", "email", "class name"},
+			{stored.Name, stored.ClassName, "email", "config name"},
+		} {
+			tx, err := pool.BeginTx(dbosCtx, TxOptions{})
+			require.NoError(t, err)
+			defer tx.Rollback(dbosCtx)
+			_, err = Enqueue[string](dbosCtx, queue.GetName(), start.name, "rejected-input",
+				WithEnqueueWorkflowID(workflowID), WithEnqueueClassName(start.className), WithEnqueueConfigName(start.configName),
+				WithEnqueueTransaction(tx))
+			require.ErrorIs(t, err, ErrUnexpectedWorkflow)
+			require.Contains(t, err.Error(), "Workflow already exists with a different "+start.refusedOn+":")
+			// Commit anyway, as a caller that owns the transaction may.
+			require.NoError(t, tx.Commit(dbosCtx))
+			require.Nil(t, rawQueryString(t, dbosCtx, `SELECT MAX(inputs) FROM %sworkflow_input WHERE workflow_uuid = $1`, workflowID),
+				"a rejected start must write no inputs")
+		}
 	})
 
 	t.Run("StepNameConflict", func(t *testing.T) {
@@ -8916,7 +9302,7 @@ func runPayloadWorkflow(t *testing.T, ctx Context, input string) string {
 
 // TestSpecialSteps tests that special workflow functions (ListWorkflows, CancelWorkflow,
 // CancelWorkflows, ResumeWorkflow, ForkWorkflow, GetWorkflowSteps, WriteStream,
-// SetWorkflowDelay, DeleteWorkflows) work correctly as durable steps
+// SetWorkflowDelay, DeleteWorkflows, DeleteWorkflow) work correctly as durable steps
 func TestSpecialSteps(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
 
@@ -9068,6 +9454,11 @@ func TestSpecialSteps(t *testing.T) {
 			return "", fmt.Errorf("SetWorkflowDelay failed: %w", err)
 		}
 
+		// Step 14: Use DeleteWorkflow on the delayed workflow
+		if err := DeleteWorkflow(dbosCtx, delayedHandle.GetWorkflowID()); err != nil {
+			return "", fmt.Errorf("DeleteWorkflow failed: %w", err)
+		}
+
 		// Unblock the children
 		childEvent.Set()
 		child2Event.Set()
@@ -9119,7 +9510,7 @@ func TestSpecialSteps(t *testing.T) {
 		// Check the steps are as expected
 		steps, err := GetWorkflowSteps(dbosCtx, workflowID)
 		require.NoError(t, err, "failed to get workflow steps")
-		require.Len(t, steps, 14, "expected 14 steps")
+		require.Len(t, steps, 15, "expected 15 steps")
 		require.Equal(t, "child-workflow", steps[0].StepName, "first step should be child-workflow")
 		require.Equal(t, "DBOS.cancelWorkflow", steps[1].StepName, "second step should be DBOS.cancelWorkflow")
 		require.Equal(t, "DBOS.retrieveWorkflow", steps[2].StepName, "third step should be DBOS.retrieveWorkflow")
@@ -9134,6 +9525,7 @@ func TestSpecialSteps(t *testing.T) {
 		require.Equal(t, "DBOS.deleteWorkflows", steps[11].StepName, "twelfth step should be DBOS.deleteWorkflows")
 		require.Equal(t, "delayed-workflow", steps[12].StepName, "thirteenth step should be delayed-workflow")
 		require.Equal(t, "DBOS.setWorkflowDelay", steps[13].StepName, "fourteenth step should be DBOS.setWorkflowDelay")
+		require.Equal(t, "DBOS.deleteWorkflow", steps[14].StepName, "fifteenth step should be DBOS.deleteWorkflow")
 	})
 }
 
@@ -12049,6 +12441,275 @@ func TestWorkflowAttributes(t *testing.T) {
 		status, err = handle.GetStatus()
 		require.NoError(t, err)
 		assert.Equal(t, map[string]any{"source": "updated", "count": float64(1)}, status.Attributes)
+	})
+
+	// updateAttributes calls the system database's batch update, which only the commercial module uses.
+	updateAttributes := func(workflowIDs []string, set map[string]any, remove []string) error {
+		return dbosCtx.(*dbosContext).systemDB.SetWorkflowAttributes(dbosCtx, sysdb.SetWorkflowAttributesDBInput{
+			WorkflowIDs: workflowIDs,
+			Attributes:  set,
+			Merge:       true,
+			Remove:      remove,
+		})
+	}
+	finishedNoop := func(t *testing.T, attributes map[string]any) WorkflowHandle[int] {
+		t.Helper()
+		var opts []WorkflowOption
+		if attributes != nil {
+			opts = append(opts, WithWorkflowAttributes(attributes))
+		}
+		handle, err := RunWorkflow(dbosCtx, attrNoopWorkflow, 1, opts...)
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		return handle
+	}
+	attributesOf := func(t *testing.T, handle WorkflowHandle[int]) map[string]any {
+		t.Helper()
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		return status.Attributes
+	}
+
+	t.Run("BatchSetsAndRemovesKeys", func(t *testing.T) {
+		first := finishedNoop(t, map[string]any{"customer": "acme", "stale": 1, "nested": map[string]any{"old": 1}, "dbos.reserved": "kept"})
+		second := finishedNoop(t, map[string]any{"stale": 2, "region": "eu"})
+		untouched := finishedNoop(t, nil)
+
+		// A duplicate ID counts once, and removing a key a workflow lacks is no error.
+		require.NoError(t, updateAttributes(
+			[]string{first.GetWorkflowID(), second.GetWorkflowID(), first.GetWorkflowID()},
+			map[string]any{"nested": map[string]any{"new": 2}, "nullable": nil},
+			[]string{"stale", "absent"},
+		))
+		assert.Equal(t, map[string]any{
+			"customer":      "acme",
+			"nested":        map[string]any{"new": float64(2)},
+			"nullable":      nil,
+			"dbos.reserved": "kept",
+		}, attributesOf(t, first))
+		assert.Equal(t, map[string]any{
+			"region":   "eu",
+			"nested":   map[string]any{"new": float64(2)},
+			"nullable": nil,
+		}, attributesOf(t, second))
+		assert.Nil(t, attributesOf(t, untouched))
+
+		// Removing the last key leaves {}, not NULL.
+		require.NoError(t, updateAttributes([]string{second.GetWorkflowID()}, map[string]any{}, []string{"region", "nested", "nullable"}))
+		assert.Equal(t, map[string]any{}, attributesOf(t, second))
+
+		// An empty batch is a no-op.
+		require.NoError(t, updateAttributes([]string{}, map[string]any{"a": 1}, nil))
+	})
+
+	t.Run("BatchRefusesMissingWorkflows", func(t *testing.T) {
+		handle := finishedNoop(t, map[string]any{"customer": "acme"})
+
+		// An ID may hold the separator the message joins IDs with.
+		missing := []string{"missing, " + uuid.NewString(), uuid.NewString()}
+		err := updateAttributes(
+			[]string{missing[0], handle.GetWorkflowID(), missing[1], missing[0]},
+			map[string]any{"tier": 1},
+			[]string{"customer"},
+		)
+		require.ErrorIs(t, err, ErrNonExistentWorkflow)
+		var dbosErr *Error
+		require.ErrorAs(t, err, &dbosErr)
+		assert.Equal(t, missing, dbosErr.MissingWorkflowIDs)
+		assert.Equal(t, map[string]any{"customer": "acme"}, attributesOf(t, handle))
+
+		// The public API's error for one workflow reads as before.
+		err = SetWorkflowAttributes(dbosCtx, missing[1], map[string]any{"k": "v"})
+		require.ErrorAs(t, err, &dbosErr)
+		assert.Equal(t, missing[1], dbosErr.WorkflowID)
+		assert.Equal(t, fmt.Sprintf("workflow %s does not exist", missing[1]), dbosErr.Message)
+		assert.Equal(t, []string{missing[1]}, dbosErr.MissingWorkflowIDs)
+	})
+
+	t.Run("BatchRefusals", func(t *testing.T) {
+		handle := finishedNoop(t, map[string]any{"customer": "acme"})
+		id := handle.GetWorkflowID()
+		systemDB := dbosCtx.(*dbosContext).systemDB
+
+		err := updateAttributes([]string{id}, map[string]any{"customer": "bigco", "tier": 1}, []string{"customer"})
+		require.ErrorIs(t, err, ErrInvalidOption)
+		assert.ErrorContains(t, err, `"customer"`)
+
+		err = systemDB.SetWorkflowAttributes(dbosCtx, sysdb.SetWorkflowAttributesDBInput{WorkflowIDs: []string{id}, Attributes: map[string]any{}, Remove: []string{"customer"}})
+		require.ErrorIs(t, err, ErrInvalidOption)
+		assert.ErrorContains(t, err, "requires merge")
+
+		err = systemDB.SetWorkflowAttributes(dbosCtx, sysdb.SetWorkflowAttributesDBInput{WorkflowID: id, WorkflowIDs: []string{id}, Attributes: map[string]any{}, Merge: true})
+		require.ErrorIs(t, err, ErrInvalidOption)
+
+		assert.Equal(t, map[string]any{"customer": "acme"}, attributesOf(t, handle))
+	})
+
+	t.Run("BatchAnyKey", func(t *testing.T) {
+		for _, key := range []string{`a"b`, "é", `a\b`, "", "a.b", "a[0]", "$", "a'b", "日本", "😀", "a\nb", "<&>", "dbos.x"} {
+			handle := finishedNoop(t, map[string]any{"keep": true})
+			update := func(set map[string]any, remove []string) map[string]any {
+				require.NoError(t, updateAttributes([]string{handle.GetWorkflowID()}, set, remove), "key %q", key)
+				return attributesOf(t, handle)
+			}
+			assert.Equal(t, map[string]any{"keep": true, key: float64(1)}, update(map[string]any{key: 1}, nil), "key %q", key)
+			assert.Equal(t, map[string]any{"keep": true, key: float64(2)}, update(map[string]any{key: 2}, nil), "key %q", key)
+			assert.Equal(t, map[string]any{"keep": true, key: float64(2), "other": float64(3)}, update(map[string]any{"other": 3}, []string{"absent"}), "key %q", key)
+			assert.Equal(t, map[string]any{"keep": true, "other": float64(3)}, update(map[string]any{}, []string{key}), "key %q", key)
+		}
+	})
+
+	// Raw access to the column, for values the API would refuse or can't show.
+	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	storeAttributes := func(t *testing.T, workflowID string, stored *string) {
+		t.Helper()
+		columnType := "JSONB"
+		if useSqliteBackend() {
+			columnType = "TEXT"
+		}
+		query := sysDB.Dialect().RewriteQuery(fmt.Sprintf(`UPDATE %sworkflow_status SET attributes = CAST($1 AS %s) WHERE workflow_uuid = $2`,
+			sysDB.Dialect().SchemaPrefix(sysDB.Schema()), columnType))
+		_, err := sysDB.Pool().Exec(context.Background(), query, stored, workflowID)
+		require.NoError(t, err)
+	}
+	rawMembers := func(t *testing.T, workflowID string) map[string]json.RawMessage {
+		t.Helper()
+		column := "attributes::text"
+		if useSqliteBackend() {
+			column = "attributes"
+		}
+		query := sysDB.Dialect().RewriteQuery(fmt.Sprintf(`SELECT %s FROM %sworkflow_status WHERE workflow_uuid = $1`,
+			column, sysDB.Dialect().SchemaPrefix(sysDB.Schema())))
+		var text string
+		require.NoError(t, sysDB.Pool().QueryRow(context.Background(), query, workflowID).Scan(&text))
+		var members map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal([]byte(text), &members))
+		return members
+	}
+
+	t.Run("BatchPreservesValues", func(t *testing.T) {
+		// Numbers are float64 so that they read back equal.
+		values := map[string]any{
+			"null":         nil,
+			"true":         true,
+			"false":        false,
+			"float":        0.1 + 0.2,
+			"text":         "it's \"quoted\" \\ é\n",
+			"json text":    `{"a": 1}`,
+			"list":         []any{float64(1), "two", nil, true, map[string]any{"a": 0.1 + 0.2}},
+			"object":       map[string]any{"a": map[string]any{"b": nil}, `c"d`: []any{false}},
+			"empty list":   []any{},
+			"empty object": map[string]any{},
+		}
+		kept := finishedNoop(t, values)
+		written := finishedNoop(t, nil)
+
+		require.NoError(t, updateAttributes([]string{kept.GetWorkflowID()}, map[string]any{"new": 1}, []string{"absent"}))
+		require.NoError(t, updateAttributes([]string{written.GetWorkflowID()}, values, nil))
+		assert.Equal(t, values, attributesOf(t, written))
+		values["new"] = float64(1)
+		assert.Equal(t, values, attributesOf(t, kept))
+
+		// The status API reads numbers as float64, so read the column to see an integer
+		// beyond 64 bits survive being set, then being kept by another update.
+		big := "1180591620717411303425" // 2^70 + 1
+		require.NoError(t, updateAttributes([]string{written.GetWorkflowID()}, map[string]any{"integer": json.Number(big)}, nil))
+		require.NoError(t, updateAttributes([]string{written.GetWorkflowID()}, map[string]any{"other": 1}, []string{"null"}))
+		assert.Equal(t, big, string(rawMembers(t, written.GetWorkflowID())["integer"]))
+	})
+
+	t.Run("BatchOfNonObjectAttributes", func(t *testing.T) {
+		stored := []*string{nil}
+		for _, s := range []string{"null", "[1, 2]", `"text"`, "3", "true"} {
+			stored = append(stored, &s)
+		}
+		for _, s := range stored {
+			handle := finishedNoop(t, nil)
+			storeAttributes(t, handle.GetWorkflowID(), s)
+			require.NoError(t, updateAttributes([]string{handle.GetWorkflowID()}, map[string]any{"a": 1}, []string{"b"}))
+			assert.Equal(t, map[string]any{"a": float64(1)}, attributesOf(t, handle))
+
+			storeAttributes(t, handle.GetWorkflowID(), s)
+			require.NoError(t, updateAttributes([]string{handle.GetWorkflowID()}, map[string]any{}, []string{"b"}))
+			assert.Equal(t, map[string]any{}, attributesOf(t, handle))
+		}
+	})
+
+	t.Run("BatchOfStoredJSONText", func(t *testing.T) {
+		if !useSqliteBackend() {
+			t.Skip("Postgres stores JSONB, not text")
+		}
+		// Another writer may escape and space the stored JSON differently.
+		for _, stored := range []string{
+			`{"\u00e9": 1, "a\/b": 2, "keep": 3}`,
+			"{ \"é\" : 1 , \"a/b\" : 2 , \"keep\" : 3 }\n",
+		} {
+			handle := finishedNoop(t, nil)
+			storeAttributes(t, handle.GetWorkflowID(), &stored)
+			require.NoError(t, updateAttributes([]string{handle.GetWorkflowID()}, map[string]any{"é": "new"}, []string{"a/b"}))
+			assert.Equal(t, map[string]any{"é": "new", "keep": float64(3)}, attributesOf(t, handle), "stored %q", stored)
+		}
+	})
+
+	t.Run("BatchKeepsALoneSurrogate", func(t *testing.T) {
+		if !useSqliteBackend() {
+			t.Skip("JSONB can't store a lone surrogate")
+		}
+		handle := finishedNoop(t, nil)
+		stored := `{"text": "\ud800"}`
+		storeAttributes(t, handle.GetWorkflowID(), &stored)
+		require.NoError(t, updateAttributes([]string{handle.GetWorkflowID()}, map[string]any{"new": 1}, nil))
+		// The row stays readable (Go decodes the lone surrogate as U+FFFD), and the stored escape survives.
+		assert.Equal(t, map[string]any{"text": "\ufffd", "new": float64(1)}, attributesOf(t, handle))
+		assert.Equal(t, `"\ud800"`, string(rawMembers(t, handle.GetWorkflowID())["text"]))
+	})
+
+	t.Run("BatchListFilter", func(t *testing.T) {
+		skipIfSqlite(t, "filtering by attributes is Postgres only")
+		// Values unique to this subtest, so no other workflow matches.
+		ticket := "INC-" + uuid.NewString()
+		var ids []string
+		for range 3 {
+			ids = append(ids, finishedNoop(t, map[string]any{"stale": ticket}).GetWorkflowID())
+		}
+		require.NoError(t, updateAttributes(ids[:2], map[string]any{"ticket": ticket, "note": nil}, []string{"stale"}))
+
+		updated := map[string]bool{ids[0]: true, ids[1]: true}
+		assert.Equal(t, updated, matchedIDs(t, map[string]any{"ticket": ticket}))
+		assert.Equal(t, updated, matchedIDs(t, map[string]any{"ticket": ticket, "note": nil}))
+		assert.Equal(t, map[string]bool{ids[2]: true}, matchedIDs(t, map[string]any{"stale": ticket}))
+	})
+
+	t.Run("BatchConcurrently", func(t *testing.T) {
+		old := make(map[string]any, 8)
+		expected := make(map[string]any, 8)
+		for i := range 8 {
+			old[fmt.Sprintf("old%d", i)] = i
+			expected[fmt.Sprintf("new%d", i)] = float64(i)
+		}
+		handles := []WorkflowHandle[int]{finishedNoop(t, old), finishedNoop(t, old)}
+		ids := []string{handles[0].GetWorkflowID(), handles[1].GetWorkflowID()}
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 8)
+		for i := range 8 {
+			wg.Go(func() {
+				// Retried as a batch caller retries: SQLite may report the database busy, and
+				// CockroachDB may report a serialization conflict.
+				errCh <- sysdb.Retry(dbosCtx, func() error {
+					return updateAttributes(ids, map[string]any{fmt.Sprintf("new%d", i): i}, []string{fmt.Sprintf("old%d", i)})
+				}, sysdb.WithRetryCondition(sysDB.Dialect().IsRetryableTransaction))
+			})
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			require.NoError(t, err)
+		}
+		for _, handle := range handles {
+			assert.Equal(t, expected, attributesOf(t, handle))
+		}
 	})
 }
 

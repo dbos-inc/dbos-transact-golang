@@ -26,6 +26,10 @@ var shardingFeature = enterpriseFeature{entitlement: "sharding", description: "U
 
 var suspendFeature = enterpriseFeature{entitlement: "suspendWorkflows", description: "Suspending workflows on recv and sleep"}
 
+var externalStorageFeature = enterpriseFeature{entitlement: "externalStorage", description: "Using external storage"}
+
+var messageQueueIntegrationFeature = enterpriseFeature{entitlement: "messageQueueIntegration", description: "Consuming Kafka messages"}
+
 const conductorFeature = "Connecting to DBOS Conductor"
 
 func enabledFeatures(config *Config) []enterpriseFeature {
@@ -39,6 +43,9 @@ func enabledFeatures(config *Config) []enterpriseFeature {
 	}
 	if config.SuspendMode {
 		features = append(features, suspendFeature)
+	}
+	if len(config.ExternalStores) > 0 && !config.isClient {
+		features = append(features, externalStorageFeature)
 	}
 	return features
 }

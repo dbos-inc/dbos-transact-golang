@@ -1,8 +1,10 @@
 package dbos
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -230,6 +232,25 @@ type setupDBOSOptions struct {
 	schedulerPollingInterval time.Duration
 	databaseURL              string // share another test's database (sqlite URLs are per-*testing.T otherwise)
 	appName                  string // application name (defaults to "test-app")
+	logger                   *slog.Logger
+}
+
+// lockedBuffer collects log output that background goroutines write while a test reads it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 var testLeakIgnores = []goleak.Option{
@@ -269,6 +290,7 @@ func setupDBOS(t *testing.T, opts setupDBOSOptions) Context {
 		AppName:                  appName,
 		Serializer:               opts.serializer,
 		SchedulerPollingInterval: opts.schedulerPollingInterval,
+		Logger:                   opts.logger,
 	}
 
 	dbosCtx, err := NewContext(context.Background(), config)
@@ -334,8 +356,11 @@ func setWorkflowStatusPending(t *testing.T, dbosCtx Context, workflowID string) 
 	updateQuery := sysDB.Dialect().RewriteQuery(fmt.Sprintf(`UPDATE %sworkflow_status
 		SET status = $1, output = NULL, error = NULL, started_at_epoch_ms = NULL, updated_at = $2
 		WHERE workflow_uuid = $3`, sysDB.Dialect().SchemaPrefix(sysDB.Schema())))
-	_, err := sysDB.Pool().Exec(context.Background(), updateQuery,
-		WorkflowStatusPending, time.Now().UnixMilli(), workflowID)
+	err := sysdb.Retry(context.Background(), func() error {
+		_, err := sysDB.Pool().Exec(context.Background(), updateQuery,
+			WorkflowStatusPending, time.Now().UnixMilli(), workflowID)
+		return err
+	})
 	require.NoError(t, err, "failed to set workflow status to PENDING")
 }
 

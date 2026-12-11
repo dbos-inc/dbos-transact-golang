@@ -17,6 +17,10 @@ package dbos
 // under their keys. A handle carries its workflow's key, so its GetResult and GetStatus
 // need no binding, and a workflow addresses its own rows by its own key.
 //
+// A Client created with a ConductorAPIKey addresses the workflows of one operation under
+// one shard key: an operation on workflows bound to several keys, or only some of them
+// bound, is an error. Call it once per key.
+//
 // On an unsharded system database a shard key is an error.
 
 import (

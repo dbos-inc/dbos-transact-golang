@@ -3,7 +3,10 @@ package dbos
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1066,6 +1069,81 @@ func testWorkflowExpectingBackfillScheduleError(ctx Context, _ string) (string, 
 		return "", nil
 	}
 	return err.Error(), nil
+}
+
+// lostCommitPool commits the first transaction that inserts a workflow whose ID starts with prefix, then reports the connection closed.
+type lostCommitPool struct {
+	Pool
+	prefix string
+	lost   atomic.Bool
+}
+
+func (p *lostCommitPool) BeginTx(ctx context.Context, opts TxOptions) (Tx, error) {
+	tx, err := p.Pool.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &lostCommitTx{Tx: tx, p: p}, nil
+}
+
+type lostCommitTx struct {
+	Tx
+	p       *lostCommitPool
+	inserts bool
+}
+
+func (t *lostCommitTx) QueryRow(ctx context.Context, query string, args ...any) Row {
+	if strings.Contains(query, "INSERT INTO") {
+		for _, arg := range args {
+			if id, ok := arg.(string); ok && strings.HasPrefix(id, t.p.prefix) {
+				t.inserts = true
+			}
+		}
+	}
+	return t.Tx.QueryRow(ctx, query, args...)
+}
+
+func (t *lostCommitTx) Commit(ctx context.Context) error {
+	if err := t.Tx.Commit(ctx); err != nil {
+		return err
+	}
+	if t.inserts && t.p.lost.CompareAndSwap(false, true) {
+		return errors.New("conn closed") // retryable per postgresDialect.IsRetryable
+	}
+	return nil
+}
+
+func TestTriggerScheduleRetriesALostCommit(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	defer dbosCtx.Shutdown(dbosCtx, 10*time.Second)
+
+	scheduledInputCapture = sync.Map{}
+	RegisterWorkflow(dbosCtx, testCapturingScheduledWorkflow)
+
+	// Installed before Launch, so no goroutine reads the pool during the swap.
+	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	pool := &lostCommitPool{Pool: sysDB.Pool(), prefix: "sched-lost-commit-trigger-"}
+	sysDB.SetPool(pool)
+
+	require.NoError(t, dbosCtx.Launch())
+
+	// Once-a-year cron, so only the trigger fires it.
+	require.NoError(t, CreateSchedule(dbosCtx, ScheduleSpec{
+		ScheduleName: "lost-commit",
+		Schedule:     "0 0 0 1 1 *",
+		Workflow:     testCapturingScheduledWorkflow,
+	}))
+
+	handle, err := TriggerSchedule[any](dbosCtx, "lost-commit")
+	require.NoError(t, err)
+	require.True(t, pool.lost.Load(), "the trigger's commit was reported lost")
+	_, err = handle.GetResult()
+	require.NoError(t, err)
+
+	runs, err := ListWorkflows(dbosCtx, WithFilterScheduleName("lost-commit"))
+	require.NoError(t, err)
+	require.Len(t, runs, 1, "the retry enqueued nothing new")
+	require.Equal(t, handle.GetWorkflowID(), runs[0].ID)
 }
 
 func testWorkflowExpectingTriggerScheduleError(ctx Context, _ string) (string, error) {

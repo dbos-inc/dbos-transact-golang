@@ -8,8 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -1204,7 +1211,7 @@ func TestGobSerializer(t *testing.T) {
 // register internal types themselves.
 func TestGobDebounceInsideWorkflow(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true, serializer: NewGobSerializer()})
-	dbosCtx.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	RegisterWorkflow(dbosCtx, debounceTestWorkflow)
 	deb, err := NewDebouncer(dbosCtx, debounceTestWorkflow, WithDebouncerTimeout(10*time.Second))
@@ -2406,7 +2413,7 @@ func storedWorkflowInput(t *testing.T, sysDB *sysdb.SysDB, workflowID string) (s
 // input survives recovery and dequeue.
 func TestPortableParentNonPortableChildInput(t *testing.T) {
 	executor := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
-	executor.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	executor.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	expectedInput := portableChildInput{Name: "native-child", Value: 7}
 
@@ -2506,7 +2513,7 @@ func TestPortableParentNonPortableChildInput(t *testing.T) {
 // Each is marked from a non-portable caller, so nothing is inherited.
 func TestPortableWorkflowNonEnvelopeInput(t *testing.T) {
 	executor := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
-	executor.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	executor.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	expectedInput := portableChildInput{Name: "portable-child", Value: 9}
 
@@ -3201,4 +3208,570 @@ func TestListingDecodeUsesStoredSerialization(t *testing.T) {
 	assert.Equal(t, b64, workflows[4].Output)
 
 	assert.Equal(t, 2, spy.decodeCalls, "custom serializer must only decode rows tagged with its format")
+}
+
+// portableInstance is a configured instance whose workflow method is registered with
+// WithWorkflowPortable.
+type portableInstance struct{ name string }
+
+func (p *portableInstance) ConfigName() string { return p.name }
+
+func (p *portableInstance) Echo(_ Context, input portableChildInput) (portableChildInput, error) {
+	return input, nil
+}
+
+// TestWorkflowPortableRegistration checks that a workflow registered with
+// WithWorkflowPortable is stored in the portable format on every in-process start
+// path, that a workflow registered without it keeps today's behavior, and that a
+// child's format follows its own registration, not its parent's.
+func TestWorkflowPortableRegistration(t *testing.T) {
+	executor := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	executor.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
+
+	expectedInput := portableChildInput{Name: "registered-portable", Value: 11}
+
+	portableWf := func(ctx Context, input portableChildInput) (portableChildInput, error) {
+		return RunAsStep(ctx, func(_ context.Context) (portableChildInput, error) { return input, nil })
+	}
+	RegisterWorkflow(executor, portableWf, WithWorkflowName("registered_portable_echo"), WithWorkflowPortable())
+
+	nativeWf := func(ctx Context, input portableChildInput) (portableChildInput, error) {
+		return RunAsStep(ctx, func(_ context.Context) (portableChildInput, error) { return input, nil })
+	}
+	RegisterWorkflow(executor, nativeWf, WithWorkflowName("registered_native_echo"))
+
+	instance := &portableInstance{name: "portable-cfg"}
+	RegisterWorkflow(executor, instance.Echo, WithWorkflowName("registered_portable_instance_echo"), WithInstance(instance), WithWorkflowPortable())
+
+	// A native parent starting a portable-registered child, and a portable-registered
+	// parent starting a native child.
+	nativeParent := func(ctx Context, childID string) (portableChildInput, error) {
+		child, err := RunWorkflow(ctx, portableWf, expectedInput, WithWorkflowID(childID))
+		if err != nil {
+			return portableChildInput{}, err
+		}
+		return child.GetResult()
+	}
+	RegisterWorkflow(executor, nativeParent, WithWorkflowName("registered_native_parent"))
+
+	portableParent := func(ctx Context, childID string) (portableChildInput, error) {
+		child, err := RunWorkflow(ctx, nativeWf, expectedInput, WithWorkflowID(childID))
+		if err != nil {
+			return portableChildInput{}, err
+		}
+		return child.GetResult()
+	}
+	RegisterWorkflow(executor, portableParent, WithWorkflowName("registered_portable_parent"), WithWorkflowPortable())
+
+	queue, err := RegisterQueue(executor, "registered-portable-queue", WithQueueBasePollingInterval(10*time.Millisecond))
+	require.NoError(t, err)
+
+	deb, err := NewDebouncer(executor, portableWf)
+	require.NoError(t, err)
+
+	require.NoError(t, Launch(executor))
+	defer Shutdown(executor, 10*time.Second)
+
+	c := executor.(*dbosContext)
+	sysDB := c.systemDB.(*sysdb.SysDB)
+	schemaPrefix := sysDB.Dialect().SchemaPrefix(sysDB.Schema())
+	nativeName := nativeEncoder(executor).Name()
+
+	// requirePortable checks a workflow's stored row is in the portable format and its
+	// input unwraps from the args envelope.
+	requirePortable := func(t *testing.T, workflowID string) {
+		t.Helper()
+		storedInputs, storedSerialization := storedWorkflowInput(t, sysDB, workflowID)
+		require.Equal(t, PortableSerializerName, storedSerialization)
+		decoded, err := decodePortableArgs[portableChildInput](&storedInputs)
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, decoded)
+	}
+	requireNative := func(t *testing.T, workflowID string) {
+		t.Helper()
+		storedInputs, storedSerialization := storedWorkflowInput(t, sysDB, workflowID)
+		require.Equal(t, nativeName, storedSerialization)
+		decoded, err := newJSONSerializer[portableChildInput]().Decode(&storedInputs)
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, decoded)
+	}
+	requireResult := func(t *testing.T, workflowID string) {
+		t.Helper()
+		handle, err := RetrieveWorkflow[portableChildInput](executor, workflowID)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, result)
+	}
+
+	t.Run("RunWorkflow", func(t *testing.T) {
+		handle, err := RunWorkflow(executor, portableWf, expectedInput)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, result)
+		requirePortable(t, handle.GetWorkflowID())
+	})
+
+	t.Run("RunWorkflowOnQueue", func(t *testing.T) {
+		handle, err := RunWorkflow(executor, portableWf, expectedInput, WithQueue(queue))
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requirePortable(t, handle.GetWorkflowID())
+	})
+
+	t.Run("Enqueue", func(t *testing.T) {
+		handle, err := Enqueue[portableChildInput](executor, queue.GetName(), "registered_portable_echo", expectedInput)
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requirePortable(t, handle.GetWorkflowID())
+	})
+
+	t.Run("EnqueueConfiguredInstance", func(t *testing.T) {
+		handle, err := Enqueue[portableChildInput](executor, queue.GetName(), "registered_portable_instance_echo", expectedInput,
+			WithEnqueueConfigName(instance.ConfigName()))
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requirePortable(t, handle.GetWorkflowID())
+	})
+
+	t.Run("EnqueueUnregisteredName", func(t *testing.T) {
+		// The delay keeps the row from being dequeued: nothing here can run it.
+		handle, err := Enqueue[portableChildInput](executor, queue.GetName(), "not_registered_here", expectedInput,
+			WithEnqueueDelay(time.Hour))
+		require.NoError(t, err)
+		requireNative(t, handle.GetWorkflowID())
+		_, err = sysDB.Pool().Exec(context.Background(), sysDB.RenderSQL(`DELETE FROM %sworkflow_status WHERE workflow_uuid = $1`, schemaPrefix), handle.GetWorkflowID())
+		require.NoError(t, err)
+	})
+
+	t.Run("Debounce", func(t *testing.T) {
+		handle, err := deb.Debounce(executor, "registered-portable-key", 0, expectedInput)
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requirePortable(t, handle.GetWorkflowID())
+	})
+
+	t.Run("PortableChildOfNativeParent", func(t *testing.T) {
+		const childID = "registered-portable-child-of-native"
+		parent, err := RunWorkflow(executor, nativeParent, childID)
+		require.NoError(t, err)
+		result, err := parent.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, result)
+		_, parentSerialization := storedWorkflowInput(t, sysDB, parent.GetWorkflowID())
+		assert.Equal(t, nativeName, parentSerialization)
+		requirePortable(t, childID)
+	})
+
+	t.Run("NativeChildOfPortableParent", func(t *testing.T) {
+		const childID = "registered-native-child-of-portable"
+		parent, err := RunWorkflow(executor, portableParent, childID)
+		require.NoError(t, err)
+		result, err := parent.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, expectedInput, result)
+		_, parentSerialization := storedWorkflowInput(t, sysDB, parent.GetWorkflowID())
+		assert.Equal(t, PortableSerializerName, parentSerialization)
+		requireNative(t, childID)
+	})
+
+	t.Run("UnregisteredDefaultsNative", func(t *testing.T) {
+		handle, err := RunWorkflow(executor, nativeWf, expectedInput)
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requireNative(t, handle.GetWorkflowID())
+
+		enqueued, err := Enqueue[portableChildInput](executor, queue.GetName(), "registered_native_echo", expectedInput)
+		require.NoError(t, err)
+		requireResult(t, enqueued.GetWorkflowID())
+		requireNative(t, enqueued.GetWorkflowID())
+	})
+
+	t.Run("PerCallOptionStillPortable", func(t *testing.T) {
+		handle, err := RunWorkflow(executor, nativeWf, expectedInput, WithPortableWorkflow())
+		require.NoError(t, err)
+		requireResult(t, handle.GetWorkflowID())
+		requirePortable(t, handle.GetWorkflowID())
+
+		enqueued, err := Enqueue[portableChildInput](executor, queue.GetName(), "registered_native_echo", expectedInput, WithEnqueuePortableWorkflow())
+		require.NoError(t, err)
+		requireResult(t, enqueued.GetWorkflowID())
+		requirePortable(t, enqueued.GetWorkflowID())
+	})
+
+	t.Run("Recovery", func(t *testing.T) {
+		const workflowID = "registered-portable-recovery"
+		handle, err := RunWorkflow(executor, portableWf, expectedInput, WithWorkflowID(workflowID))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+
+		for _, q := range []string{
+			`UPDATE %sworkflow_status SET status = '` + string(WorkflowStatusPending) + `' WHERE workflow_uuid = $1`,
+			`DELETE FROM %sworkflow_output WHERE workflow_uuid = $1`,
+			`DELETE FROM %soperation_outputs WHERE workflow_uuid = $1`,
+		} {
+			_, err := sysDB.Pool().Exec(context.Background(), sysDB.RenderSQL(q, schemaPrefix), workflowID)
+			require.NoError(t, err)
+		}
+		handles, err := recoverPendingWorkflows(c, []string{"local"})
+		require.NoError(t, err)
+		require.Len(t, handles, 1)
+		_, err = handles[0].GetResult()
+		require.NoError(t, err)
+
+		requireResult(t, workflowID)
+		requirePortable(t, workflowID)
+	})
+}
+
+// TestWorkflowPortableScheduled checks that the ticks, triggers and backfills of a
+// schedule whose workflow is registered with WithWorkflowPortable are stored in the
+// portable format, and that their input decodes on dequeue.
+func TestWorkflowPortableScheduled(t *testing.T) {
+	executor := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	executor.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
+
+	type scheduleContext struct {
+		Region string `json:"region"`
+	}
+	scheduledWf := func(ctx Context, input ScheduledWorkflowInput) (string, error) {
+		decoded, err := DecodeScheduleContext[scheduleContext](input)
+		if err != nil {
+			return "", err
+		}
+		return decoded.Region + "@" + input.ScheduledTime.UTC().Format(time.RFC3339), nil
+	}
+	RegisterWorkflow(executor, scheduledWf, WithWorkflowName("registered_portable_scheduled"), WithWorkflowPortable())
+
+	require.NoError(t, Launch(executor))
+	defer Shutdown(executor, 10*time.Second)
+
+	c := executor.(*dbosContext)
+	sysDB := c.systemDB.(*sysdb.SysDB)
+
+	// Once a year, so the scheduler itself does not fire during the test.
+	const scheduleName = "registered-portable-schedule"
+	require.NoError(t, CreateSchedule(executor, ScheduleSpec{
+		ScheduleName: scheduleName,
+		Schedule:     "0 0 0 1 1 *",
+		Workflow:     scheduledWf,
+		Context:      scheduleContext{Region: "eu"},
+	}))
+	schedule, err := GetSchedule(executor, scheduleName)
+	require.NoError(t, err)
+
+	requirePortableRun := func(t *testing.T, workflowID string, scheduledTime time.Time) {
+		t.Helper()
+		_, storedSerialization := storedWorkflowInput(t, sysDB, workflowID)
+		require.Equal(t, PortableSerializerName, storedSerialization)
+		handle, err := RetrieveWorkflow[string](executor, workflowID)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		if scheduledTime.IsZero() {
+			assert.Contains(t, result, "eu@")
+		} else {
+			assert.Equal(t, "eu@"+scheduledTime.UTC().Format(time.RFC3339), result)
+		}
+	}
+
+	t.Run("Tick", func(t *testing.T) {
+		scheduledTime := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+		tick := c.buildDBScheduleFunc(schedule)
+		_, err := tick(c, ScheduledWorkflowInput{ScheduledTime: scheduledTime, Context: schedule.Context})
+		require.NoError(t, err)
+		requirePortableRun(t, fmt.Sprintf("sched-%s-%s", scheduleName, scheduledTime.Format(time.RFC3339)), scheduledTime)
+	})
+
+	t.Run("Trigger", func(t *testing.T) {
+		handle, err := TriggerSchedule[string](executor, scheduleName)
+		require.NoError(t, err)
+		requirePortableRun(t, handle.GetWorkflowID(), time.Time{})
+	})
+
+	t.Run("Backfill", func(t *testing.T) {
+		tick := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+		ids, err := BackfillSchedule(executor, scheduleName, tick.Add(-time.Second), tick.Add(time.Second))
+		require.NoError(t, err)
+		require.Len(t, ids, 1)
+		requirePortableRun(t, ids[0], tick)
+	})
+}
+
+// TestAPlainErrorReadBackIsStoredAsItsMessage checks an error read back from the database is stored again as its message.
+func TestAPlainErrorReadBackIsStoredAsItsMessage(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	child := func(_ Context, _ string) (string, error) { return "", errors.New("child failed") }
+	RegisterWorkflow(dbosCtx, child, WithWorkflowName("PlainErrorChild"))
+	// parent re-raises the child's error, read back from the database, in a step and returns it.
+	parent := func(ctx Context, childID string) (string, error) {
+		handle, err := RetrieveWorkflow[string](ctx, childID)
+		if err != nil {
+			return "", err
+		}
+		_, childErr := handle.GetResult()
+		return RunAsStep(ctx, func(context.Context) (string, error) { return "", childErr }, WithStepName("ReRaiseStep"))
+	}
+	RegisterWorkflow(dbosCtx, parent, WithWorkflowName("PlainErrorParent"))
+	require.NoError(t, Launch(dbosCtx))
+
+	childHandle, err := RunWorkflow(dbosCtx, child, "")
+	require.NoError(t, err)
+	_, err = childHandle.GetResult()
+	require.Error(t, err)
+	parentHandle, err := RunWorkflow(dbosCtx, parent, childHandle.GetWorkflowID())
+	require.NoError(t, err)
+	_, err = parentHandle.GetResult()
+	require.EqualError(t, err, "child failed")
+
+	var workflowError, stepError *string
+	querySystemDB(t, dbosCtx, `SELECT COALESCE(o.error, s.error) FROM %[1]sworkflow_status s LEFT JOIN %[1]sworkflow_output o USING (workflow_uuid) WHERE s.workflow_uuid = $1`,
+		[]any{parentHandle.GetWorkflowID()}, &workflowError)
+	querySystemDB(t, dbosCtx, `SELECT error FROM %soperation_outputs WHERE workflow_uuid = $1 AND function_name = 'ReRaiseStep'`,
+		[]any{parentHandle.GetWorkflowID()}, &stepError)
+	require.NotNil(t, workflowError)
+	require.NotNil(t, stepError)
+	assert.Equal(t, "child failed", *workflowError)
+	assert.Equal(t, "child failed", *stepError)
+}
+
+func TestGobSerializerRoundTripsTheSDKsRecords(t *testing.T) {
+	big := int64(1<<53 + 1)
+	zero := int64(0)
+	zeroInt := 0
+	str := func(s string) *string { return &s }
+	at := time.Unix(0, 1_700_000_000_123_456_789) // Local, as the system database's times
+	records := map[string]any{
+		"getEventResult":       &getEventResult{Value: str(""), Serialization: "custom"},
+		"ExternalObjectRef":    ExternalObjectRef{Version: 1, Store: "s3://bucket", Key: "wf/k", Size: big, SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", Serialization: "DBOS_JSON", Encoding: "raw"},
+		"clientHandleRecord":   clientHandleRecord{WorkflowID: "wf", ShardKey: "shard"},
+		"[]clientHandleRecord": []clientHandleRecord{{WorkflowID: "a"}, {WorkflowID: "b", ShardKey: "s"}},
+		"clientStreamRecord": clientStreamRecord{
+			Values: []streamEntryWithSerialization{{Value: "", Serialization: "DBOS_JSON"}, {Value: "v", Serialization: PortableSerializerName}},
+			Closed: true,
+		},
+		"queueCheckpoint": queueCheckpoint{
+			Config: QueueConfig{Name: "q", WorkerConcurrency: &zeroInt, GlobalConcurrency: &zeroInt, PriorityEnabled: true,
+				RateLimit: &RateLimiter{Limit: 1, Period: 2090 * time.Millisecond}, PartitionQueue: true,
+				PartitionConcurrency: &zeroInt, PartitionWorkerConcurrency: &zeroInt, PartitionRateLimit: &RateLimiter{}, ApplicationName: "app"},
+			BasePollingInterval: 2090 * time.Millisecond, MaxPollingInterval: time.Duration(big), DatabaseBacked: true,
+		},
+		"[]queueCheckpoint": []queueCheckpoint{
+			{Config: QueueConfig{Name: "a", GlobalConcurrency: &zeroInt, RateLimit: &RateLimiter{}}},
+			{Config: QueueConfig{Name: "b", RateLimit: &RateLimiter{Limit: 2, Period: 1001 * time.Millisecond}}, BasePollingInterval: time.Second},
+		},
+		"[]StepRow": []sysdb.StepRow{
+			{StepID: 1, StepName: "s", Output: str(""), Error: str(""), ChildWorkflowID: "c", ChildShardKey: "k", StartedAt: at, CompletedAt: at.Add(time.Nanosecond), Serialization: "DBOS_GOB"},
+			{StepID: 2, StepName: "t"},
+		},
+		"storedWorkflow": storedWorkflow{
+			Status: WorkflowStatus{ID: "wf", Status: WorkflowStatusError, ConfigName: str(""), Timeout: 1500 * time.Millisecond, CreatedAt: at, Attributes: map[string]any{"k": "v"}, Serialization: "DBOS_GOB"},
+			Input:  str(""), Output: str("out"), Error: str("failed"),
+		},
+		"[]storedWorkflow": []storedWorkflow{{Status: WorkflowStatus{ID: "a"}}, {Status: WorkflowStatus{ID: "b"}, Error: str("")}},
+		"[]WorkflowAggregateRow": []WorkflowAggregateRow{
+			{Group: map[string]*string{"queue_name": nil, "workflow_name": str("wf"), "status": str("")}, Count: &big, MinCreatedAt: &big, MaxQueueWaitMs: &zero, MaxTotalLatencyMs: &zero},
+			{Group: map[string]*string{}, Count: &zero, MinCreatedAt: &zero},
+			{},
+		},
+		"[]StepAggregateRow": []StepAggregateRow{
+			{Group: map[string]*string{"status": nil, "function_name": str("")}, Count: &big, MaxDurationMs: &zero},
+			{},
+		},
+		"VersionInfo":          VersionInfo{ID: "id", Name: "v1", Timestamp: big, CreatedAt: big, ApplicationName: "app"},
+		"[]VersionInfo":        []VersionInfo{{ID: "a", Name: "v1", Timestamp: big, CreatedAt: big}, {ID: "b"}},
+		"ApplicationRowCounts": sysdb.ApplicationRowCounts{Queues: big, Schedules: 0, Versions: 1, Workflows: big, Steps: big},
+	}
+	require.Len(t, records, len(jsonRecordTypes), "every record the gob serializer stores as JSON has a case here")
+
+	serializer := NewGobSerializer()
+	for name, record := range records {
+		t.Run(name, func(t *testing.T) {
+			require.Contains(t, jsonRecordTypes, name)
+			encoded, err := serializer.Encode(record)
+			require.NoError(t, err)
+
+			// Stored as the record's JSON inside a jsonRecord.
+			raw, err := base64.StdEncoding.DecodeString(*encoded)
+			require.NoError(t, err)
+			var stored any
+			require.NoError(t, gob.NewDecoder(bytes.NewReader(raw)).Decode(&stored))
+			recordJSON, err := json.Marshal(record)
+			require.NoError(t, err)
+			require.Equal(t, jsonRecord{Record: name, JSON: recordJSON}, stored)
+
+			decoded, err := serializer.Decode(encoded)
+			require.NoError(t, err)
+			if steps, ok := record.([]sysdb.StepRow); ok {
+				// A time comes back as the same instant and offset; where Local is UTC its Location reads back as UTC, as through JSON.
+				got, ok := decoded.([]sysdb.StepRow)
+				require.True(t, ok, "decoded %T", decoded)
+				require.Len(t, got, len(steps))
+				for i := range steps {
+					requireSameTime(t, steps[i].StartedAt, got[i].StartedAt)
+					requireSameTime(t, steps[i].CompletedAt, got[i].CompletedAt)
+					got[i].StartedAt, got[i].CompletedAt = steps[i].StartedAt, steps[i].CompletedAt
+				}
+			}
+			if workflow, ok := record.(storedWorkflow); ok {
+				got, ok := decoded.(storedWorkflow)
+				require.True(t, ok, "decoded %T", decoded)
+				requireSameTime(t, workflow.Status.CreatedAt, got.Status.CreatedAt)
+				got.Status.CreatedAt = workflow.Status.CreatedAt
+				decoded = got
+			}
+			require.Equal(t, record, decoded)
+		})
+	}
+}
+
+func requireSameTime(t *testing.T, want, got time.Time) {
+	t.Helper()
+	require.True(t, want.Equal(got), "want %v, got %v", want, got)
+	_, wantOffset := want.Zone()
+	_, gotOffset := got.Zone()
+	require.Equal(t, wantOffset, gotOffset)
+}
+
+func TestTheSDKsGobRegistrations(t *testing.T) {
+	registered := []struct {
+		call  string
+		name  string
+		value any
+	}{
+		{`gob.RegisterName("*dbos.DBOSError", &Error{})`, "*dbos.DBOSError", &Error{}},
+		{`gob.Register(&PortableWorkflowError{})`, "*dbos.PortableWorkflowError", &PortableWorkflowError{}},
+		{`gob.RegisterName("*dbos.ConductorRequestError", &ConductorRequestError{})`, "*dbos.ConductorRequestError", &ConductorRequestError{}},
+		{`gob.Register(time.Time{})`, "time.Time", time.Time{}},
+		{`gob.Register(ScheduledWorkflowInput{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.ScheduledWorkflowInput", ScheduledWorkflowInput{}},
+		{`gob.Register(&sysdb.DebounceResult{})`, "*sysdb.DebounceResult", &sysdb.DebounceResult{}},
+		{`gob.RegisterName("*dbos.plainError", &plainError{})`, "*dbos.plainError", &plainError{}},
+		{`gob.RegisterName("dbos.jsonRecord", jsonRecord{})`, "dbos.jsonRecord", jsonRecord{}},
+		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.WorkflowStatus", WorkflowStatus{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/models.WorkflowStatus", WorkflowStatus{}},
+		{`gob.RegisterName("[]models.WorkflowStatus", []WorkflowStatus{})`, "[]models.WorkflowStatus", []WorkflowStatus{}},
+		{`gob.RegisterName("*models.WorkflowSchedule", &WorkflowSchedule{})`, "*models.WorkflowSchedule", &WorkflowSchedule{}},
+		{`gob.RegisterName("[]models.WorkflowSchedule", []WorkflowSchedule{})`, "[]models.WorkflowSchedule", []WorkflowSchedule{}},
+		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.VersionInfo", VersionInfo{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.VersionInfo", VersionInfo{}},
+		{`gob.RegisterName("[]sysdb.VersionInfo", []VersionInfo{})`, "[]sysdb.VersionInfo", []VersionInfo{}},
+		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", ApplicationRowCounts{})`, "github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb.ApplicationRowCounts", ApplicationRowCounts{}},
+		{`gob.RegisterName("[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{})`, "[]sysdb.WorkflowAggregateRow", []WorkflowAggregateRow{}},
+		{`gob.RegisterName("[]sysdb.StepAggregateRow", []StepAggregateRow{})`, "[]sysdb.StepAggregateRow", []StepAggregateRow{}},
+		{`gob.RegisterName("github.com/dbos-inc/dbos-transact-golang/dbos.ExternalObjectRef", ExternalObjectRef{})`, "github.com/dbos-inc/dbos-transact-golang/dbos.ExternalObjectRef", ExternalObjectRef{}},
+		{`gob.RegisterName("map[string]interface {}", map[string]any{})`, "map[string]interface {}", map[string]any{}},
+		{`gob.RegisterName("[]interface {}", []any{})`, "[]interface {}", []any{}},
+	}
+
+	t.Run("each type is registered under its name", func(t *testing.T) {
+		// gob sends an interface value under the name its type was registered with.
+		for _, r := range registered {
+			var buf bytes.Buffer
+			value := r.value
+			require.NoError(t, gob.NewEncoder(&buf).Encode(&value), r.name)
+			assert.Contains(t, buf.String(), r.name)
+		}
+	})
+
+	t.Run("the SDK registers nothing else", func(t *testing.T) {
+		var want, got []string
+		for _, r := range registered {
+			want = append(want, r.call)
+		}
+		fset := token.NewFileSet()
+		err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return err
+			}
+			src, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			file, err := parser.ParseFile(fset, path, src, 0)
+			if err != nil {
+				return err
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+					if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "gob" && strings.HasPrefix(sel.Sel.Name, "Register") {
+						got = append(got, string(src[fset.Position(call.Pos()).Offset:fset.Position(call.End()).Offset]))
+					}
+				}
+				return true
+			})
+			return nil
+		})
+		require.NoError(t, err)
+		assert.ElementsMatch(t, want, got)
+	})
+}
+
+func TestGobSerializerPublicRecordsOutsideTheWrapper(t *testing.T) {
+	big := int64(1<<53 + 1)
+	group := "wf"
+	records := map[string]any{
+		"VersionInfo":            VersionInfo{ID: "id", Name: "v1", Timestamp: big, CreatedAt: big},
+		"[]VersionInfo":          []VersionInfo{{ID: "a", Name: "v1", Timestamp: big}},
+		"ApplicationRowCounts":   ApplicationRowCounts{Queues: big, Steps: 1},
+		"[]WorkflowAggregateRow": []WorkflowAggregateRow{{Group: map[string]*string{"workflow_name": &group}, Count: &big}},
+		"[]StepAggregateRow":     []StepAggregateRow{{Group: map[string]*string{"function_name": &group}, MaxDurationMs: &big}},
+		"ExternalObjectRef":      ExternalObjectRef{Version: 1, Store: "fs", Key: "wf/k", Size: big, SHA256: "ab", Serialization: "DBOS_GOB", Encoding: "utf8"},
+	}
+	serializer := NewGobSerializer()
+	for name, record := range records {
+		t.Run(name+" nested in a listed workflow", func(t *testing.T) {
+			listed := []WorkflowStatus{{ID: "wf", Output: record, Input: []any{record}}}
+			encoded, err := serializer.Encode(listed)
+			require.NoError(t, err)
+			decoded, err := serializer.Decode(encoded)
+			require.NoError(t, err)
+			require.Equal(t, listed, decoded)
+		})
+		t.Run(name+" stored without the wrapper", func(t *testing.T) {
+			var buf bytes.Buffer
+			value := record
+			require.NoError(t, gob.NewEncoder(&buf).Encode(&value))
+			stored := base64.StdEncoding.EncodeToString(buf.Bytes())
+			decoded, err := serializer.Decode(&stored)
+			require.NoError(t, err)
+			require.Equal(t, record, decoded)
+		})
+	}
+}
+
+func TestGobSerializerExternalObjectRefInAnInterface(t *testing.T) {
+	ref := ExternalObjectRef{Version: 1, Store: "s3://bucket", Key: "wf/k", Size: 1<<53 + 1, SHA256: "ab", Serialization: "DBOS_JSON", Encoding: "raw"}
+	values := map[string]any{
+		"in a []any":                    []any{ref, "v"},
+		"in a map[string]any":           map[string]any{"ref": ref},
+		"as a listed workflow's output": []WorkflowStatus{{ID: "wf", Output: ref}},
+	}
+	serializer := NewGobSerializer()
+	for name, value := range values {
+		t.Run(name, func(t *testing.T) {
+			encoded, err := serializer.Encode(value)
+			require.NoError(t, err)
+			decoded, err := serializer.Decode(encoded)
+			require.NoError(t, err)
+			require.Equal(t, value, decoded)
+		})
+	}
+}
+
+func TestGobSerializerRejectsABadRecord(t *testing.T) {
+	store := func(record jsonRecord) *string {
+		var buf bytes.Buffer
+		var value any = record
+		require.NoError(t, gob.NewEncoder(&buf).Encode(&value))
+		stored := base64.StdEncoding.EncodeToString(buf.Bytes())
+		return &stored
+	}
+	_, err := NewGobSerializer().Decode(store(jsonRecord{Record: "noSuchRecord", JSON: []byte(`{}`)}))
+	require.ErrorContains(t, err, `unknown record "noSuchRecord"`)
+	_, err = NewGobSerializer().Decode(store(jsonRecord{Record: "VersionInfo", JSON: []byte(`[1]`)}))
+	require.ErrorContains(t, err, "failed to decode VersionInfo record")
 }

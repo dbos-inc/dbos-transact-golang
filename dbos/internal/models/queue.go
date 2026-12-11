@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"math"
 	"time"
 )
 
@@ -38,7 +39,7 @@ func (r *RateLimiter) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	r.Period = time.Duration(aux.Period * float64(time.Second))
+	r.Period = time.Duration(math.Round(aux.Period * float64(time.Second)))
 	return nil
 }
 

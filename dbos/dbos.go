@@ -71,6 +71,7 @@ type Config struct {
 	SkipMigrations                 bool            // Verify the system database schema on launch instead of creating and migrating it
 	Sharding                       bool            // Use a sharded system database, a Transact Enterprise feature: every workflow lives under an explicit shard key (see WithShardKey)
 	SuspendMode                    bool            // Let Recv and Sleep park a waiting workflow in the system database instead of holding it in memory, a Transact Enterprise feature (default: false)
+	ExternalStores                 []ExternalStore // The stores StoreExternalObject uploads to, each with its own ID, a Transact Enterprise feature
 	namelessOwner                  bool            // Act for no specific application: write unclaimed rows, matches all. Used by clients without an AppName.
 	isClient                       bool            // Client handle: runs no workflows, so enqueues leave the version unset by default.
 }
@@ -108,6 +109,9 @@ func processConfig(inputConfig *Config) (*Config, error) {
 	if inputConfig.AutoUpgradeGracePeriod < 0 {
 		return nil, fmt.Errorf("autoUpgradeGracePeriod cannot be negative")
 	}
+	if err := checkExternalStores(inputConfig.ExternalStores); err != nil {
+		return nil, err
+	}
 
 	dbosConfig := &Config{
 		DatabaseURL:                    inputConfig.DatabaseURL,
@@ -135,6 +139,7 @@ func processConfig(inputConfig *Config) (*Config, error) {
 		NotificationCoalesceInterval:   inputConfig.NotificationCoalesceInterval,
 		Sharding:                       inputConfig.Sharding,
 		SuspendMode:                    inputConfig.SuspendMode,
+		ExternalStores:                 slices.Clone(inputConfig.ExternalStores),
 		namelessOwner:                  inputConfig.namelessOwner,
 		isClient:                       inputConfig.isClient,
 	}
@@ -221,6 +226,9 @@ type AlertHandler = models.AlertHandler
 // Create a standalone Client with NewClient. Use the
 // package-level functions (dbos.Enqueue, dbos.ListWorkflows, ...) to get
 // compile-time type checking.
+//
+// To call a Client from a workflow, bind it with BindWorkflowContext: its operations
+// are then durable steps of the workflow.
 type Client interface {
 	context.Context
 
@@ -231,6 +239,8 @@ type Client interface {
 	GetEvent(_ Client, targetWorkflowID string, key string, timeout time.Duration) (any, error)                             // Get a key-value event from a target workflow. Returns an opaque envelope; call dbos.GetEvent[R] instead to receive the decoded value
 	ReadStream(_ Client, workflowID string, key string, opts ...ReadStreamOption) ([]any, bool, error)                      // Read values from a durable stream (blocks until workflow inactive or stream closed)
 	ReadStreamAsync(_ Client, workflowID string, key string) (<-chan StreamValue[any], error)                               // Read values from a durable stream asynchronously
+	StoreExternalObject(_ Client, value any, opts ...StoreExternalObjectOption) (ExternalObjectRef, error)                  // Upload a value to an external store and return a ref to it; call dbos.StoreExternalObject instead
+	LoadExternalObject(_ Client, ref ExternalObjectRef, opts ...LoadExternalObjectOption) (any, error)                      // Load the value a ref points to; returns an opaque envelope, call dbos.LoadExternalObject[R] instead
 
 	// Workflow management
 	RetrieveWorkflow(_ Client, workflowID string) (WorkflowHandle[any], error)                                               // Get a handle to an existing workflow
@@ -247,6 +257,7 @@ type Client interface {
 	GetWorkflowSteps(_ Client, workflowID string, opts ...GetWorkflowStepsOption) ([]StepInfo, error)                        // Get the execution steps of a workflow
 	GetWorkflowAggregates(_ Client, input GetWorkflowAggregatesInput) ([]WorkflowAggregateRow, error)                        // Aggregate counts of workflows by one or more grouping columns
 	GetStepAggregates(_ Client, input GetStepAggregatesInput) ([]StepAggregateRow, error)                                    // Aggregate counts/durations of steps by function name and/or status
+	DeleteWorkflow(_ Client, workflowID string, opts ...DeleteWorkflowOption) error                                          // Delete a workflow and all its associated data
 	DeleteWorkflows(_ Client, workflowIDs []string, opts ...DeleteWorkflowOption) error                                      // Delete workflows and all their associated data
 	BindShardKeys(_ Client, keys map[string]string) Client                                                                   // Bind workflow IDs to their shard keys, for the operations run on the returned copy (sharded only)
 	BindShardKey(_ Client, workflowID, key string) Client                                                                    // Bind one workflow ID to its shard key, for the operations run on the returned copy (sharded only)
@@ -274,6 +285,7 @@ type Client interface {
 	SetLatestApplicationVersion(_ Client, versionName string) error                         // Mark the named version as latest by bumping its timestamp to now
 	RenameApplication(_ Client, input RenameApplicationInput) (ApplicationRowCounts, error) // Re-own system database rows after an application is renamed
 
+	CheckConnection(_ Client) error                 // Fail unless the system database, or Conductor for a Client created with a ConductorAPIKey, can be reached
 	Shutdown(_ Client, timeout time.Duration) error // Gracefully shutdown all DBOS resources; returns an error if the timeout expired before they all stopped. Only valid on the Context returned by NewContext
 }
 
@@ -341,7 +353,7 @@ type dbosContext struct {
 
 	launched *atomic.Bool
 	// Launch and shutdown are permanent, one-shot lifecycle transitions.
-	launchStarted   atomic.Bool
+	launchStarted   *atomic.Bool // Shared by the root and its derived contexts
 	shutdownStarted atomic.Bool
 
 	systemDB sysdb.SystemDatabase
@@ -351,14 +363,23 @@ type dbosContext struct {
 	queueRunner        *queueRunner
 	queueRunnerStarted atomic.Bool
 
-	// Conductor client
+	// The executor's connection to Conductor, which serves Conductor's requests; not a client (see conductorClient)
 	conductor ConductorConnection
+
+	// A Client's transport to its application through Conductor, in place of a system database
+	conductorClient ConductorClient
 
 	// Auto-upgrade, started by Launch when a workflow enrolled
 	autoUpgrader *autoUpgradeLoop
 
+	// Kafka consumers, started by Launch when one is registered; shared by the root and its derived contexts
+	kafkaRegistration *kafkaRegistration
+
 	// Suspend mode's database operations; nil unless Config.SuspendMode is set
 	suspend SuspendBackend
+
+	// External objects' storage; nil unless external stores are configured
+	externalStorage ExternalStorage
 
 	// Application metadata
 	applicationVersion string
@@ -485,8 +506,12 @@ func (c *dbosContext) clone(ctx context.Context) *dbosContext {
 		queueRunner:             c.queueRunner,
 		serializer:              c.serializer,
 		launched:                c.launched,
+		launchStarted:           c.launchStarted,
+		kafkaRegistration:       c.kafkaRegistration,
 		dataSources:             c.dataSources,
 		suspend:                 c.suspend,
+		externalStorage:         c.externalStorage,
+		conductorClient:         c.conductorClient,
 	}
 	return childCtx
 }
@@ -494,6 +519,9 @@ func (c *dbosContext) clone(ctx context.Context) *dbosContext {
 func (c *dbosContext) From(_ Context, ctx context.Context) Context {
 	if ctx == nil {
 		return nil
+	}
+	if c.config != nil && c.config.isClient {
+		ctx = context.WithValue(ctx, workflowStateKey, nil) // Only BindWorkflowContext binds a client to a workflow
 	}
 	return c.clone(ctx)
 }
@@ -505,7 +533,8 @@ func (c *dbosContext) From(_ Context, ctx context.Context) Context {
 // database, registries, configuration, logger). ctx must descend from a
 // context.Context provided by DBOS (e.g., the first argument of RunWorkflow or
 // RunAsStep), because DBOS metadata such as the current workflow state travels
-// in context values.
+// in context values. A client rebuilt with From is a plain client, whatever
+// workflow ctx belongs to: only BindWorkflowContext binds a client to a workflow.
 //
 // From returns nil if dbosCtx or ctx is nil.
 func From(dbosCtx Context, ctx context.Context) Context {
@@ -682,6 +711,8 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		ctxCancelFunc:               cancelFunc,
 		root:                        true,
 		launched:                    &atomic.Bool{},
+		launchStarted:               &atomic.Bool{},
+		kafkaRegistration:           &kafkaRegistration{},
 		workflowRegistry:            &sync.Map{},
 		workflowCustomNametoFQN:     &sync.Map{},
 		activeExecutions:            &sync.Map{},
@@ -765,6 +796,13 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 			return nil, enterpriseUnavailableError(suspendFeature.description)
 		}
 	}
+	var externalStorageFactory ExternalStorageFactory
+	if len(config.ExternalStores) > 0 {
+		// Before any connection exists, so a missing module leaves nothing to clean up.
+		if externalStorageFactory = registeredExternalStorageFactory(); externalStorageFactory == nil {
+			return nil, enterpriseUnavailableError(externalStorageFeature.description)
+		}
+	}
 	var shardingFactory sysdb.ShardingBackendFactory
 	if config.Sharding {
 		if shardingFactory = registeredShardingBackendFactory(); shardingFactory == nil {
@@ -789,13 +827,12 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		NotificationCoalesceInterval: config.NotificationCoalesceInterval,
 		DisableListener:              config.isClient,
 		Sharding:                     shardingFactory,
-		EncodeScheduledInput: func(ctx context.Context, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error) {
-			ser := resolveEncoder(ctx)
-			encoded, err := ser.Encode(ScheduledWorkflowInput{
+		EncodeScheduledInput: func(ctx context.Context, workflowName string, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error) {
+			input := ScheduledWorkflowInput{
 				ScheduledTime: scheduledTime,
 				Context:       scheduleContext,
-			})
-			return encoded, ser.Name(), err
+			}
+			return encodeWorkflowInput(ctx, input, initExecutor.isRegisteredPortable(workflowName, ""))
 		},
 	}
 
@@ -827,6 +864,23 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		initExecutor.logger.Debug("Suspend mode initialized")
 	}
 
+	if externalStorageFactory != nil {
+		opts := ExternalStorageOptions{Stores: slices.Clone(config.ExternalStores)}
+		// Only an application, which knows its running workflows, caches.
+		if !config.isClient {
+			opts.IsActiveWorkflow = func(workflowID string) bool { return len(initExecutor.activeExecutionsOf(workflowID)) > 0 }
+		}
+		storage, err := externalStorageFactory(initExecutor, opts)
+		if err != nil {
+			// Leave nothing behind: the system database is already open.
+			systemDB.Shutdown(initExecutor, config.SystemDBStartupTimeout)
+			cancelFunc(err)
+			return nil, models.NewInitializationError(fmt.Sprintf("failed to initialize external storage: %v", err))
+		}
+		initExecutor.externalStorage = storage
+		initExecutor.logger.Debug("External storage initialized")
+	}
+
 	if conductorOpts != nil {
 		conductor, err := conductorFactory(initExecutor, *conductorOpts)
 		if err != nil {
@@ -843,7 +897,7 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 }
 
 // ClientConfig holds configuration parameters for NewClient. Exactly one of
-// DatabaseURL, SystemDBPool, or SQLiteSystemDB must be set.
+// DatabaseURL, SystemDBPool, SQLiteSystemDB, or ConductorAPIKey must be set.
 type ClientConfig struct {
 	// DatabaseURL is the system-database connection string: a Postgres URL or key=value
 	// DSN, or a sqlite URL (sqlite:/path/to.db, sqlite:relative.db, or sqlite::memory:).
@@ -860,6 +914,9 @@ type ClientConfig struct {
 	SystemDBStartupTimeout         time.Duration   // Maximum time for system-database connection and schema verification (defaults to 2 minutes)
 	SystemDBIdleTransactionTimeout time.Duration   // Postgres idle_in_transaction_session_timeout for the connections the client creates (defaults to 1 minute; negative leaves the server setting)
 	Sharding                       bool            // Connect to a sharded system database, which needs go.dbos.dev/dbos-enterprise-go (see Config.Sharding)
+	ConductorAPIKey                string          // Reach the application AppName through DBOS Conductor instead of its system database; needs go.dbos.dev/dbos-enterprise-go
+	ConductorURL                   string          // The Conductor URL, for a self-hosted Conductor; requires ConductorAPIKey (defaults to DBOS Cloud's, after DBOS_DOMAIN)
+	ExternalStores                 []ExternalStore // The application's external stores, for StoreExternalObject and LoadExternalObject; needs go.dbos.dev/dbos-enterprise-go
 }
 
 // NewClient creates a new DBOS client with the provided configuration.
@@ -879,6 +936,13 @@ type ClientConfig struct {
 //	    log.Fatal(err)
 //	}
 func NewClient(ctx context.Context, config ClientConfig) (Client, error) {
+	if ctx != nil {
+		// A client created with a workflow's Context or a bound copy is not part of that workflow
+		ctx = context.WithValue(ctx, workflowStateKey, nil)
+	}
+	if config.ConductorAPIKey != "" || config.ConductorURL != "" {
+		return newConductorClient(ctx, config)
+	}
 	appName := config.AppName
 	if appName == "" {
 		appName = "dbos-client" // Connection label only
@@ -894,6 +958,7 @@ func NewClient(ctx context.Context, config ClientConfig) (Client, error) {
 		SystemDBStartupTimeout:         config.SystemDBStartupTimeout,
 		SystemDBIdleTransactionTimeout: config.SystemDBIdleTransactionTimeout,
 		Sharding:                       config.Sharding,
+		ExternalStores:                 config.ExternalStores,
 		SkipMigrations:                 true, // Clients never own the schema
 		namelessOwner:                  config.AppName == "",
 		isClient:                       true,
@@ -932,7 +997,8 @@ func (c *dbosContext) requestedOwner(explicit string) *string {
 }
 
 // Launch initializes and starts the DBOS runtime components including the system database
-// and conductor (if configured), recovers any pending workflows on this executor (unless
+// and conductor (if configured), starts the Kafka consumers (if any is registered through
+// the enterprise module), recovers any pending workflows on this executor (unless
 // Conductor is configured, in which case Conductor drives recovery), then starts the queue
 // runner and workflow scheduler.
 //
@@ -943,6 +1009,9 @@ func (c *dbosContext) requestedOwner(explicit string) *string {
 // Launch must be called on the Context returned by NewContext. Contexts derived from it
 // (WithValue, WithTimeout, From, ...) return an error.
 func (c *dbosContext) Launch() error {
+	if c.conductorClient != nil {
+		return conductorRefusal("Launch")
+	}
 	if !c.root {
 		return models.NewInitializationError("Launch must be called on the Context returned by NewContext, not a derived one")
 	}
@@ -973,6 +1042,11 @@ func (c *dbosContext) Launch() error {
 	} else if latest.Name != c.applicationVersion {
 		c.logger.Warn("Current application version is not the latest",
 			"current", c.applicationVersion, "latest", latest.Name)
+	}
+
+	// Start the Kafka consumers, if any is registered, before recovery and the queue runner.
+	if err := c.startKafkaIntegration(); err != nil {
+		return err
 	}
 
 	// Recover local pending workflows before starting the queue runner so
@@ -1040,19 +1114,20 @@ func (c *dbosContext) Launch() error {
 // Shutdown gracefully shuts down the DBOS runtime by performing a complete, ordered cleanup
 // of all system components. The shutdown sequence includes:
 //
-// 1. Cancels the context to signal all resources and workflows to stop.
+// 1. Stops the Kafka consumers, if any is registered
+// 2. Cancels the context to signal all resources and workflows to stop.
 // In-flight workflows observe the cancellation and unwind, but are not
 // durably cancelled: their status rows are left PENDING so they are
 // recovered on the next launch rather than marked CANCELLED.
-// 2. Stops auto-upgrade, if a workflow enrolled
-// 3. Waits for the schedule reconciler and the background jobs to stop; the background
+// 3. Stops auto-upgrade, if a workflow enrolled
+// 4. Waits for the schedule reconciler and the background jobs to stop; the background
 // jobs release their lock, so another process takes them over
-// 4. Waits for the queue runner to complete processing
-// 5. Stops the workflow scheduler and waits for scheduled jobs to finish
-// 6. Waits for in-flight workflows to finish unwinding
-// 7. Shuts down conductor
-// 8. Shuts down the system database connection pool and notification listener
-// 9. Marks the context as not launched
+// 5. Waits for the queue runner to complete processing
+// 6. Stops the workflow scheduler and waits for scheduled jobs to finish
+// 7. Waits for in-flight workflows to finish unwinding
+// 8. Shuts down conductor
+// 9. Shuts down the system database connection pool and notification listener
+// 10. Marks the context as not launched
 //
 // Each step respects the provided timeout. If any component doesn't shut down within the timeout,
 // a warning is logged and the shutdown continues to the next component.
@@ -1074,6 +1149,9 @@ func (c *dbosContext) Shutdown(_ Client, timeout time.Duration) error {
 
 	// Resources still running when their timeout expired.
 	var pending []string
+
+	// Stop the Kafka consumers first, so nothing is enqueued during the drain.
+	c.stopKafkaIntegration(timeout)
 
 	c.ctxCancelFunc(errShutdown)
 
@@ -1163,6 +1241,13 @@ func (c *dbosContext) Shutdown(_ Client, timeout time.Duration) error {
 		c.logger.Debug("Shutting down conductor")
 		if err := c.conductor.Shutdown(timeout); err != nil {
 			pending = append(pending, "conductor")
+		}
+	}
+
+	if c.conductorClient != nil {
+		c.logger.Debug("Shutting down the Conductor connection")
+		if err := c.conductorClient.Shutdown(timeout); err != nil {
+			pending = append(pending, "conductor connection")
 		}
 	}
 

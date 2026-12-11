@@ -179,6 +179,19 @@ func classifyBounce(result *sysdb.DebounceResult, workflowName string, appName s
 
 // debounce implements Debouncer.Debounce and DebouncerClient.Debounce.
 func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, delay time.Duration, input P, opts ...WorkflowOption) (WorkflowHandle[R], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		// A bound copy debounces unrecorded and untimed by the host, as the other SDKs do; its handle's reads are steps
+		deadline, ok := c.clientDeadline(host)
+		client = client.clone(deadlineCtx{Context: client.ctx, deadline: deadline, ok: ok})
+		handle, err := debounce[R](client, params, key, delay, input, opts...)
+		if err != nil {
+			return nil, err
+		}
+		return newWorkflowPollingHandle[R](c, handle.GetWorkflowID(), handleShardKey(handle)), nil
+	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("Debounce")
+	}
 	if delay < 0 {
 		return nil, models.NewInvalidOptionError("debounce delay cannot be negative")
 	}
@@ -222,9 +235,9 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 
 	// Serialize new inputs with the same encoder Enqueue uses, so a bounce stays
 	// consistent with the initial enqueue. The workflow is portable when the caller
-	// asks for it or passes the envelope.
+	// asks for it, passes the envelope, or registered it with WithWorkflowPortable.
 	_, isPortableArgs := any(input).(PortableWorkflowArgs)
-	isPortable := options.isPortableWorkflow || isPortableArgs
+	isPortable := options.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, params.configName)
 	encodedInput, serialization, err := encodeWorkflowInput(c, input, isPortable)
 	if err != nil {
 		return nil, err

@@ -19,7 +19,7 @@ var (
 	// ErrConflictingWorkflowID matches errors from conflicting workflow IDs.
 	ErrConflictingWorkflowID = &Error{Code: ErrorCodeConflictingID}
 	// ErrUnexpectedWorkflow matches errors raised when a workflow ID is reused with a
-	// different workflow function or a different queue, indicating non-determinism or
+	// different workflow function, class name, or config name, indicating non-determinism or
 	// conflicting ID reuse. Match with errors.Is(err, dbos.ErrUnexpectedWorkflow).
 	ErrUnexpectedWorkflow = &Error{Code: ErrorCodeUnexpectedWorkflow}
 	// ErrMaxStepRetriesExceeded matches errors from steps that exhausted their retries.
@@ -48,4 +48,12 @@ var (
 	ErrWorkflowIDInUse = &Error{Code: ErrorCodeWorkflowIDInUse}
 	// ErrWorkflowSuspended matches the error a suspending Recv or Sleep returns once the workflow is parked. The workflow function must return it.
 	ErrWorkflowSuspended = &Error{Code: ErrorCodeWorkflowSuspended}
+	// ErrExternalStoreNotConfigured matches errors from external objects used with no store configured, or naming a store that is not.
+	ErrExternalStoreNotConfigured = &Error{Code: ErrorCodeExternalStoreNotConfigured}
+	// ErrExternalObjectMissing matches errors from loading an external object that no longer exists; an ExternalStore's Get returns it when no object has the key.
+	ErrExternalObjectMissing = &Error{Code: ErrorCodeExternalObjectMissing}
+	// ErrExternalObjectIntegrity matches errors from loading an external object whose bytes do not match its ref.
+	ErrExternalObjectIntegrity = &Error{Code: ErrorCodeExternalObjectIntegrity}
+	// ErrExternalStoreFailed matches errors from an external store call that failed; the store's error is wrapped.
+	ErrExternalStoreFailed = &Error{Code: ErrorCodeExternalStoreFailed}
 )

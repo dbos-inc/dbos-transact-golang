@@ -25,7 +25,7 @@ var debouncer200msTimeout *Debouncer[string, string]
 // same serializer as the initial enqueue so the coalesced workflow decodes them.
 func TestDebouncerCustomSerializer(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true, serializer: NewGobSerializer()})
-	dbosCtx.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	RegisterWorkflow(dbosCtx, debounceTestWorkflow)
 	deb, err := NewDebouncer(dbosCtx, debounceTestWorkflow)
@@ -66,7 +66,7 @@ func debouncePortableEchoWorkflow(ctx Context, args PortableWorkflowArgs) (strin
 // enqueue so the coalesced workflow decodes and runs with the latest input.
 func TestDebouncerPortableSerializer(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
-	dbosCtx.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	RegisterWorkflow(dbosCtx, debouncePortableEchoWorkflow)
 	deb, err := NewDebouncer(dbosCtx, debouncePortableEchoWorkflow)
@@ -187,7 +187,7 @@ func TestDebouncer(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
 
 	// Set internal queue polling interval to 100ms
-	dbosCtx.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	// Register test workflows
 	RegisterWorkflow(dbosCtx, debounceTestWorkflow)
@@ -565,7 +565,7 @@ func TestDebouncerWorkflowOptions(t *testing.T) {
 func TestDebouncerConfiguredInstance(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
 
-	dbosCtx.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	slack := &configuredNotifier{channel: "slack"}
 	email := &configuredNotifier{channel: "email"}
@@ -619,7 +619,7 @@ func TestClassifyBounce(t *testing.T) {
 // the deadline captured when the workflow was first enqueued.
 func TestDebounceDeadlineCapsBounce(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
-	dbosCtx.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	RegisterWorkflow(dbosCtx, debounceTestWorkflow)
 	deb, err := NewDebouncer(dbosCtx, debounceTestWorkflow, WithDebouncerTimeout(2*time.Second))
@@ -788,7 +788,7 @@ func TestRecoveryEnqueueWithDedupID(t *testing.T) {
 // and loop around to bounce the winner's workflow.
 func TestConcurrentDebounce(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
-	dbosCtx.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	RegisterWorkflow(dbosCtx, debounceTestWorkflow)
 	deb, err := NewDebouncer(dbosCtx, debounceTestWorkflow)
@@ -836,7 +836,7 @@ func debounceBlockingWorkflow(ctx Context, input string) (string, error) {
 // deadline) and cancels the workflow once it runs.
 func TestDebouncerWorkflowTimeout(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
-	dbosCtx.(*dbosContext).queueRunner.internalQueue.basePollingInterval = 10 * time.Millisecond
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 
 	RegisterWorkflow(dbosCtx, debounceBlockingWorkflow)
 	deb, err := NewDebouncer(dbosCtx, debounceBlockingWorkflow)

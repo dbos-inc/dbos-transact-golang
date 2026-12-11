@@ -10,11 +10,19 @@ TestClientGetEvent
 TestClientListAndSteps
 TestClientReadStreamAsyncGoroutineLeak
 TestClientSchedules
+TestClientSteps
 TestConcurrentStartRaceSameExecutor
 TestConcurrentWorkflows
+TestConductorClientConfig
+TestConductorClientEveryMethod
+TestConductorClientFromWorkflow
+TestConductorClientOneShardKeyPerOperation
+TestConductorClientRequests
+TestConductorClientSendFromWorkflow
 TestConfiguredInstanceInterfaceWorkflows
 TestCustomSqlitePool
 TestDatabaseBackedQueueConfigReload
+TestDatabaseClientLoadsPayloads
 TestDebouncerPortableSerializer
 TestDebouncerWorkflowOptions
 TestDebouncerWorkflowTimeout
@@ -23,6 +31,7 @@ TestFork
 TestGlobalConcurrency
 TestGoToGoErrorTypePreservation
 TestGobDebounceInsideWorkflow
+TestGobHostRecordsTheSDKsSteps
 TestLaunchFailureCleansUpStartedComponents
 TestListWorkflows
 TestLogger
@@ -48,6 +57,7 @@ TestSkipMigrationsVersionComparison
 TestSteps
 TestSuspendRequiresSuspendMode
 TestSystemDBShutdownReportsPending
+TestTheSDKsGobRegistrations
 TestTimeHostileSerializer
 TestVersionlessDequeueRequiresLatestVersion
 TestWorkerConcurrency
@@ -55,3 +65,4 @@ TestWorkflowAtVersion
 TestWorkflowCancel
 TestWorkflowIDReusePolicy
 TestWorkflowPanicIsRecovered
+TestListWorkflowsAsStored

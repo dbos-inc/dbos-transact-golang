@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math"
 	"os"
 	"reflect"
 	"runtime"
@@ -73,7 +75,9 @@ func queueStep(_ context.Context, input string) (string, error) {
 }
 
 func TestWorkflowQueues(t *testing.T) {
-	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stdout, logs), &slog.HandlerOptions{Level: slog.LevelInfo}))
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true, logger: logger})
 
 	// Database-backed queues are registered after Launch (below). Declare the
 	// handles up front so the workflow closures registered before launch can
@@ -446,7 +450,7 @@ func TestWorkflowQueues(t *testing.T) {
 			setWorkflowStatusPending(t, dbosCtx, workflowID)
 		}
 
-		// Next recover should clear the queue assignment, no error should be returned
+		// The next recovery exhausts the attempts, no error should be returned
 		recoveredHandles, err := recoverPendingWorkflows(dbosCtx.(*dbosContext), []string{"local"})
 		require.NoError(t, err, "expected no error when recovering pending workflows")
 		require.Len(t, recoveredHandles, 1, "expected 1 recovered handle")
@@ -457,8 +461,12 @@ func TestWorkflowQueues(t *testing.T) {
 			status, err := recoveredHandles[0].GetStatus()
 			return err == nil && status.Status == WorkflowStatusMaxRecoveryAttemptsExceeded
 		}, 10*time.Second, 100*time.Millisecond, "expected workflow status to become MAX_RECOVERY_ATTEMPTS_EXCEEDED")
+		// Dead-lettering keeps the workflow's queue.
+		deadLettered, err := recoveredHandles[0].GetStatus()
+		require.NoError(t, err, "failed to get status of the dead-lettered workflow")
+		assert.Equal(t, dlqEnqueueQueue.GetName(), deadLettered.QueueName, "expected the dead-lettered workflow to keep its queue")
 
-		// Resume the workflow (clears DLQ status), wait for result, then verify it completes with SUCCESS
+		// Resume the workflow (clears DLQ status) back onto its queue, wait for result, then verify it completes with SUCCESS
 		resumedHandle, err := ResumeWorkflow[string](dbosCtx, workflowID)
 		require.NoError(t, err, "failed to resume workflow")
 		resumedResult, err := resumedHandle.GetResult()
@@ -473,7 +481,7 @@ func TestWorkflowQueues(t *testing.T) {
 		require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up after successive enqueues test")
 	})
 
-	t.Run("UnexpectedWorkflowOnDifferentQueues", func(t *testing.T) {
+	t.Run("DifferentQueueKeepsExistingWorkflow", func(t *testing.T) {
 		workflowID := "conflicting-workflow-id"
 
 		// Enqueue the same workflow ID on the first queue
@@ -485,17 +493,42 @@ func TestWorkflowQueues(t *testing.T) {
 		require.NoError(t, err, "failed to get result from first workflow")
 		assert.Equal(t, "test-input-1", result, "expected 'test-input-1'")
 
-		// Now try to enqueue the same workflow ID on a different queue
-		// This should trigger a ErrorCodeUnexpectedWorkflow
-		_, err = RunWorkflow(dbosCtx, queueWorkflow, "test-input-2", WithQueue(conflictQueue2), WithWorkflowID(workflowID))
-		require.Error(t, err, "expected ErrorCodeUnexpectedWorkflow when enqueueing same workflow ID on different queue, but got none")
+		stored, err := handle.GetStatus()
+		require.NoError(t, err)
 
-		// Check that it's the correct error type
-		require.True(t, errors.Is(err, ErrUnexpectedWorkflow), "expected error to be ErrorCodeUnexpectedWorkflow, got %T", err)
-
-		// Check that the error message contains queue information
-		expectedMsgPart := "Workflow already exists in a different queue"
-		assert.Contains(t, err.Error(), expectedMsgPart, "expected error message to contain expected part")
+		// The same workflow ID started on a different queue or on none, or enqueued by name on a different queue,
+		// logs a warning and returns the existing workflow.
+		starts := []struct {
+			loggedQueue string // as the text handler writes the provided queue name
+			start       func() (WorkflowHandle[string], error)
+		}{
+			{conflictQueue2.GetName(), func() (WorkflowHandle[string], error) {
+				return RunWorkflow(dbosCtx, queueWorkflow, "test-input-2", WithQueue(conflictQueue2), WithWorkflowID(workflowID))
+			}},
+			{`""`, func() (WorkflowHandle[string], error) {
+				return RunWorkflow(dbosCtx, queueWorkflow, "test-input-2", WithWorkflowID(workflowID))
+			}},
+			{conflictQueue2.GetName(), func() (WorkflowHandle[string], error) {
+				return Enqueue[string](dbosCtx, conflictQueue2.GetName(), stored.Name, "test-input-2", WithEnqueueWorkflowID(workflowID))
+			}},
+		}
+		for _, start := range starts {
+			logged := len(logs.String())
+			handle2, err := start.start()
+			require.NoError(t, err, "a different queue must not fail the start")
+			result, err = handle2.GetResult()
+			require.NoError(t, err)
+			assert.Equal(t, "test-input-1", result, "expected the existing workflow's result")
+			status, err := handle2.GetStatus()
+			require.NoError(t, err)
+			assert.Equal(t, conflictQueue1.GetName(), status.QueueName, "the queue must not be updated")
+			attrs := fmt.Sprintf("workflow_id=%s queue_name=%s provided_queue_name=%s", workflowID, conflictQueue1.GetName(), start.loggedQueue)
+			warned := false
+			for _, line := range strings.Split(logs.String()[logged:], "\n") {
+				warned = warned || strings.Contains(line, `msg="Workflow already exists in another queue; the queue is not updated"`) && strings.Contains(line, attrs)
+			}
+			assert.True(t, warned, "expected the warning naming both queues: %s", attrs)
+		}
 
 		require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up after conflicting workflow test")
 	})
@@ -2381,7 +2414,7 @@ func TestNewQueueRunner(t *testing.T) {
 	t.Run("init queue runner", func(t *testing.T) {
 		runner := newQueueRunner(slog.New(slog.NewTextHandler(os.Stdout, nil)))
 		require.NotNil(t, runner)
-		require.Equal(t, models.InternalQueueName, runner.internalQueue.Name)
+		require.Equal(t, models.InternalQueueName, runner.internalQueues[0].Name)
 	})
 }
 
@@ -3600,6 +3633,118 @@ func TestEnqueueWithinWorkflowDeduplication(t *testing.T) {
 	})
 }
 
+// TestEnqueueRetriesALostCommit loses the reply to the enqueue's commit: the retry must
+// return its own workflow, whatever would refuse a second workflow under the same options.
+func TestEnqueueRetriesALostCommit(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+
+	queue, err := RegisterQueue(dbosCtx, "enqueue-lost-commit-queue")
+	require.NoError(t, err, "failed to register queue")
+	RegisterWorkflow(dbosCtx, enqueueDedupTarget)
+	targetName := resolveWorkflowFunctionName(enqueueDedupTarget)
+
+	// Installed before Launch, so no goroutine reads the pool during the swap.
+	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	pool := &lostCommitPool{Pool: sysDB.Pool(), prefix: "enqueue-lost-commit-"}
+	sysDB.SetPool(pool)
+
+	require.NoError(t, Launch(dbosCtx), "failed to launch DBOS")
+
+	cases := []struct {
+		name string
+		opts []EnqueueOption
+	}{
+		{name: "plain"},
+		{name: "deduplication-id", opts: []EnqueueOption{WithEnqueueDeduplicationID("lost-commit-reject")}},
+		{name: "return-existing", opts: []EnqueueOption{
+			WithEnqueueDeduplicationID("lost-commit-return-existing"),
+			WithEnqueueDeduplicationPolicy(DeduplicationPolicyReturnExisting),
+		}},
+		{name: "reject-id-reuse", opts: []EnqueueOption{WithEnqueueWorkflowIDReusePolicy(WorkflowIDReusePolicyReject)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The workflow of the case before has completed, so only this enqueue inserts under the prefix.
+			pool.lost.Store(false)
+			workflowID := pool.prefix + tc.name
+			opts := append([]EnqueueOption{WithEnqueueWorkflowID(workflowID)}, tc.opts...)
+
+			handle, err := Enqueue[string](dbosCtx, queue.GetName(), targetName, tc.name, opts...)
+			require.NoError(t, err)
+			require.True(t, pool.lost.Load(), "the enqueue's commit was reported lost")
+			require.Equal(t, workflowID, handle.GetWorkflowID())
+
+			result, err := handle.GetResult()
+			require.NoError(t, err)
+			require.Equal(t, tc.name+"-done", result)
+
+			enqueued, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDPrefix(workflowID))
+			require.NoError(t, err)
+			require.Len(t, enqueued, 1, "the retry enqueued nothing new")
+		})
+	}
+}
+
+// holderLookupPool counts the lookups of a deduplication ID's holder that run on the pool, outside any transaction.
+type holderLookupPool struct {
+	Pool
+	lookups atomic.Int32
+}
+
+func (p *holderLookupPool) QueryRow(ctx context.Context, query string, args ...any) Row {
+	if strings.Contains(query, "SELECT workflow_uuid") && strings.Contains(query, "deduplication_id = ") {
+		p.lookups.Add(1)
+	}
+	return p.Pool.QueryRow(ctx, query, args...)
+}
+
+// TestEnqueueReturnExistingHoldsOneConnection checks that an enqueue colliding under
+// return-existing reads the holder in its own transaction, not on a second connection.
+func TestEnqueueReturnExistingHoldsOneConnection(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+
+	queue, err := RegisterQueue(dbosCtx, "enqueue-one-connection-queue")
+	require.NoError(t, err, "failed to register queue")
+	RegisterWorkflow(dbosCtx, enqueueDedupTarget)
+	RegisterWorkflow(dbosCtx, enqueueDedupCaller)
+	targetName := resolveWorkflowFunctionName(enqueueDedupTarget)
+
+	// Installed before Launch, so no goroutine reads the pool during the swap.
+	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	pool := &holderLookupPool{Pool: sysDB.Pool()}
+	sysDB.SetPool(pool)
+
+	require.NoError(t, Launch(dbosCtx), "failed to launch DBOS")
+
+	const dedupID = "one-connection-key"
+	holder, err := Enqueue[string](dbosCtx, queue.GetName(), targetName, "holder",
+		WithEnqueueDeduplicationID(dedupID), WithEnqueueDelay(time.Minute))
+	require.NoError(t, err, "failed to plant the deduplication holder")
+
+	t.Run("OutsideAWorkflow", func(t *testing.T) {
+		handle, err := Enqueue[string](dbosCtx, queue.GetName(), targetName, "second",
+			WithEnqueueDeduplicationID(dedupID), WithEnqueueDeduplicationPolicy(DeduplicationPolicyReturnExisting))
+		require.NoError(t, err)
+		require.Equal(t, holder.GetWorkflowID(), handle.GetWorkflowID())
+		require.Zero(t, pool.lookups.Load(), "the holder was read on the pool")
+	})
+
+	t.Run("InsideAWorkflow", func(t *testing.T) {
+		handle, err := RunWorkflow(dbosCtx, enqueueDedupCaller, enqueueDedupCallerInput{
+			Queue:          queue.GetName(),
+			WorkflowName:   targetName,
+			Input:          "caller",
+			DedupID:        dedupID,
+			ReturnExisting: true,
+		})
+		require.NoError(t, err, "failed to start the caller workflow")
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, holder.GetWorkflowID(), result)
+		require.Zero(t, pool.lookups.Load(), "the holder was read on the pool")
+	})
+}
+
 func enqueueChildCaller(ctx Context, in enqueueDedupCallerInput) (string, error) {
 	handle, err := Enqueue[string](ctx, in.Queue, in.WorkflowName, in.Input)
 	if err != nil {
@@ -3645,4 +3790,319 @@ func TestEnqueueWithinWorkflowRecordsParentChild(t *testing.T) {
 	require.NoError(t, steps[0].Error)
 
 	require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up")
+}
+
+// TestQueueOperationsInAWorkflow checks RegisterQueue, DeleteQueue and ListQueues are steps of a workflow body.
+func TestQueueOperationsInAWorkflow(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	databaseURL := backendDatabaseURL(t)
+
+	var body func(ctx Context, name string) (string, error)
+	workflow := func(ctx Context, name string) (string, error) { return body(ctx, name) }
+	RegisterWorkflow(dbosCtx, workflow, WithWorkflowName("QueueOperationsWorkflow"))
+	target := func(_ Context, in string) (string, error) { return in, nil }
+	RegisterWorkflow(dbosCtx, target, WithWorkflowName("QueueOperationsTarget"))
+	// staleWorkflow waits for staleRelease, then runs staleOperation and reports its error.
+	var staleOperation func(ctx Context, name string) error
+	var staleRelease chan struct{}
+	staleErrs := make(chan error, 1)
+	staleWorkflow := func(ctx Context, name string) (string, error) {
+		<-staleRelease
+		err := staleOperation(ctx, name)
+		staleErrs <- err
+		return "", err
+	}
+	RegisterWorkflow(dbosCtx, staleWorkflow, WithWorkflowName("QueueOperationsStale"))
+	require.NoError(t, Launch(dbosCtx))
+
+	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: databaseURL, AppName: "test-app"})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+
+	run := func(t *testing.T, name string) (string, []string, string) {
+		t.Helper()
+		handle, err := RunWorkflow(dbosCtx, workflow, name)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		steps, err := GetWorkflowSteps(dbosCtx, handle.GetWorkflowID())
+		require.NoError(t, err)
+		return result, stepNames(steps), handle.GetWorkflowID()
+	}
+	withPrefix := func(queues []Queue, prefix string) []Queue {
+		var matched []Queue
+		for _, q := range queues {
+			if strings.HasPrefix(q.GetName(), prefix) {
+				matched = append(matched, q)
+			}
+		}
+		return matched
+	}
+
+	t.Run("RegisterQueueIsNotWrittenAgainOnReplay", func(t *testing.T) {
+		var got Queue
+		body = func(ctx Context, name string) (string, error) {
+			q, err := RegisterQueue(ctx, name, WithGlobalConcurrency(3), WithQueueBasePollingInterval(250*time.Millisecond))
+			if err != nil {
+				return "", err
+			}
+			got = q
+			return fmt.Sprint(*q.GetGlobalConcurrency()), nil
+		}
+		name := "registered-in-a-workflow"
+		result, steps, workflowID := run(t, name)
+		assert.Equal(t, "3", result)
+		assert.Equal(t, []string{"DBOS.registerQueue"}, steps)
+		first := got
+
+		stored, err := RetrieveQueue(dbosCtx, name)
+		require.NoError(t, err)
+		require.NoError(t, stored.SetGlobalConcurrency(dbosCtx, intPtr(7)))
+		got = nil
+		assert.Equal(t, result, rerunInPlace[string](t, dbosCtx, workflowID))
+		assert.Equal(t, first, got)
+		assert.Equal(t, 250*time.Millisecond, got.GetPollingInterval())
+		assert.True(t, got.Config().DatabaseBacked)
+
+		stored, err = RetrieveQueue(dbosCtx, name)
+		require.NoError(t, err)
+		assert.Equal(t, 7, *stored.GetGlobalConcurrency())
+		// The queue runner serves the queue.
+		handle, err := RunWorkflow(dbosCtx, target, "served", WithQueue(stored))
+		require.NoError(t, err)
+		served, err := handle.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, "served", served)
+	})
+
+	t.Run("DeleteQueueIsNotDeletedAgainOnReplay", func(t *testing.T) {
+		body = func(ctx Context, name string) (string, error) {
+			return "deleted", DeleteQueue(ctx, name)
+		}
+		name := "deleted-in-a-workflow"
+		_, err := RegisterQueue(dbosCtx, name)
+		require.NoError(t, err)
+		result, steps, workflowID := run(t, name)
+		assert.Equal(t, []string{"DBOS.deleteQueue"}, steps)
+		_, err = RetrieveQueue(dbosCtx, name)
+		require.ErrorIs(t, err, ErrQueueNotFound)
+
+		_, err = RegisterQueue(dbosCtx, name)
+		require.NoError(t, err)
+		assert.Equal(t, result, rerunInPlace[string](t, dbosCtx, workflowID))
+		_, err = RetrieveQueue(dbosCtx, name)
+		assert.NoError(t, err)
+	})
+
+	t.Run("ListQueuesReturnsItsRecordOnReplay", func(t *testing.T) {
+		var got []Queue
+		body = func(ctx Context, prefix string) (string, error) {
+			queues, err := ListQueues(ctx)
+			if err != nil {
+				return "", err
+			}
+			got = withPrefix(queues, prefix)
+			names := make([]string, len(got))
+			for i, q := range got {
+				names[i] = q.GetName()
+			}
+			return strings.Join(names, ","), nil
+		}
+		prefix := "listed-in-a-workflow-"
+		_, err := RegisterQueue(dbosCtx, prefix+"a", WithQueueBasePollingInterval(250*time.Millisecond))
+		require.NoError(t, err)
+		result, steps, workflowID := run(t, prefix)
+		assert.Equal(t, prefix+"a", result)
+		assert.Equal(t, []string{"DBOS.listQueues"}, steps)
+		first := got
+
+		_, err = RegisterQueue(dbosCtx, prefix+"b")
+		require.NoError(t, err)
+		got = nil
+		assert.Equal(t, result, rerunInPlace[string](t, dbosCtx, workflowID))
+		assert.Equal(t, first, got)
+	})
+
+	t.Run("AFailedRegistrationReturnsItsErrorOnReplay", func(t *testing.T) {
+		other, err := NewClient(context.Background(), ClientConfig{DatabaseURL: databaseURL, AppName: "other-app"})
+		require.NoError(t, err)
+		t.Cleanup(func() { other.Shutdown(other, 30*time.Second) })
+		name := "owned-by-another-app"
+		_, err = RegisterQueue(other, name)
+		require.NoError(t, err)
+
+		var got error
+		body = func(ctx Context, name string) (string, error) {
+			_, got = RegisterQueue(ctx, name)
+			return fmt.Sprint(got), nil
+		}
+		result, steps, workflowID := run(t, name)
+		assert.Equal(t, []string{"DBOS.registerQueue"}, steps)
+		first := got
+		require.ErrorIs(t, first, &Error{Code: ErrorCodeConflictingRegistration})
+
+		_, err = RegisterQueue(other, name+"-unrelated")
+		require.NoError(t, err)
+		got = nil
+		assert.Equal(t, result, rerunInPlace[string](t, dbosCtx, workflowID))
+		require.Error(t, got)
+		assert.Equal(t, first.Error(), got.Error())
+		assert.ErrorIs(t, got, &Error{Code: ErrorCodeConflictingRegistration})
+		var dbosErr *Error
+		assert.ErrorAs(t, got, &dbosErr)
+	})
+
+	t.Run("AWriteCommitsWithItsStepRecord", func(t *testing.T) {
+		sysDB, ok := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+		require.True(t, ok)
+		cases := []struct {
+			name      string
+			existing  bool
+			operation func(ctx Context, name string) error
+		}{
+			{"register", false, func(ctx Context, name string) error {
+				_, err := RegisterQueue(ctx, name)
+				return err
+			}},
+			{"delete", true, func(ctx Context, name string) error { return DeleteQueue(ctx, name) }},
+		}
+		for _, c := range cases {
+			name := "refused-record-" + c.name
+			if c.existing {
+				_, err := RegisterQueue(dbosCtx, name)
+				require.NoError(t, err)
+			}
+			staleOperation, staleRelease = c.operation, make(chan struct{})
+			handle, err := RunWorkflow(dbosCtx, staleWorkflow, name)
+			require.NoError(t, err)
+			// Another execution takes the workflow over, so this one's step record is refused.
+			setWorkflowOwner(t, sysDB, handle.GetWorkflowID())
+			close(staleRelease)
+			select {
+			case err := <-staleErrs:
+				require.ErrorIs(t, err, ErrConflictingWorkflowID, c.name)
+			case <-time.After(20 * time.Second):
+				t.Fatalf("%s did not return: its write waits on the step's transaction", c.name)
+			}
+			// The write rolled back with the refused record.
+			_, err = RetrieveQueue(dbosCtx, name)
+			if c.existing {
+				assert.NoError(t, err, c.name)
+			} else {
+				assert.ErrorIs(t, err, ErrQueueNotFound, c.name)
+			}
+		}
+	})
+
+	t.Run("InAStepNoStepOfItsOwn", func(t *testing.T) {
+		body = func(ctx Context, name string) (string, error) {
+			return RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+				inStep := stepCtx.(Context)
+				if _, err := RegisterQueue(inStep, name); err != nil {
+					return "", err
+				}
+				queues, err := ListQueues(inStep)
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprint(len(withPrefix(queues, name))), DeleteQueue(inStep, name)
+			}, WithStepName("queueOperations"))
+		}
+		name := "operated-in-a-step"
+		result, steps, _ := run(t, name)
+		assert.Equal(t, "1", result)
+		assert.Equal(t, []string{"queueOperations"}, steps)
+		_, err := RetrieveQueue(dbosCtx, name)
+		assert.ErrorIs(t, err, ErrQueueNotFound)
+	})
+
+	t.Run("OutsideAWorkflowUnchanged", func(t *testing.T) {
+		name := "operated-outside-a-workflow"
+		q, err := RegisterQueue(dbosCtx, name, WithGlobalConcurrency(2))
+		require.NoError(t, err)
+		assert.Equal(t, 2, *q.GetGlobalConcurrency())
+		queues, err := ListQueues(dbosCtx)
+		require.NoError(t, err)
+		assert.Len(t, withPrefix(queues, name), 1)
+		require.NoError(t, DeleteQueue(dbosCtx, name))
+		_, err = RetrieveQueue(dbosCtx, name)
+		assert.ErrorIs(t, err, ErrQueueNotFound)
+	})
+
+	t.Run("RetrieveQueueAndSettersRecordNothing", func(t *testing.T) {
+		body = func(ctx Context, name string) (string, error) {
+			for i, c := range []Client{ctx, BindWorkflowContext(client, ctx)} {
+				q, err := RetrieveQueue(c, name)
+				if err != nil {
+					return "", err
+				}
+				if err := q.SetGlobalConcurrency(c, intPtr(4+i)); err != nil {
+					return "", err
+				}
+			}
+			return "set", nil
+		}
+		name := "retrieved-in-a-workflow"
+		_, err := RegisterQueue(dbosCtx, name)
+		require.NoError(t, err)
+		result, steps, _ := run(t, name)
+		assert.Equal(t, "set", result)
+		assert.Empty(t, steps)
+		stored, err := RetrieveQueue(dbosCtx, name)
+		require.NoError(t, err)
+		assert.Equal(t, 5, *stored.GetGlobalConcurrency())
+	})
+}
+
+// A queued workflow can carry a timeout too large to add to its start time, as
+// another SDK may store (Java's Long.MAX_VALUE). The dequeue must still claim the
+// batch, the deadline must saturate, and reading it back must not wrap to 1970.
+func TestQueueDequeueSaturatesOverflowingTimeout(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+
+	echo := func(ctx Context, input string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return input, nil
+	}
+	RegisterWorkflow(dbosCtx, echo)
+	require.NoError(t, Launch(dbosCtx))
+	queue, err := registerWFQ(dbosCtx, "overflowing-timeout-queue", WithQueueBasePollingInterval(50*time.Millisecond))
+	require.NoError(t, err)
+
+	// Delayed, so they stay out of the queue until both rows are rewritten at once.
+	huge, err := RunWorkflow(dbosCtx, echo, "huge", WithQueue(queue), WithDelay(time.Hour))
+	require.NoError(t, err)
+	ordinary, err := RunWorkflow(dbosCtx, echo, "ordinary", WithQueue(queue), WithDelay(time.Hour))
+	require.NoError(t, err)
+
+	sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	release := sysDB.RenderSQL(`UPDATE %sworkflow_status
+		SET status = $1, delay_until_epoch_ms = NULL,
+		    workflow_timeout_ms = CASE WHEN workflow_uuid = $2 THEN $4 ELSE workflow_timeout_ms END
+		WHERE workflow_uuid IN ($2, $3)`, sysDB.Dialect().SchemaPrefix(sysDB.Schema()))
+	_, err = sysDB.Pool().Exec(context.Background(), release, WorkflowStatusEnqueued, huge.GetWorkflowID(), ordinary.GetWorkflowID(), int64(math.MaxInt64))
+	require.NoError(t, err)
+
+	for want, handle := range map[string]WorkflowHandle[string]{"ordinary": ordinary, "huge": huge} {
+		result, err := handle.GetResult(WithHandleTimeout(30 * time.Second))
+		require.NoError(t, err, "workflow %s", handle.GetWorkflowID())
+		require.Equal(t, want, result)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		require.Equal(t, WorkflowStatusSuccess, status.Status, "workflow %s", handle.GetWorkflowID())
+	}
+
+	status, err := huge.GetStatus()
+	require.NoError(t, err)
+	var storedDeadline int64
+	stored := sysDB.RenderSQL(`SELECT workflow_deadline_epoch_ms FROM %sworkflow_status WHERE workflow_uuid = $1`, sysDB.Dialect().SchemaPrefix(sysDB.Schema()))
+	require.NoError(t, sysDB.Pool().QueryRow(context.Background(), stored, huge.GetWorkflowID()).Scan(&storedDeadline))
+	assert.Equal(t, int64(math.MaxInt64), storedDeadline, "the deadline saturates")
+	assert.True(t, status.Deadline.After(time.Now().AddDate(1000, 0, 0)), "deadline read back as %v", status.Deadline)
+	// A status is encoded as a step output when read inside a workflow, and JSON takes no year past 9999.
+	_, err = json.Marshal(status)
+	require.NoError(t, err, "deadline read back as %v", status.Deadline)
+	assert.Equal(t, time.Duration(math.MaxInt64), status.Timeout, "the timeout saturates")
 }

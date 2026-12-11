@@ -231,59 +231,63 @@ func prepareResultSuspend(ctx Context, options *getResultOptions) (*dbosContext,
 	return c, deadline, err
 }
 
-// GetStatus returns the current status of the workflow from the database
-// If the Context is running in client mode, do not load input and outputs
+// GetStatus returns the current status of the workflow from the database.
+// A Context not launched yet does not load input and outputs; a Client does.
 func (h *baseWorkflowHandle) GetStatus() (WorkflowStatus, error) {
-	loadInput := false
-	loadOutput := false
-	if h.dbosContext.(*dbosContext).launched.Load() {
-		loadInput = true
-		loadOutput = true
-	}
 	c := h.dbosContext.(*dbosContext)
-	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
-	isWithinWorkflow := ok && workflowState != nil
-	var workflowStatuses []WorkflowStatus
+	load := c.launched.Load() || c.config.isClient
+	input := sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{h.workflowID}, LoadInput: load, LoadOutput: load}
+	if host, client := c.boundWorkflow(); host != nil {
+		// Record the stored row; decode it, and wrap an error, as a direct call on the client does.
+		stored, err := clientStep(host, "getStatus", func() (storedWorkflow, error) {
+			listed, err := client.listStoredWorkflows(client, input)
+			if err != nil {
+				return storedWorkflow{}, err
+			}
+			if len(listed) == 0 {
+				return storedWorkflow{}, models.NewNonExistentWorkflowError(h.workflowID)
+			}
+			return storedWorkflows(listed)[0], nil
+		})
+		if err != nil {
+			return WorkflowStatus{}, retrieveError("failed to get workflow status", err)
+		}
+		statuses, err := c.decodeStoredWorkflows([]storedWorkflow{stored}, load, load)
+		if err != nil {
+			return WorkflowStatus{}, fmt.Errorf("failed to get workflow status: %w", err)
+		}
+		return statuses[0], nil
+	}
+	// Lists from this context's own source: Conductor for a Conductor-mode client, else its system database.
+	list := func(ctx context.Context) ([]WorkflowStatus, error) {
+		statuses, err := c.listStoredWorkflows(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.decodeWorkflowsInputOutput(statuses, load, load); err != nil {
+			return nil, err
+		}
+		return statuses, nil
+	}
+
+	var statuses []WorkflowStatus
 	var err error
-	if isWithinWorkflow {
+	state, _ := c.Value(workflowStateKey).(*workflowState)
+	if state != nil && c.conductorClient == nil {
 		// Decode inside the step so the checkpoint records decoded values: a
 		// recovery replay returns the recorded output as-is, and the raw
 		// encoded *string columns do not survive checkpoint serialization.
-		workflowStatuses, err = RunAsStep(c, func(ctx context.Context) ([]WorkflowStatus, error) {
-			statuses, err := sysdb.RetryWithResult(ctx, func() ([]WorkflowStatus, error) {
-				return c.systemDB.ListWorkflows(ctx, sysdb.ListWorkflowsDBInput{
-					WorkflowIDs: []string{h.workflowID},
-					LoadInput:   loadInput,
-					LoadOutput:  loadOutput,
-				})
-			}, sysdb.WithRetrierLogger(c.logger))
-			if err != nil {
-				return nil, err
-			}
-			if err := c.decodeWorkflowsInputOutput(statuses, loadInput, loadOutput); err != nil {
-				return nil, err
-			}
-			return statuses, nil
-		}, WithStepName("DBOS.getStatus"))
+		statuses, err = RunAsStep(c, list, WithStepName("DBOS.getStatus"))
 	} else {
-		workflowStatuses, err = sysdb.RetryWithResult(c, func() ([]WorkflowStatus, error) {
-			return c.systemDB.ListWorkflows(c, sysdb.ListWorkflowsDBInput{
-				WorkflowIDs: []string{h.workflowID},
-				LoadInput:   loadInput,
-				LoadOutput:  loadOutput,
-			})
-		})
-		if err == nil {
-			err = c.decodeWorkflowsInputOutput(workflowStatuses, loadInput, loadOutput)
-		}
+		statuses, err = list(c)
 	}
 	if err != nil {
 		return WorkflowStatus{}, fmt.Errorf("failed to get workflow status: %w", err)
 	}
-	if len(workflowStatuses) == 0 {
+	if len(statuses) == 0 {
 		return WorkflowStatus{}, models.NewNonExistentWorkflowError(h.workflowID)
 	}
-	return workflowStatuses[0], nil
+	return statuses[0], nil
 }
 
 func (h *baseWorkflowHandle) GetWorkflowID() string {
@@ -503,6 +507,19 @@ func (h *workflowPollingHandle[R]) GetResult(opts ...GetResultOption) (R, error)
 	for _, opt := range opts {
 		opt(options)
 	}
+	if c, ok := h.dbosContext.(*dbosContext); ok {
+		if host, client := c.boundWorkflow(); host != nil {
+			if options.suspend {
+				return *new(R), models.NewInvalidOptionError("DBOSClient.getResult cannot suspend: a Client handle cannot suspend")
+			}
+			return clientStep(host, "getResult", func() (R, error) {
+				return newWorkflowPollingHandle[R](client, h.workflowID, h.shardKey).GetResult(opts...)
+			})
+		}
+		if c.conductorClient != nil && options.suspend {
+			return *new(R), conductorRefusal("WithHandleSuspend")
+		}
+	}
 
 	startTime := time.Now()
 
@@ -553,10 +570,14 @@ func (h *workflowPollingHandle[R]) awaitOutcome(options *getResultOptions, start
 			defer cancel()
 		}
 
-		// Here, both the transient DB errors and awaiting the workflow can timeout
-		awaitResult, awaitErr = sysdb.RetryWithResult(ctx, func() (*sysdb.AwaitWorkflowResultOutput, error) {
-			return h.dbosContext.(*dbosContext).systemDB.AwaitWorkflowResult(ctx, h.workflowID, options.pollInterval, false)
-		}, sysdb.WithRetrierLogger(h.dbosContext.(*dbosContext).logger))
+		if c := h.dbosContext.(*dbosContext); c.conductorClient != nil {
+			awaitResult, awaitErr = c.awaitResultThroughConductor(ctx, h.workflowID, h.shardKey, options.pollInterval)
+		} else {
+			// Here, both the transient DB errors and awaiting the workflow can timeout
+			awaitResult, awaitErr = sysdb.RetryWithResult(ctx, func() (*sysdb.AwaitWorkflowResultOutput, error) {
+				return c.systemDB.AwaitWorkflowResult(ctx, h.workflowID, options.pollInterval, false)
+			}, sysdb.WithRetrierLogger(c.logger))
+		}
 	}
 
 	completedTime := time.Now()
@@ -740,6 +761,7 @@ type WorkflowRegistryEntry struct {
 	ClassName    string // Receiver type name for configured instance workflows
 	ConfigName   string // Config name for configured instance workflows
 	autoUpgrade  *bool  // WithAutoUpgrade; nil inherits Config.AutoUpgrade
+	portable     bool   // WithWorkflowPortable
 }
 
 func registerWorkflow(ctx Context, entry WorkflowRegistryEntry) {
@@ -797,6 +819,7 @@ type workflowRegistrationOptions struct {
 	name        string
 	instance    ConfiguredInstance
 	autoUpgrade *bool
+	portable    bool
 }
 
 type WorkflowRegistrationOption func(*workflowRegistrationOptions)
@@ -853,6 +876,17 @@ func WithAutoUpgrade(enabled bool) WorkflowRegistrationOption {
 	}
 }
 
+// WithWorkflowPortable registers the workflow in the cross-language portable JSON
+// format: every start of the workflow from this process (RunWorkflow, child workflow,
+// Enqueue, schedule, debounce) is portable, as WithPortableWorkflow makes a single run.
+// Per-call options cannot make it native. Register a workflow this way when
+// applications in other languages call it.
+func WithWorkflowPortable() WorkflowRegistrationOption {
+	return func(p *workflowRegistrationOptions) {
+		p.portable = true
+	}
+}
+
 // resolveWorkflowFunctionName resolves the function name for a workflow function,
 // handling generic workflows by appending the actual type parameters.
 func resolveWorkflowFunctionName[P any, R any](fn Workflow[P, R]) string {
@@ -894,6 +928,7 @@ func resolveWorkflowFunctionName[P any, R any](fn Workflow[P, R]) string {
 //   - WithWorkflowName: Set a custom name for the workflow
 //   - WithInstance: Register a method bound to a named instance
 //   - WithAutoUpgrade: Enroll the workflow in auto-upgrade, or keep it out
+//   - WithWorkflowPortable: Start the workflow in the portable format
 //
 // Example:
 //
@@ -989,25 +1024,68 @@ func RegisterWorkflow[P any, R any](ctx Context, fn Workflow[P, R], opts ...Work
 		ClassName:    className,
 		ConfigName:   configName,
 		autoUpgrade:  registrationParams.autoUpgrade,
+		portable:     registrationParams.portable,
 	})
 
 }
 
 // resolveWorkflowName returns either the FQN or the custom name of a function, if present in the workflow registry
 func (c *dbosContext) resolveWorkflowName(workflowFn any) (string, error) {
-	if workflowFn == nil {
-		return "", errors.New("workflow function is required")
+	name, err := c.lookupWorkflowName(workflowFn)
+	if err != nil && workflowFn != nil {
+		return "", fmt.Errorf("%w (note: configured instances are not supported with scheduled workflows)", err)
 	}
-	fqn := runtime.FuncForPC(reflect.ValueOf(workflowFn).Pointer()).Name()
-	value, ok := c.workflowRegistry.Load(fqn)
-	if !ok {
-		return "", fmt.Errorf("workflow function not registered: %s (note: configured instances are not supported with scheduled workflows)", fqn)
+	return name, err
+}
+
+// lookupWorkflowName returns the registered name of a workflow function, which is not
+// a configured instance's method.
+func (c *dbosContext) lookupWorkflowName(workflowFn any) (string, error) {
+	entry, err := c.lookupWorkflowEntry(workflowFn)
+	if err != nil {
+		return "", err
 	}
-	entry := value.(WorkflowRegistryEntry)
 	if entry.Name != "" {
 		return entry.Name, nil
 	}
 	return entry.FQN, nil
+}
+
+// lookupWorkflowEntry returns the registry entry of a workflow function, which is not
+// a configured instance's method.
+func (c *dbosContext) lookupWorkflowEntry(workflowFn any) (WorkflowRegistryEntry, error) {
+	if workflowFn == nil {
+		return WorkflowRegistryEntry{}, errors.New("workflow function is required")
+	}
+	value := reflect.ValueOf(workflowFn)
+	if value.Kind() != reflect.Func {
+		return WorkflowRegistryEntry{}, fmt.Errorf("workflow must be a function, got %T", workflowFn)
+	}
+	fqn := runtime.FuncForPC(value.Pointer()).Name()
+	registered, ok := c.workflowRegistry.Load(fqn)
+	if !ok {
+		return WorkflowRegistryEntry{}, fmt.Errorf("workflow function not registered: %s", fqn)
+	}
+	return registered.(WorkflowRegistryEntry), nil
+}
+
+// isRegisteredPortable reports whether the workflow registered in this process under
+// name (qualified with configName for a configured instance) was registered with
+// WithWorkflowPortable.
+func (c *dbosContext) isRegisteredPortable(name, configName string) bool {
+	lookupName := name
+	if configName != "" {
+		lookupName = instanceQualifiedName(name, configName)
+	}
+	fqn, ok := c.workflowCustomNametoFQN.Load(lookupName)
+	if !ok {
+		return false
+	}
+	entry, ok := c.workflowRegistry.Load(fqn.(string))
+	if !ok {
+		return false
+	}
+	return entry.(WorkflowRegistryEntry).portable
 }
 
 // autoUpgradableWorkflows returns the names, as workflow_status records them, of the
@@ -1084,6 +1162,13 @@ func (c *dbosContext) activeExecutionsOf(workflowID string) []activeWorkflowEntr
 	return entries
 }
 
+// releaseIfIdle drops what external storage keeps for a workflow once its last execution here has ended.
+func (c *dbosContext) releaseIfIdle(workflowID string) {
+	if c.externalStorage != nil && len(c.activeExecutionsOf(workflowID)) == 0 {
+		c.externalStorage.ReleaseWorkflow(workflowID)
+	}
+}
+
 // countActiveWorkflowsForQueue counts this executor's running workflows on a queue, across every partition.
 func (c *dbosContext) countActiveWorkflowsForQueue(queueName string) int {
 	return c.countActiveWorkflows(func(e activeWorkflowEntry) bool { return e.queueName == queueName })
@@ -1109,29 +1194,6 @@ func (c *dbosContext) countActiveWorkflows(match func(activeWorkflowEntry) bool)
 	})
 	return count
 }
-
-// DeduplicationPolicy controls how a colliding deduplication ID on the same queue is handled.
-type DeduplicationPolicy int
-
-const (
-	// DeduplicationPolicyReject (default) rejects the enqueue with an error matching
-	// ErrQueueDeduplicated (via errors.Is) if another workflow already holds the
-	// deduplication ID on the queue.
-	DeduplicationPolicyReject DeduplicationPolicy = iota
-	// DeduplicationPolicyReturnExisting returns a handle to the existing workflow instead of an
-	// error.
-	DeduplicationPolicyReturnExisting
-)
-
-// WorkflowIDReusePolicy controls how starting a workflow with an ID that already exists is handled.
-type WorkflowIDReusePolicy int
-
-const (
-	// WorkflowIDReusePolicyReturnExisting (default) returns a handle to the existing workflow.
-	WorkflowIDReusePolicyReturnExisting WorkflowIDReusePolicy = iota
-	// WorkflowIDReusePolicyReject rejects the start.
-	WorkflowIDReusePolicyReject
-)
 
 type workflowOptions struct {
 	WorkflowName        string
@@ -1487,6 +1549,9 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	if len(registeredWorkflow.Name) > 0 {
 		params.WorkflowName = registeredWorkflow.Name
 	}
+	if registeredWorkflow.portable {
+		params.isPortableWorkflow = true
+	}
 
 	// The queue, if any, comes from the WithQueue handle (Enqueue is the name-only path)
 	var queueName string
@@ -1701,7 +1766,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	}
 
 	// Serialize input before storing in workflow status. The format is this workflow's
-	// own (WithPortableWorkflow), never inherited from a portable parent.
+	// own (WithWorkflowPortable or WithPortableWorkflow), never inherited from a portable parent.
 	encodedInput, serialization, serErr := encodeWorkflowInput(c, input, params.isPortableWorkflow)
 	if serErr != nil {
 		c.logger.Error("failed to serialize workflow input", "error", serErr, "workflow_id", workflowID)
@@ -1890,7 +1955,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 			return nil, err
 		}
 		existingID, lookupErr := sysdb.RetryWithResult(c, func() (*string, error) {
-			return c.systemDB.GetDeduplicatedWorkflow(uncancellableCtx, queueName, params.DeduplicationID)
+			return c.systemDB.GetDeduplicatedWorkflow(uncancellableCtx, nil, queueName, params.DeduplicationID)
 		}, sysdb.WithRetrierLogger(c.logger))
 		if lookupErr != nil {
 			return nil, models.NewWorkflowExecutionError(workflowID, fmt.Errorf("looking up deduplicated workflow: %w", lookupErr))
@@ -2072,7 +2137,12 @@ func (c *dbosContext) executeWorkflow(fn WorkflowFunc, input any, exec workflowE
 			key := executionKey{workflowID: workflowID, ownerXID: exec.ownerXID}
 			c.activeExecutions.Store(key, activeWorkflowEntry{workflowID: workflowID, shardKey: exec.shardKey, queueName: exec.queueName, queuePartitionKey: exec.queuePartitionKey, cancel: cancelWorkflow})
 			var removeOnce sync.Once
-			removeActive = func() { removeOnce.Do(func() { c.activeExecutions.Delete(key) }) }
+			removeActive = func() {
+				removeOnce.Do(func() {
+					c.activeExecutions.Delete(key)
+					c.releaseIfIdle(workflowID)
+				})
+			}
 		}
 		defer removeActive()
 
@@ -2242,56 +2312,53 @@ func (c *dbosContext) cancelTimedOutWorkflows() error {
 /*********** ENQUEUE **********/
 /******************************/
 
-// EnqueueOption is a functional option for configuring workflow enqueue parameters.
-type EnqueueOption func(*enqueueOptions)
-
 // WithEnqueueWorkflowID sets a custom workflow ID instead of generating one automatically.
 func WithEnqueueWorkflowID(id string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.workflowID = id
+	return func(opts *models.EnqueueOptions) {
+		opts.WorkflowID = id
 	}
 }
 
 // WithEnqueueWorkflowIDReusePolicy sets how a workflow ID that already exists is handled.
 func WithEnqueueWorkflowIDReusePolicy(policy WorkflowIDReusePolicy) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.workflowIDReuse = policy
+	return func(opts *models.EnqueueOptions) {
+		opts.WorkflowIDReuse = policy
 	}
 }
 
 // WithEnqueueApplicationVersion overrides the application version for the enqueued workflow.
 func WithEnqueueApplicationVersion(version string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.applicationVersion = version
+	return func(opts *models.EnqueueOptions) {
+		opts.ApplicationVersion = version
 	}
 }
 
 // WithEnqueueDeduplicationID sets a deduplication ID for the enqueued workflow.
 func WithEnqueueDeduplicationID(id string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.deduplicationID = id
+	return func(opts *models.EnqueueOptions) {
+		opts.DeduplicationID = id
 	}
 }
 
 // WithEnqueueDeduplicationPolicy sets how a colliding deduplication ID is handled.
 // DeduplicationPolicyReturnExisting requires a deduplication ID (WithEnqueueDeduplicationID).
 func WithEnqueueDeduplicationPolicy(policy DeduplicationPolicy) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.deduplicationPolicy = policy
+	return func(opts *models.EnqueueOptions) {
+		opts.DeduplicationPolicy = policy
 	}
 }
 
 // WithEnqueuePriority sets the execution priority for the enqueued workflow.
 func WithEnqueuePriority(priority uint) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.priority = priority
+	return func(opts *models.EnqueueOptions) {
+		opts.Priority = priority
 	}
 }
 
 // WithEnqueueTimeout sets the maximum execution time for the enqueued workflow.
 func WithEnqueueTimeout(timeout time.Duration) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.workflowTimeout = timeout
+	return func(opts *models.EnqueueOptions) {
+		opts.WorkflowTimeout = timeout
 	}
 }
 
@@ -2299,8 +2366,8 @@ func WithEnqueueTimeout(timeout time.Duration) EnqueueOption {
 // When a queue is partitioned, workflows with the same partition key are processed
 // with separate concurrency limits per partition.
 func WithEnqueueQueuePartitionKey(partitionKey string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.queuePartitionKey = partitionKey
+	return func(opts *models.EnqueueOptions) {
+		opts.QueuePartitionKey = partitionKey
 	}
 }
 
@@ -2308,8 +2375,8 @@ func WithEnqueueQueuePartitionKey(partitionKey string) EnqueueOption {
 // This is required when enqueueing to Python, TypeScript, or Java targets, which
 // dispatch workflows by (class_name, workflow_name) pair.
 func WithEnqueueClassName(className string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.className = className
+	return func(opts *models.EnqueueOptions) {
+		opts.ClassName = className
 	}
 }
 
@@ -2319,37 +2386,37 @@ func WithEnqueueClassName(className string) EnqueueOption {
 // instance workflow (e.g. DBOSConfiguredInstance / ConfiguredInstance).
 // Pass an empty string ("") to target the default (unnamed) instance.
 func WithEnqueueConfigName(configName string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.configName = &configName
+	return func(opts *models.EnqueueOptions) {
+		opts.ConfigName = &configName
 	}
 }
 
 // WithEnqueueDelay delays execution of the enqueued workflow by the specified duration.
 // The workflow starts in the DELAYED status and transitions to ENQUEUED after the delay expires.
 func WithEnqueueDelay(delay time.Duration) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.delayDuration = delay
+	return func(opts *models.EnqueueOptions) {
+		opts.DelayDuration = delay
 	}
 }
 
 // WithEnqueueAuthenticatedUser sets the authenticated user for the enqueued workflow.
 func WithEnqueueAuthenticatedUser(user string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.authenticatedUser = user
+	return func(opts *models.EnqueueOptions) {
+		opts.AuthenticatedUser = user
 	}
 }
 
 // WithEnqueueAssumedRole sets the assumed role for the enqueued workflow.
 func WithEnqueueAssumedRole(role string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.assumedRole = role
+	return func(opts *models.EnqueueOptions) {
+		opts.AssumedRole = role
 	}
 }
 
 // WithEnqueueAuthenticatedRoles sets the authenticated roles for the enqueued workflow.
 func WithEnqueueAuthenticatedRoles(roles ...string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.authenticatedRoles = roles
+	return func(opts *models.EnqueueOptions) {
+		opts.AuthenticatedRoles = roles
 	}
 }
 
@@ -2357,8 +2424,8 @@ func WithEnqueueAuthenticatedRoles(roles ...string) EnqueueOption {
 // workflow, which dequeues and runs it. Unset defaults to the enqueuing
 // handle's application.
 func WithEnqueueApplicationName(name string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.applicationName = name
+	return func(opts *models.EnqueueOptions) {
+		opts.ApplicationName = name
 	}
 }
 
@@ -2366,36 +2433,16 @@ func WithEnqueueApplicationName(name string) EnqueueOption {
 // Attributes are recorded in the workflow status at creation, must be
 // JSON-serializable, and can be searched with WithFilterAttributes on Postgres.
 func WithEnqueueAttributes(attributes map[string]any) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.attributes = attributes
+	return func(opts *models.EnqueueOptions) {
+		opts.Attributes = attributes
 	}
 }
 
-type enqueueOptions struct {
-	workflowName        string
-	workflowID          string
-	workflowIDReuse     WorkflowIDReusePolicy
-	applicationVersion  string
-	applicationName     string
-	deduplicationID     string
-	deduplicationPolicy DeduplicationPolicy
-	priority            uint
-	workflowTimeout     time.Duration
-	workflowInput       any
-	queuePartitionKey   string
-	className           string
-	configName          *string
-	delayDuration       time.Duration
-	authenticatedUser   string
-	assumedRole         string
-	authenticatedRoles  []string
-	attributes          map[string]any
-	debounceDeadline    time.Time
-	isDebounced         bool
-	isPortableWorkflow  bool
-	tx                  any
-	txSet               bool
-	shardKey            *string
+// withEnqueueParent records the calling workflow of a bound client as the parent.
+func withEnqueueParent(parent models.EnqueueParent) EnqueueOption {
+	return func(opts *models.EnqueueOptions) {
+		opts.Parent = &parent
+	}
 }
 
 // WithEnqueueShardKey sets the shard key the enqueued workflow lives under. It is
@@ -2403,8 +2450,8 @@ type enqueueOptions struct {
 // unsharded one. A workflow enqueued from inside another workflow does not inherit its
 // parent's key.
 func WithEnqueueShardKey(key string) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.shardKey = &key
+	return func(opts *models.EnqueueOptions) {
+		opts.ShardKey = &key
 	}
 }
 
@@ -2415,8 +2462,8 @@ func WithEnqueueShardKey(key string) EnqueueOption {
 //
 // Passing a [PortableWorkflowArgs] as the input implies this option.
 func WithEnqueuePortableWorkflow() EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.isPortableWorkflow = true
+	return func(opts *models.EnqueueOptions) {
+		opts.IsPortableWorkflow = true
 	}
 }
 
@@ -2441,37 +2488,43 @@ func WithEnqueuePortableWorkflow() EnqueueOption {
 //	    dbos.WithEnqueueTransaction(tx))
 //	tx.Commit(ctx)
 func WithEnqueueTransaction(tx any) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.tx = tx
-		opts.txSet = true
+	return func(opts *models.EnqueueOptions) {
+		opts.Tx = tx
+		opts.TxSet = true
 	}
 }
 
 // Internal option set by the client debouncer: marks the enqueue as debounced and
 // carries the optional absolute deadline capping delay extensions (zero = no cap).
 func withEnqueueDebounce(deadline time.Time) EnqueueOption {
-	return func(opts *enqueueOptions) {
-		opts.isDebounced = true
-		opts.debounceDeadline = deadline
+	return func(opts *models.EnqueueOptions) {
+		opts.IsDebounced = true
+		opts.DebounceDeadline = deadline
 	}
 }
 
 // Enqueue enqueues a workflow by name to a named queue for deferred execution.
 func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input any, opts ...EnqueueOption) (WorkflowHandle[any], error) {
 	// Process options
-	params := &enqueueOptions{
-		workflowName:  workflowName,
-		workflowInput: input,
+	params := &models.EnqueueOptions{
+		WorkflowName:  workflowName,
+		WorkflowInput: input,
 	}
 	for _, opt := range opts {
 		opt(params)
 	}
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.enqueueFromWorkflow(host, client, queueName, workflowName, input, params, opts)
+	}
+	if c.conductorClient != nil {
+		return c.enqueueThroughConductor(queueName, workflowName, input, params)
+	}
 	var shardKey string
-	if params.shardKey != nil {
-		if *params.shardKey == "" {
+	if params.ShardKey != nil {
+		if *params.ShardKey == "" {
 			return nil, models.NewInvalidOptionError("invalid shard key: a shard key must be a non-empty string")
 		}
-		shardKey = *params.shardKey
+		shardKey = *params.ShardKey
 	}
 	if shardKey != "" && !c.systemDB.Sharded() {
 		return nil, models.NewInvalidOptionError("A shard key was given, but this system database is not sharded")
@@ -2480,9 +2533,10 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	// Default the version to this context's own only when the enqueueing context runs
 	// workflows (not a client) and the workflow is aimed at the enqueueing context's application;
 	// otherwise leave it unset, to be dequeued at the owning application's latest version.
-	if params.applicationVersion == "" && !c.config.isClient &&
-		(params.applicationName == "" || params.applicationName == c.ownerAppName()) {
-		params.applicationVersion = c.GetApplicationVersion()
+	// A serialized enqueue comes from a client, so it is left unset as a client leaves it.
+	if params.ApplicationVersion == "" && !c.config.isClient && params.Serialized == nil &&
+		(params.ApplicationName == "" || params.ApplicationName == c.ownerAppName()) {
+		params.ApplicationVersion = c.GetApplicationVersion()
 	}
 
 	if len(queueName) == 0 {
@@ -2494,12 +2548,12 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	}
 
 	// Validate partition key and deduplication ID are not both provided (they are incompatible)
-	if len(params.queuePartitionKey) > 0 && len(params.deduplicationID) > 0 {
+	if len(params.QueuePartitionKey) > 0 && len(params.DeduplicationID) > 0 {
 		return nil, models.NewInvalidOptionError("partition key and deduplication ID cannot be used together")
 	}
 
 	// A non-default deduplication policy only applies with a deduplication ID
-	if params.deduplicationPolicy != DeduplicationPolicyReject && len(params.deduplicationID) == 0 {
+	if params.DeduplicationPolicy != DeduplicationPolicyReject && len(params.DeduplicationID) == 0 {
 		return nil, models.NewInvalidOptionError("a deduplication policy requires a deduplication ID")
 	}
 
@@ -2514,15 +2568,15 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	}
 
 	var userTx Tx
-	if params.txSet {
+	if params.TxSet {
 		if isWithinWorkflow {
 			return nil, models.NewInvalidOptionError("WithEnqueueTransaction cannot be used within a workflow")
 		}
-		if params.deduplicationPolicy == DeduplicationPolicyReturnExisting {
+		if params.DeduplicationPolicy == DeduplicationPolicyReturnExisting {
 			return nil, models.NewInvalidOptionError("deduplication policy 'return-existing' is not supported with WithEnqueueTransaction")
 		}
 		var err error
-		if userTx, err = resolveUserTx(params.tx); err != nil {
+		if userTx, err = resolveUserTx(params.Tx); err != nil {
 			return nil, err
 		}
 	}
@@ -2532,14 +2586,14 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	crossKey := isWithinWorkflow && c.systemDB.Sharded() && shardKey != "" && shardKey != wfState.shardKey
 	var enqueueStepID int
 	if crossKey {
-		if params.workflowIDReuse == WorkflowIDReusePolicyReject {
+		if params.WorkflowIDReuse == WorkflowIDReusePolicyReject {
 			return nil, models.NewInvalidOptionError("On a sharded system database, WorkflowIDReusePolicyReject is not supported " +
 				"for a workflow enqueued from inside another workflow; use it only outside workflows")
 		}
 		enqueueStepID = wfState.nextStepID()
 	}
 
-	workflowID := params.workflowID
+	workflowID := params.WorkflowID
 	if workflowID == "" {
 		if crossKey {
 			workflowID = sysdb.ChildWorkflowID(wfState.workflowID, enqueueStepID, wfState.shardKey, shardKey)
@@ -2548,55 +2602,67 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		}
 	}
 
-	if params.priority > uint(math.MaxInt) {
-		return nil, models.NewInvalidOptionError(fmt.Sprintf("priority %d exceeds maximum allowed value %d", params.priority, math.MaxInt))
+	if params.Priority > uint(math.MaxInt) {
+		return nil, models.NewInvalidOptionError(fmt.Sprintf("priority %d exceeds maximum allowed value %d", params.Priority, math.MaxInt))
 	}
 
-	if params.workflowTimeout > 0 {
-		c.logger.Warn("enqueue timeout does not set a deadline: the timeout clock starts when the workflow is dequeued", "workflow_id", workflowID, "timeout", params.workflowTimeout)
+	if params.WorkflowTimeout > 0 {
+		c.logger.Warn("enqueue timeout does not set a deadline: the timeout clock starts when the workflow is dequeued", "workflow_id", workflowID, "timeout", params.WorkflowTimeout)
 	}
 
 	// Encode input and determine serialization format. The format is the enqueued
 	// workflow's own, never inherited from a portable workflow doing the enqueue.
-	_, isPortableArgs := input.(PortableWorkflowArgs)
-	encodedInput, serialization, err := encodeWorkflowInput(c, input, params.isPortableWorkflow || isPortableArgs)
-	if err != nil {
-		return nil, err
+	var encodedInput *string
+	var serialization string
+	if params.Serialized != nil {
+		encodedInput, serialization = params.Serialized.Input, params.Serialized.Serialization
+	} else {
+		_, isPortableArgs := input.(PortableWorkflowArgs)
+		var configName string
+		if params.ConfigName != nil {
+			configName = *params.ConfigName
+		}
+		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.WorkflowName, configName)
+		var err error
+		encodedInput, serialization, err = encodeWorkflowInput(c, input, portable)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// A debounced enqueue is always DELAYED, even with a zero delay: the debounce key
 	// is released on the DELAYED->ENQUEUED transition.
 	var wfStatus WorkflowStatusType
 	var delayUntil time.Time
-	if params.delayDuration > 0 || params.isDebounced {
+	if params.DelayDuration > 0 || params.IsDebounced {
 		wfStatus = WorkflowStatusDelayed
-		delayUntil = time.Now().Add(params.delayDuration)
+		delayUntil = time.Now().Add(params.DelayDuration)
 	} else {
 		wfStatus = WorkflowStatusEnqueued
 	}
 
 	status := WorkflowStatus{
-		Name:               params.workflowName,
-		ApplicationVersion: params.applicationVersion,
-		ApplicationName:    params.applicationName,
+		Name:               params.WorkflowName,
+		ApplicationVersion: params.ApplicationVersion,
+		ApplicationName:    params.ApplicationName,
 		Status:             wfStatus,
 		ID:                 workflowID,
-		Timeout:            params.workflowTimeout,
+		Timeout:            params.WorkflowTimeout,
 		Input:              encodedInput,
 		QueueName:          queueName,
-		DeduplicationID:    params.deduplicationID,
-		Priority:           int(params.priority),
-		QueuePartitionKey:  params.queuePartitionKey,
-		ClassName:          params.className,
-		ConfigName:         params.configName,
+		DeduplicationID:    params.DeduplicationID,
+		Priority:           int(params.Priority),
+		QueuePartitionKey:  params.QueuePartitionKey,
+		ClassName:          params.ClassName,
+		ConfigName:         params.ConfigName,
 		Serialization:      serialization,
 		DelayUntil:         delayUntil,
-		AuthenticatedUser:  params.authenticatedUser,
-		AssumedRole:        params.assumedRole,
-		AuthenticatedRoles: params.authenticatedRoles,
-		Attributes:         params.attributes,
-		DebounceDeadline:   params.debounceDeadline,
-		IsDebounced:        params.isDebounced,
+		AuthenticatedUser:  params.AuthenticatedUser,
+		AssumedRole:        params.AssumedRole,
+		AuthenticatedRoles: params.AuthenticatedRoles,
+		Attributes:         params.Attributes,
+		DebounceDeadline:   params.DebounceDeadline,
+		IsDebounced:        params.IsDebounced,
 		ShardKey:           shardKey,
 	}
 	if isWithinWorkflow {
@@ -2605,8 +2671,26 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	}
 
 	uncancellableCtx := WithoutCancel(c)
-	returnExisting := params.deduplicationPolicy == DeduplicationPolicyReturnExisting
+	returnExisting := params.DeduplicationPolicy == DeduplicationPolicyReturnExisting
 	creatorXID := uuid.New().String()
+	if params.Parent != nil {
+		status.ParentWorkflowID = params.Parent.WorkflowID
+		if c.systemDB.Sharded() {
+			status.ParentShardKey = params.Parent.ShardKey
+		}
+		creatorXID = params.Parent.CreatorXID
+	}
+	if s := params.Serialized; s != nil {
+		if s.ParentWorkflowID != "" {
+			status.ParentWorkflowID = s.ParentWorkflowID
+			if c.systemDB.Sharded() {
+				status.ParentShardKey = s.ParentShardKey
+			}
+		}
+		if s.CreatorXID != "" {
+			creatorXID = s.CreatorXID
+		}
+	}
 
 	for {
 		var enqueuedID string
@@ -2637,8 +2721,9 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 			// The caller owns the transaction: no commit, no retry.
 			enqueuedID, err = c.insertEnqueuedWorkflow(uncancellableCtx, userTx, status, creatorXID, queueName, params, false)
 		} else {
-			// Outside of a workflow.
-			enqueuedID, err = func() (string, error) {
+			// Outside of a workflow. The ID and creator token are the same on every attempt, so a
+			// retry after a commit whose reply was lost finds its own row.
+			enqueuedID, err = sysdb.RetryWithResult(c, func() (string, error) {
 				tx, err := c.systemDB.Pool().BeginTx(uncancellableCtx, TxOptions{})
 				if err != nil {
 					return "", models.NewWorkflowExecutionError(workflowID, fmt.Errorf("failed to begin transaction: %w", err))
@@ -2652,7 +2737,7 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 					return "", fmt.Errorf("failed to commit transaction: %w", err)
 				}
 				return enqueuedID, nil
-			}()
+			}, sysdb.WithRetrierLogger(c.logger))
 		}
 		if err != nil {
 			if returnExisting && errors.Is(err, ErrQueueDeduplicated) {
@@ -2671,18 +2756,69 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 	}
 }
 
-// Insert the enqueued workflow and lookup any existing deduplicated workflow if
-// a serialization error is raised AND the policy is return existing.
-func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status WorkflowStatus, creatorXID string, queueName string, params *enqueueOptions, returnExisting bool) (string, error) {
+// enqueueFromWorkflow enqueues through client as a step of host that records a child with a step-derived ID.
+func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, workflowName string, input any, params *models.EnqueueOptions, opts []EnqueueOption) (WorkflowHandle[any], error) {
+	if params.TxSet {
+		return nil, refusedInWorkflowBody("enqueueInTransaction")
+	}
+	var shardKey string
+	if params.ShardKey != nil {
+		shardKey = *params.ShardKey
+	}
+	parent := bodyStateOf(host)
+	if parent == nil {
+		return nil, errors.New("DBOSClient.enqueue: the bound workflow is not running its body")
+	}
+	stepID := parent.nextStepID()
+	opts = slices.Clone(opts)
+	if params.WorkflowID == "" {
+		childID := sysdb.ChildWorkflowID(parent.workflowID, stepID, parent.shardKey, shardKey)
+		// The client may enqueue into another application's database: scope the ID by the caller's application.
+		if appName := host.ownerAppName(); appName != "" {
+			childID = appName + ":" + childID
+		}
+		opts = append(opts, WithEnqueueWorkflowID(childID))
+	}
+	opts = append(opts, withEnqueueParent(models.EnqueueParent{
+		WorkflowID: parent.workflowID,
+		ShardKey:   parent.shardKey,
+		// Named after the parent's step, so the step recognizes its own row when it runs again
+		CreatorXID: fmt.Sprintf("%s:%s:%s:%d", host.ownerAppName(), parent.shardKey, parent.workflowID, stepID),
+	}))
+	enqueuedID, err := RunAsStep(host, func(context.Context) (string, error) {
+		handle, err := client.Enqueue(client, queueName, workflowName, input, opts...)
+		if err != nil {
+			return "", err
+		}
+		return handle.GetWorkflowID(), nil
+	}, WithStepName("DBOSClient.enqueue"), withChildWorkflowIDOutput(), withChildShardKey(shardKey), withNextStepID(stepID))
+	if err != nil {
+		return nil, err
+	}
+	return newWorkflowPollingHandle[any](c, enqueuedID, shardKey), nil
+}
+
+// Insert the enqueued workflow and, under the return-existing policy, look up the workflow
+// holding its deduplication ID when the insert collides with it. The lookup reads in tx.
+func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status WorkflowStatus, creatorXID string, queueName string, params *models.EnqueueOptions, returnExisting bool) (string, error) {
 	insertInput := sysdb.InsertWorkflowStatusDBInput{
 		Status:         status,
 		Tx:             tx,
 		CreatorXID:     &creatorXID,
-		RejectExisting: params.workflowIDReuse == WorkflowIDReusePolicyReject,
+		RejectExisting: params.WorkflowIDReuse == WorkflowIDReusePolicyReject,
+	}
+	if returnExisting {
+		// A collision aborts a Postgres transaction: the savepoint lets it read the holder.
+		if _, err := tx.Exec(ctx, "SAVEPOINT dbos_enqueue"); err != nil {
+			return "", models.NewWorkflowExecutionError(status.ID, fmt.Errorf("failed to create savepoint: %w", err))
+		}
 	}
 	if _, err := c.systemDB.InsertWorkflowStatus(ctx, insertInput); err != nil {
 		if returnExisting && errors.Is(err, ErrQueueDeduplicated) {
-			existingID, lookupErr := c.systemDB.GetDeduplicatedWorkflow(ctx, queueName, params.deduplicationID)
+			if _, rbErr := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT dbos_enqueue"); rbErr != nil {
+				return "", models.NewWorkflowExecutionError(status.ID, fmt.Errorf("failed to roll back to savepoint: %w", rbErr))
+			}
+			existingID, lookupErr := c.systemDB.GetDeduplicatedWorkflow(ctx, tx, queueName, params.DeduplicationID)
 			if lookupErr != nil {
 				return "", models.NewWorkflowExecutionError(status.ID, fmt.Errorf("looking up deduplicated workflow: %w", lookupErr))
 			}
@@ -3878,6 +4014,22 @@ func (c *dbosContext) Send(_ Client, destinationID string, message any, topic st
 	for _, opt := range opts {
 		opt(options)
 	}
+	if host, client := c.boundWorkflow(); host != nil {
+		if options.txSet {
+			return refusedInWorkflowBody("sendInTransaction")
+		}
+		parent := bodyStateOf(host)
+		if parent == nil {
+			return errors.New("DBOSClient.send: the bound workflow is not running its body")
+		}
+		stepID := parent.nextStepID()
+		if options.idempotencyKey == "" {
+			opts = append(slices.Clone(opts), WithIdempotencyKey(host.clientMessageKey(parent, stepID, 0)))
+		}
+		return clientStepErr(host, "send", func() error {
+			return client.Send(client, destinationID, message, topic, opts...)
+		}, withNextStepID(stepID))
+	}
 	var shardKey string
 	if options.shardKey != nil {
 		if *options.shardKey == "" {
@@ -3898,6 +4050,25 @@ func (c *dbosContext) SendBulk(_ Client, messages []SendMessage, opts ...SendOpt
 	options := &sendOptions{}
 	for _, opt := range opts {
 		opt(options)
+	}
+	if host, client := c.boundWorkflow(); host != nil {
+		if options.txSet {
+			return refusedInWorkflowBody("sendBulkInTransaction")
+		}
+		parent := bodyStateOf(host)
+		if parent == nil {
+			return errors.New("DBOSClient.sendBulk: the bound workflow is not running its body")
+		}
+		stepID := parent.nextStepID()
+		messages = slices.Clone(messages)
+		for i := range messages {
+			if messages[i].IdempotencyKey == "" {
+				messages[i].IdempotencyKey = host.clientMessageKey(parent, stepID, i)
+			}
+		}
+		return clientStepErr(host, "sendBulk", func() error {
+			return client.SendBulk(client, messages, opts...)
+		}, withNextStepID(stepID))
 	}
 	if options.idempotencyKey != "" {
 		return models.NewInvalidOptionError("WithIdempotencyKey is per-message; set SendMessage.IdempotencyKey when using SendBulk")
@@ -3940,6 +4111,9 @@ func sendOpName(stepName string) string {
 }
 
 func (c *dbosContext) sendMessages(messages []SendMessage, stepName string, options *sendOptions) error {
+	if c.conductorClient != nil {
+		return c.sendThroughConductor(messages, options)
+	}
 	isWithinWorkflow := false
 	wfState, ok := c.Value(workflowStateKey).(*workflowState)
 	if ok && wfState != nil {
@@ -4375,11 +4549,31 @@ func SetEvent[P any](ctx Context, key string, message P, opts ...SetEventOption)
 
 // getEventResult carries the event value along with its serialization format from the workflow_events table.
 type getEventResult struct {
-	value         *string
-	serialization string
+	Value         *string `json:"value"`         // The stored, still-encoded value; nil when there is none
+	Serialization string  `json:"serialization"` // The serialization the value was stored with
 }
 
 func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout time.Duration) (any, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		result, err := clientStep(host, "getEvent", func() (*getEventResult, error) {
+			value, err := client.GetEvent(client, targetWorkflowID, key, timeout)
+			if err != nil || value == nil {
+				return nil, err
+			}
+			result, ok := value.(*getEventResult)
+			if !ok {
+				return nil, fmt.Errorf("event value is not *getEventResult, got %T", value)
+			}
+			return result, nil
+		})
+		if result == nil {
+			return nil, err // An untyped nil, as the other paths return
+		}
+		return result, err
+	}
+	if c.conductorClient != nil {
+		return c.getEventThroughConductor(targetWorkflowID, key, timeout)
+	}
 	// GetEvent may run inside or outside a workflow. When inside, it is checkpointed.
 	var wfState *workflowState
 	if v := c.Value(workflowStateKey); v != nil {
@@ -4412,7 +4606,7 @@ func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout t
 			return nil, err
 		}
 		if recorded != nil {
-			return &getEventResult{value: recorded.Output, serialization: recorded.Serialization}, deserializeWorkflowError(recorded.ErrStr)
+			return &getEventResult{Value: recorded.Output, Serialization: recorded.Serialization}, deserializeWorkflowError(recorded.ErrStr)
 		}
 	}
 
@@ -4465,7 +4659,7 @@ func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout t
 		if value == nil && timeoutOccurred {
 			return nil, models.NewTimeoutError("", "DBOS.getEvent", fmt.Sprintf("no event found for key '%s' within %v", key, timeout), context.DeadlineExceeded)
 		}
-		return &getEventResult{value: value, serialization: serialization}, nil
+		return &getEventResult{Value: value, Serialization: serialization}, nil
 	}
 
 	// Read the event value and checkpoint the getEvent result in a single transaction.
@@ -4488,7 +4682,7 @@ func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout t
 
 	switch v := out.(type) {
 	case rawStepOutput: // executed now
-		return &getEventResult{value: v.value, serialization: v.serialization}, err
+		return &getEventResult{Value: v.value, Serialization: v.serialization}, err
 	case stepCheckpointedOutcome: // replayed from a recorded checkpoint -- might have been written by a newer execution
 		if err := c.checkpointStillOwned(wfState, "DBOS.getEvent"); err != nil {
 			return nil, err
@@ -4497,7 +4691,7 @@ func (c *dbosContext) GetEvent(_ Client, targetWorkflowID, key string, timeout t
 		if !ok {
 			return nil, models.NewWorkflowExecutionError(workflowID, fmt.Errorf("getEvent checkpoint value is not *string, got %T", v.value))
 		}
-		return &getEventResult{value: value, serialization: v.serialization}, err
+		return &getEventResult{Value: value, Serialization: v.serialization}, err
 	case nil:
 		return nil, err
 	default:
@@ -4542,15 +4736,15 @@ func GetEvent[R any](ctx Client, targetWorkflowID, key string, timeout time.Dura
 			}
 			return *new(R), models.NewWorkflowUnexpectedResultType(workflowID, "*getEventResult", fmt.Sprintf("%T", value))
 		}
-		if result.value == nil {
+		if result.Value == nil {
 			return *new(R), nil
 		}
-		evtDecoder, resolveErr := resolveDecoder[R](result.serialization, getCustomSerializerFromCtx(ctx))
+		evtDecoder, resolveErr := resolveDecoder[R](result.Serialization, getCustomSerializerFromCtx(ctx))
 		if resolveErr != nil {
 			return *new(R), resolveErr
 		}
 		var decodeErr error
-		typedValue, decodeErr = evtDecoder.Decode(result.value)
+		typedValue, decodeErr = evtDecoder.Decode(result.Value)
 		if decodeErr != nil {
 			return *new(R), fmt.Errorf("decoding event value to type %T: %w", *new(R), decodeErr)
 		}
@@ -4755,7 +4949,7 @@ func (c *dbosContext) readStream(workflowID string, key string, snapshot bool, f
 
 			// Send each entry value to the channel
 			for _, entry := range entries {
-				if !send(StreamValue[any]{Value: streamEntryWithSerialization{value: entry.Value, serialization: entry.Serialization}}) {
+				if !send(StreamValue[any]{Value: streamEntryWithSerialization{Value: entry.Value, Serialization: entry.Serialization}}) {
 					return
 				}
 				currentOffset = entry.Offset + 1 // Next offset to read from
@@ -4836,11 +5030,39 @@ func (c *dbosContext) readStream(workflowID string, key string, snapshot bool, f
 
 // streamEntryWithSerialization wraps a stream value with its stored serialization format.
 type streamEntryWithSerialization struct {
-	value         string
-	serialization string
+	Value         string `json:"value"`         // The stored, still-encoded value
+	Serialization string `json:"serialization"` // The serialization the value was stored with
 }
 
 func (c *dbosContext) ReadStream(_ Client, workflowID string, key string, opts ...ReadStreamOption) ([]any, bool, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		record, err := clientStep(host, "readStream", func() (clientStreamRecord, error) {
+			values, closed, err := client.ReadStream(client, workflowID, key, opts...)
+			if err != nil {
+				return clientStreamRecord{}, err
+			}
+			record := clientStreamRecord{Values: make([]streamEntryWithSerialization, len(values)), Closed: closed}
+			for i, value := range values {
+				entry, ok := value.(streamEntryWithSerialization)
+				if !ok {
+					return clientStreamRecord{}, fmt.Errorf("stream value is not streamEntryWithSerialization, got %T", value)
+				}
+				record.Values[i] = entry
+			}
+			return record, nil
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		values := make([]any, len(record.Values))
+		for i, entry := range record.Values {
+			values[i] = entry
+		}
+		return values, record.Closed, nil
+	}
+	if c.conductorClient != nil {
+		return nil, false, conductorRefusal("ReadStream")
+	}
 	var o readStreamOptions
 	for _, opt := range opts {
 		opt(&o)
@@ -4901,11 +5123,11 @@ func ReadStream[R any](ctx Client, workflowID string, key string, opts ...ReadSt
 			if !ok {
 				return nil, false, fmt.Errorf("stream value is not streamEntryWithSerialization, got %T", val)
 			}
-			decoder, resolveErr := resolveDecoder[R](entry.serialization, customSer)
+			decoder, resolveErr := resolveDecoder[R](entry.Serialization, customSer)
 			if resolveErr != nil {
 				return nil, false, resolveErr
 			}
-			decodedValue, decodeErr := decoder.Decode(&entry.value)
+			decodedValue, decodeErr := decoder.Decode(&entry.Value)
 			if decodeErr != nil {
 				return nil, false, fmt.Errorf("decoding stream value to type %T: %w", *new(R), decodeErr)
 			}
@@ -4928,6 +5150,9 @@ func ReadStream[R any](ctx Client, workflowID string, key string, opts ...ReadSt
 // ReadStreamAsync reads values from a durable stream asynchronously.
 // Returns a channel that will receive StreamValue items as they're read.
 func (c *dbosContext) ReadStreamAsync(_ Client, workflowID string, key string) (<-chan StreamValue[any], error) {
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("ReadStreamAsync")
+	}
 	return c.readStream(workflowID, key, false, 0), nil
 }
 
@@ -5001,13 +5226,13 @@ func ReadStreamAsync[R any](ctx Client, workflowID string, key string) (<-chan S
 					return
 				}
 
-				asyncDecoder, resolveErr := resolveDecoder[R](entry.serialization, customSer)
+				asyncDecoder, resolveErr := resolveDecoder[R](entry.Serialization, customSer)
 				if resolveErr != nil {
 					send(StreamValue[R]{Err: resolveErr})
 					return
 				}
 
-				decodedValue, decodeErr := asyncDecoder.Decode(&entry.value)
+				decodedValue, decodeErr := asyncDecoder.Decode(&entry.Value)
 				if decodeErr != nil {
 					send(StreamValue[R]{Err: fmt.Errorf("decoding stream value to type %T: %w", *new(R), decodeErr)})
 					return
@@ -5365,6 +5590,23 @@ func GetAuthenticatedUser(ctx Context) (string, error) {
 }
 
 func (c *dbosContext) RetrieveWorkflow(_ Client, workflowID string) (WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		// Wrapped after the step, so a replay returns the error the request returned.
+		record, err := clientStep(host, "retrieveWorkflow", func() (clientHandleRecord, error) {
+			return client.retrieveRecord(workflowID)
+		})
+		if err != nil {
+			return nil, retrieveError("failed to retrieve workflow status", err)
+		}
+		return newWorkflowPollingHandle[any](c, record.WorkflowID, record.ShardKey), nil
+	}
+	if c.conductorClient != nil {
+		record, err := c.retrieveRecord(workflowID)
+		if err != nil {
+			return nil, retrieveError("failed to retrieve workflow status", err)
+		}
+		return newWorkflowPollingHandle[any](c, record.WorkflowID, record.ShardKey), nil
+	}
 	// On a sharded database the caller names the workflow's key (BindShardKey), as an ID alone may live under several.
 	shardKey, err := c.systemDB.KeyHint(c, workflowID)
 	if err != nil {
@@ -5441,14 +5683,26 @@ func WithCancelChildren() CancelWorkflowOption {
 }
 
 func (c *dbosContext) CancelWorkflow(_ Client, workflowID string, opts ...CancelWorkflowOption) error {
-	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
-	isWithinWorkflow := ok && workflowState != nil
-	var found []string
-	var err error
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "cancelWorkflow", func() error {
+			return client.CancelWorkflow(client, workflowID, opts...)
+		})
+	}
 	cwo := models.CancelWorkflowInput{}
 	for _, opt := range opts {
 		opt(&cwo)
 	}
+	if c.conductorClient != nil {
+		// A cancel through Conductor does not say whether the workflow exists.
+		if _, err := c.retrieveRecord(workflowID); err != nil {
+			return err
+		}
+		return c.cancelThroughConductor([]string{workflowID}, cwo.CancelChildren)
+	}
+	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
+	isWithinWorkflow := ok && workflowState != nil
+	var found []string
+	var err error
 
 	if isWithinWorkflow {
 		found, err = runAsTxnOrStep(c, c.systemDB.Sharded(), func(ctx context.Context, tx Tx) ([]string, error) {
@@ -5475,7 +5729,8 @@ func (c *dbosContext) CancelWorkflow(_ Client, workflowID string, opts ...Cancel
 	return nil
 }
 
-// CancelWorkflow cancels a running or enqueued workflow by setting its status to CANCELLED and removing it from the queue.
+// CancelWorkflow cancels a running or enqueued workflow by setting its status to CANCELLED.
+// It keeps its queue and partition key, which a later ResumeWorkflow puts it back on.
 // Once cancelled, the workflow will stop executing at the start of the next step. Executing steps will not be interrupted.
 //
 // Parameters:
@@ -5509,12 +5764,24 @@ func WithMergeAttributes() SetWorkflowAttributesOption {
 }
 
 func (c *dbosContext) SetWorkflowAttributes(_ Client, workflowID string, attributes map[string]any, opts ...SetWorkflowAttributesOption) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "updateWorkflowAttributes", func() error {
+			return client.SetWorkflowAttributes(client, workflowID, attributes, opts...)
+		})
+	}
 	params := models.SetWorkflowAttributesInput{}
 	for _, opt := range opts {
 		opt(&params)
 	}
 	if params.Merge && attributes == nil {
 		return models.NewInvalidOptionError("cannot merge nil into workflow attributes")
+	}
+	if c.conductorClient != nil {
+		if err := checkAttributes(attributes); err != nil {
+			return err
+		}
+		input := sysdb.SetWorkflowAttributesDBInput{WorkflowID: workflowID, Attributes: attributes, Merge: params.Merge}
+		return c.conductorClient.SetWorkflowAttributes(c, input, sysdb.BoundShardKey(c, workflowID))
 	}
 
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
@@ -5566,11 +5833,19 @@ func SetWorkflowAttributes(ctx Client, workflowID string, attributes map[string]
 }
 
 func (c *dbosContext) CancelWorkflows(_ Client, workflowIDs []string, opts ...CancelWorkflowOption) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "cancelWorkflows", func() error {
+			return client.CancelWorkflows(client, workflowIDs, opts...)
+		})
+	}
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && workflowState != nil
 	cwo := models.CancelWorkflowInput{}
 	for _, opt := range opts {
 		opt(&cwo)
+	}
+	if c.conductorClient != nil {
+		return c.cancelThroughConductor(workflowIDs, cwo.CancelChildren)
 	}
 
 	if isWithinWorkflow {
@@ -5587,9 +5862,9 @@ func (c *dbosContext) CancelWorkflows(_ Client, workflowIDs []string, opts ...Ca
 
 // CancelWorkflows cancels multiple workflows. With WithCancelChildren, it also cancels all their descendants.
 // Each workflow that exists and is not already in a terminal state (SUCCESS, ERROR, CANCELLED)
-// is moved to CANCELLED and removed from its queue. Missing or already-terminal IDs are silently
-// skipped. Unlike the singular CancelWorkflow, this function does not return
-// ErrorCodeNonExistentWorkflow when some IDs are missing.
+// is moved to CANCELLED, keeping its queue and partition key for a later resume. Missing or
+// already-terminal IDs are silently skipped. Unlike the singular CancelWorkflow, this function
+// does not return ErrorCodeNonExistentWorkflow when some IDs are missing.
 //
 // Example:
 //
@@ -5626,26 +5901,43 @@ func WithDelayUntil(t time.Time) SetWorkflowDelayOption {
 	}
 }
 
-func resolveDelayUntil(opts []SetWorkflowDelayOption) (time.Time, error) {
-	params := &setWorkflowDelayOptions{}
+// delayOptions returns the delay options, exactly one of the two set.
+func delayOptions(opts []SetWorkflowDelayOption) (setWorkflowDelayOptions, error) {
+	params := setWorkflowDelayOptions{}
 	for _, opt := range opts {
-		opt(params)
+		opt(&params)
 	}
 	hasDelay := params.delay > 0
 	hasUntil := !params.delayUntil.IsZero()
 	if hasDelay && hasUntil {
-		return time.Time{}, models.NewInvalidOptionError("specify either WithDelayDuration or WithDelayUntil, not both")
+		return params, models.NewInvalidOptionError("specify either WithDelayDuration or WithDelayUntil, not both")
 	}
 	if !hasDelay && !hasUntil {
-		return time.Time{}, models.NewInvalidOptionError("must specify either WithDelayDuration or WithDelayUntil")
+		return params, models.NewInvalidOptionError("must specify either WithDelayDuration or WithDelayUntil")
 	}
-	if hasDelay {
+	return params, nil
+}
+
+func resolveDelayUntil(opts []SetWorkflowDelayOption) (time.Time, error) {
+	params, err := delayOptions(opts)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if params.delay > 0 {
 		return time.Now().Add(params.delay), nil
 	}
 	return params.delayUntil, nil
 }
 
 func (c *dbosContext) SetWorkflowDelay(_ Client, workflowID string, opts ...SetWorkflowDelayOption) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "setWorkflowDelay", func() error {
+			return client.SetWorkflowDelay(client, workflowID, opts...)
+		})
+	}
+	if c.conductorClient != nil {
+		return c.setDelayThroughConductor(workflowID, opts)
+	}
 	delayUntil, err := resolveDelayUntil(opts)
 	if err != nil {
 		return err
@@ -5681,11 +5973,28 @@ func SetWorkflowDelay(ctx Client, workflowID string, opts ...SetWorkflowDelayOpt
 	return ctx.SetWorkflowDelay(ctx, workflowID, opts...)
 }
 
+func (c *dbosContext) DeleteWorkflow(_ Client, workflowID string, opts ...DeleteWorkflowOption) error {
+	return c.deleteWorkflows("deleteWorkflow", []string{workflowID}, opts)
+}
+
 func (c *dbosContext) DeleteWorkflows(_ Client, workflowIDs []string, opts ...DeleteWorkflowOption) error {
+	return c.deleteWorkflows("deleteWorkflows", workflowIDs, opts)
+}
+
+// deleteWorkflows records its step as DBOSClient.<name> on a bound client and DBOS.<name> in a workflow.
+func (c *dbosContext) deleteWorkflows(name string, workflowIDs []string, opts []DeleteWorkflowOption) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, name, func() error {
+			return client.deleteWorkflows(name, workflowIDs, opts)
+		})
+	}
 	// Process options
 	params := &deleteWorkflowOptions{}
 	for _, opt := range opts {
 		opt(params)
+	}
+	if c.conductorClient != nil {
+		return c.deleteThroughConductor(workflowIDs, params.deleteChildren)
 	}
 
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
@@ -5698,7 +6007,7 @@ func (c *dbosContext) DeleteWorkflows(_ Client, workflowIDs []string, opts ...De
 				Tx:             tx,
 			})
 			return "", err
-		}, WithStepName("DBOS.deleteWorkflows"))
+		}, WithStepName("DBOS."+name))
 		return err
 	} else {
 		return sysdb.Retry(c, func() error {
@@ -5725,6 +6034,14 @@ func WithDeleteChildren() DeleteWorkflowOption {
 	return func(o *deleteWorkflowOptions) {
 		o.deleteChildren = true
 	}
+}
+
+// DeleteWorkflow permanently deletes a workflow and all its associated data, like DeleteWorkflows with one ID.
+func DeleteWorkflow(ctx Client, workflowID string, opts ...DeleteWorkflowOption) error {
+	if ctx == nil {
+		return errors.New("ctx cannot be nil")
+	}
+	return ctx.DeleteWorkflow(ctx, workflowID, opts...)
 }
 
 // DeleteWorkflows permanently deletes one or more workflows and all their associated data
@@ -5754,14 +6071,28 @@ func DeleteWorkflows(ctx Client, workflowIDs []string, opts ...DeleteWorkflowOpt
 	return ctx.DeleteWorkflows(ctx, workflowIDs, opts...)
 }
 
-// WithResumeQueue re-enqueues the resumed workflow(s) on the specified queue instead of the internal queue.
+// WithResumeQueue re-enqueues the resumed workflow(s) on the specified queue instead of
+// their own queue (the internal queue for a workflow that has none).
 func WithResumeQueue(queueName string) ResumeWorkflowOption {
 	return func(o *models.ResumeWorkflowInput) {
 		o.QueueName = queueName
 	}
 }
 
+// WithResumeQueuePartitionKey re-enqueues the resumed workflow(s) under the given
+// partition key instead of their own.
+func WithResumeQueuePartitionKey(partitionKey string) ResumeWorkflowOption {
+	return func(o *models.ResumeWorkflowInput) {
+		o.QueuePartitionKey = partitionKey
+	}
+}
+
 func (c *dbosContext) ResumeWorkflow(_ Client, workflowID string, opts ...ResumeWorkflowOption) (WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.clientHandleStep(host, "resumeWorkflow", func() (WorkflowHandle[any], error) {
+			return client.ResumeWorkflow(client, workflowID, opts...)
+		})
+	}
 	handles, err := c.ResumeWorkflows(c, []string{workflowID}, opts...)
 	if err != nil {
 		return nil, err
@@ -5773,9 +6104,17 @@ func (c *dbosContext) ResumeWorkflow(_ Client, workflowID string, opts ...Resume
 }
 
 func (c *dbosContext) ResumeWorkflows(_ Client, workflowIDs []string, opts ...ResumeWorkflowOption) ([]WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.clientHandlesStep(host, "resumeWorkflows", func() ([]WorkflowHandle[any], error) {
+			return client.ResumeWorkflows(client, workflowIDs, opts...)
+		})
+	}
 	params := &models.ResumeWorkflowInput{}
 	for _, opt := range opts {
 		opt(params)
+	}
+	if c.conductorClient != nil {
+		return c.resumeThroughConductor(workflowIDs, params.QueueName, params.QueuePartitionKey)
 	}
 
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
@@ -5785,16 +6124,18 @@ func (c *dbosContext) ResumeWorkflows(_ Client, workflowIDs []string, opts ...Re
 	if isWithinWorkflow {
 		foundIDs, err = runAsTxnOrStep(c, c.systemDB.Sharded(), func(ctx context.Context, tx Tx) ([]string, error) {
 			return c.systemDB.ResumeWorkflows(ctx, sysdb.ResumeWorkflowsDBInput{
-				WorkflowIDs: workflowIDs,
-				QueueName:   params.QueueName,
-				Tx:          tx,
+				WorkflowIDs:       workflowIDs,
+				QueueName:         params.QueueName,
+				QueuePartitionKey: params.QueuePartitionKey,
+				Tx:                tx,
 			})
 		}, WithStepName("DBOS.resumeWorkflow"))
 	} else {
 		foundIDs, err = sysdb.RetryWithResult(c, func() ([]string, error) {
 			return c.systemDB.ResumeWorkflows(c, sysdb.ResumeWorkflowsDBInput{
-				WorkflowIDs: workflowIDs,
-				QueueName:   params.QueueName,
+				WorkflowIDs:       workflowIDs,
+				QueueName:         params.QueueName,
+				QueuePartitionKey: params.QueuePartitionKey,
 			})
 		}, sysdb.WithRetrierLogger(c.logger))
 	}
@@ -5813,13 +6154,18 @@ func (c *dbosContext) ResumeWorkflows(_ Client, workflowIDs []string, opts ...Re
 // ResumeWorkflow resumes a workflow by starting it from its last completed step.
 // You can use this to resume workflows that are cancelled or have exceeded their maximum
 // recovery attempts. You can also use this to start an enqueued workflow immediately,
-// bypassing its queue.
+// bypassing its queue, by resuming it onto the internal queue ("_dbos_internal_queue")
+// with WithResumeQueue.
 // If the workflow is already completed, this is a no-op.
 // Returns a handle that can be used to wait for completion and retrieve results.
 // Returns an error if the workflow does not exist or if the operation fails.
 //
+// The workflow goes back on its own queue (the internal queue if it has none) under its own
+// partition key, unless an option names another.
+//
 // Options:
-//   - WithResumeQueue: re-enqueue the workflow on a named queue instead of the internal queue.
+//   - WithResumeQueue: re-enqueue the workflow on a named queue.
+//   - WithResumeQueuePartitionKey: re-enqueue the workflow under a partition key.
 //
 // Example:
 //
@@ -5854,7 +6200,8 @@ func ResumeWorkflow[R any](ctx Client, workflowID string, opts ...ResumeWorkflow
 // when some IDs are missing.
 //
 // Options:
-//   - WithResumeQueue: re-enqueue the workflows on a named queue instead of the internal queue.
+//   - WithResumeQueue: re-enqueue the workflows on a named queue instead of their own.
+//   - WithResumeQueuePartitionKey: re-enqueue the workflows under a partition key instead of their own.
 //
 // Example:
 //
@@ -5927,12 +6274,20 @@ func WithRewindStartStep(startStep uint) RewindWorkflowOption {
 }
 
 func (c *dbosContext) RewindWorkflow(_ Client, workflowID string, opts ...RewindWorkflowOption) (WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.clientHandleStep(host, "rewindWorkflow", func() (WorkflowHandle[any], error) {
+			return client.RewindWorkflow(client, workflowID, opts...)
+		})
+	}
 	if workflowID == "" {
 		return nil, models.NewInvalidOptionError("workflowID is required")
 	}
 	params := &models.RewindWorkflowInput{WorkflowID: workflowID}
 	for _, opt := range opts {
 		opt(params)
+	}
+	if c.conductorClient != nil {
+		return c.rewindThroughConductor(params)
 	}
 	if params.StartStep > uint(math.MaxInt) {
 		return nil, models.NewInvalidOptionError(fmt.Sprintf("startStep %d exceeds maximum allowed value %d", params.StartStep, math.MaxInt))
@@ -6094,6 +6449,14 @@ type ForkWorkflowsInput struct {
 }
 
 func (c *dbosContext) ForkWorkflow(_ Client, input ForkWorkflowInput) (WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.clientHandleStep(host, "forkWorkflow", func() (WorkflowHandle[any], error) {
+			return client.ForkWorkflow(client, input)
+		})
+	}
+	if c.conductorClient != nil {
+		return c.forkThroughConductor(input)
+	}
 	handles, err := c.ForkWorkflows(c, ForkWorkflowsInput{
 		Workflows: []ForkWorkflowSpec{{
 			OriginalWorkflowID: input.OriginalWorkflowID,
@@ -6113,6 +6476,14 @@ func (c *dbosContext) ForkWorkflow(_ Client, input ForkWorkflowInput) (WorkflowH
 }
 
 func (c *dbosContext) ForkWorkflows(_ Client, input ForkWorkflowsInput) ([]WorkflowHandle[any], error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return c.clientHandlesStep(host, "forkWorkflows", func() ([]WorkflowHandle[any], error) {
+			return client.ForkWorkflows(client, input)
+		})
+	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("ForkWorkflows")
+	}
 	if len(input.Workflows) == 0 {
 		return nil, models.NewInvalidOptionError("at least one workflow to fork is required")
 	}
@@ -6527,10 +6898,10 @@ func WithFilterApplicationName(applicationName ...string) ListWorkflowsOption {
 }
 
 func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]WorkflowStatus, error) {
-	// Initialize parameters with defaults
+	// Initialize parameters with defaults: a Context not launched yet does not load input and outputs; a Client does.
 	loadInput := true
 	loadOutput := true
-	if !c.launched.Load() {
+	if !c.launched.Load() && !c.config.isClient {
 		loadInput = false
 		loadOutput = false
 	}
@@ -6585,46 +6956,117 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 		ParentShardKeys:    params.ParentShardKeys,
 	}
 
-	// Call the context method to list workflows
-	var workflows []WorkflowStatus
-	var err error
-	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
-	isWithinWorkflow := ok && workflowState != nil
-	if isWithinWorkflow {
-		// Decode inside the step so the checkpoint records decoded values: a
-		// recovery replay returns the recorded output as-is, and the raw
-		// encoded *string columns do not survive checkpoint serialization.
-		workflows, err = RunAsStep(c, func(ctx context.Context) ([]WorkflowStatus, error) {
-			listed, err := sysdb.RetryWithResult(ctx, func() ([]WorkflowStatus, error) {
-				return c.systemDB.ListWorkflows(ctx, dbInput)
-			}, sysdb.WithRetrierLogger(c.logger))
-			if err != nil {
-				return nil, err
-			}
-			if err := c.decodeWorkflowsInputOutput(listed, params.LoadInput, params.LoadOutput); err != nil {
-				return nil, err
-			}
-			return listed, nil
-		}, WithStepName("DBOS.listWorkflows"))
+	decodeInput := params.LoadInput && !params.SkipSerialization
+	decodeOutput := params.LoadOutput && !params.SkipSerialization
+
+	if host, client := c.boundWorkflow(); host != nil {
+		// Record the stored rows; decode them as a direct call on the client does.
+		stored, err := clientStep(host, "listWorkflows", func() ([]storedWorkflow, error) {
+			listed, err := client.listStoredWorkflows(client, dbInput)
+			return storedWorkflows(listed), err
+		})
 		if err != nil {
+			return nil, err
+		}
+		return c.decodeStoredWorkflows(stored, decodeInput, decodeOutput)
+	}
+	// Lists from this context's own source: Conductor for a Conductor-mode client, else its system database.
+	list := func(ctx context.Context) ([]WorkflowStatus, error) {
+		workflows, err := c.listStoredWorkflows(ctx, dbInput)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.decodeWorkflowsInputOutput(workflows, decodeInput, decodeOutput); err != nil {
 			return nil, err
 		}
 		return workflows, nil
 	}
 
-	workflows, err = sysdb.RetryWithResult(c, func() ([]WorkflowStatus, error) {
-		return c.systemDB.ListWorkflows(c, dbInput)
-	}, sysdb.WithRetrierLogger(c.logger))
+	state, _ := c.Value(workflowStateKey).(*workflowState)
+	if state == nil || c.conductorClient != nil {
+		return list(c)
+	}
+	if params.SkipSerialization {
+		// Record the stored rows, which a listing's own record does not carry through every serializer.
+		stored, err := RunAsStep(c, func(ctx context.Context) ([]storedWorkflow, error) {
+			listed, err := c.listStoredWorkflows(ctx, dbInput)
+			return storedWorkflows(listed), err
+		}, WithStepName("DBOS.listWorkflows"))
+		if err != nil {
+			return nil, err
+		}
+		return c.decodeStoredWorkflows(stored, false, false)
+	}
+	// Decode inside the step so the checkpoint records decoded values: a
+	// recovery replay returns the recorded output as-is, and the raw
+	// encoded *string columns do not survive checkpoint serialization.
+	workflows, err := RunAsStep(c, list, WithStepName("DBOS.listWorkflows"))
 	if err != nil {
 		return nil, err
 	}
+	return workflows, nil
+}
 
-	// Deserialize Input and Output fields if they were loaded
-	if err := c.decodeWorkflowsInputOutput(workflows, params.LoadInput, params.LoadOutput); err != nil {
+// storedWorkflow is a listed workflow with its input, output and error as stored: what a client's step records.
+type storedWorkflow struct {
+	Status WorkflowStatus `json:"status"`
+	Input  *string        `json:"input,omitempty"`
+	Output *string        `json:"output,omitempty"`
+	Error  *string        `json:"error,omitempty"`
+}
+
+func storedWorkflows(listed []WorkflowStatus) []storedWorkflow {
+	if listed == nil {
+		return nil
+	}
+	stored := make([]storedWorkflow, len(listed))
+	for i, workflow := range listed {
+		stored[i].Input, _ = workflow.Input.(*string)
+		stored[i].Output, _ = workflow.Output.(*string)
+		if workflow.Error != nil {
+			text := workflow.Error.Error()
+			stored[i].Error = &text
+		}
+		workflow.Input, workflow.Output, workflow.Error = nil, nil, nil
+		stored[i].Status = workflow
+	}
+	return stored
+}
+
+func (c *dbosContext) decodeStoredWorkflows(stored []storedWorkflow, loadInput, loadOutput bool) ([]WorkflowStatus, error) {
+	workflows := make([]WorkflowStatus, len(stored))
+	for i, row := range stored {
+		workflows[i] = row.Status
+		if row.Input != nil {
+			workflows[i].Input = row.Input
+		}
+		if row.Output != nil {
+			workflows[i].Output = row.Output
+		}
+		if row.Error != nil {
+			workflows[i].Error = errors.New(*row.Error)
+		}
+	}
+	if err := c.decodeWorkflowsInputOutput(workflows, loadInput, loadOutput); err != nil {
 		return nil, err
 	}
-
 	return workflows, nil
+}
+
+// listStoredWorkflows lists workflows with their input, output and error as stored.
+func (c *dbosContext) listStoredWorkflows(ctx context.Context, input sysdb.ListWorkflowsDBInput) ([]WorkflowStatus, error) {
+	if c.conductorClient != nil {
+		if len(input.DeduplicationID) > 0 {
+			return nil, conductorRefusal("WithFilterDeduplicationID")
+		}
+		if input.IsDebounced != nil {
+			return nil, conductorRefusal("WithFilterIsDebounced")
+		}
+		return c.listThroughConductor(ctx, input)
+	}
+	return sysdb.RetryWithResult(ctx, func() ([]WorkflowStatus, error) {
+		return c.systemDB.ListWorkflows(ctx, input)
+	}, sysdb.WithRetrierLogger(c.logger))
 }
 
 // decodeWorkflowsInputOutput decodes the raw encoded input/output columns loaded from the system database.
@@ -6717,7 +7159,7 @@ func ListWorkflows(ctx Client, opts ...ListWorkflowsOption) ([]WorkflowStatus, e
 // GetWorkflowStepsInput holds optional parameters for GetWorkflowSteps.
 
 // WithStepsLoadOutput controls whether to load step output data.
-// When unset, output is loaded only if the DBOS context has been launched.
+// When unset, output is loaded on a Client, and on a DBOS context once it has been launched.
 func WithStepsLoadOutput(loadOutput bool) GetWorkflowStepsOption {
 	return func(o *models.GetWorkflowStepsInput) {
 		o.LoadOutput = &loadOutput
@@ -6743,7 +7185,7 @@ func (c *dbosContext) GetWorkflowSteps(_ Client, workflowID string, opts ...GetW
 	for _, opt := range opts {
 		opt(&options)
 	}
-	loadOutput := c.launched.Load()
+	loadOutput := c.launched.Load() || c.config.isClient
 	if options.LoadOutput != nil {
 		loadOutput = *options.LoadOutput
 	}
@@ -6754,30 +7196,50 @@ func (c *dbosContext) GetWorkflowSteps(_ Client, workflowID string, opts ...GetW
 		Offset:     options.Offset,
 	}
 
+	if host, client := c.boundWorkflow(); host != nil {
+		// Record the stored rows; decode them as a direct call on the client does.
+		steps, err := clientStep(host, "listWorkflowSteps", func() ([]sysdb.StepRow, error) {
+			return client.fetchWorkflowSteps(client, getWorkflowStepsInput)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return c.decodeWorkflowSteps(steps, workflowID, loadOutput), nil
+	}
+
 	var steps []sysdb.StepRow
 	var err error
 	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && workflowState != nil
 	if isWithinWorkflow {
 		steps, err = RunAsStep(c, func(ctx context.Context) ([]sysdb.StepRow, error) {
-			return sysdb.RetryWithResult(ctx, func() ([]sysdb.StepRow, error) {
-				return c.systemDB.GetWorkflowSteps(ctx, getWorkflowStepsInput)
-			}, sysdb.WithRetrierLogger(c.logger))
+			return c.fetchWorkflowSteps(ctx, getWorkflowStepsInput)
 		}, WithStepName("DBOS.getWorkflowSteps"))
 	} else {
-		steps, err = sysdb.RetryWithResult(c, func() ([]sysdb.StepRow, error) {
-			return c.systemDB.GetWorkflowSteps(c, getWorkflowStepsInput)
-		}, sysdb.WithRetrierLogger(c.logger))
+		steps, err = c.fetchWorkflowSteps(c, getWorkflowStepsInput)
 	}
 	if err != nil {
 		return nil, err
 	}
+	return c.decodeWorkflowSteps(steps, workflowID, loadOutput), nil
+}
+
+func (c *dbosContext) fetchWorkflowSteps(ctx context.Context, input sysdb.GetWorkflowStepsInput) ([]sysdb.StepRow, error) {
+	if c.conductorClient != nil {
+		return c.conductorClient.ListSteps(ctx, input, sysdb.BoundShardKey(c, input.WorkflowID))
+	}
+	return sysdb.RetryWithResult(ctx, func() ([]sysdb.StepRow, error) {
+		return c.systemDB.GetWorkflowSteps(ctx, input)
+	}, sysdb.WithRetrierLogger(c.logger))
+}
+
+// decodeWorkflowSteps decodes stored step rows with c's serializer.
+func (c *dbosContext) decodeWorkflowSteps(steps []sysdb.StepRow, workflowID string, loadOutput bool) []StepInfo {
 	stepInfos := make([]StepInfo, len(steps))
 	for i, step := range steps {
 		var stepErr error
 		if step.Error != nil {
-			s := step.Error.Error()
-			stepErr = deserializeWorkflowError(&s)
+			stepErr = deserializeWorkflowError(step.Error)
 		}
 		stepInfos[i] = StepInfo{
 			StepID:          step.StepID,
@@ -6800,8 +7262,7 @@ func (c *dbosContext) GetWorkflowSteps(_ Client, workflowID string, opts ...GetW
 			stepInfos[i].Output = decoded
 		}
 	}
-
-	return stepInfos, nil
+	return stepInfos
 }
 
 // GetWorkflowSteps retrieves the execution steps of a workflow.
@@ -6831,6 +7292,14 @@ func GetWorkflowSteps(ctx Client, workflowID string, opts ...GetWorkflowStepsOpt
 }
 
 func (c *dbosContext) GetWorkflowAggregates(_ Client, input GetWorkflowAggregatesInput) ([]WorkflowAggregateRow, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "getWorkflowAggregates", func() ([]WorkflowAggregateRow, error) {
+			return client.GetWorkflowAggregates(client, input)
+		})
+	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("GetWorkflowAggregates")
+	}
 	if input.TimeBucketSize < 0 {
 		return nil, errors.New("TimeBucketSize must be >= 0")
 	}
@@ -6921,6 +7390,14 @@ func GetWorkflowAggregates(ctx Client, input GetWorkflowAggregatesInput) ([]Work
 }
 
 func (c *dbosContext) GetStepAggregates(_ Client, input GetStepAggregatesInput) ([]StepAggregateRow, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "getStepAggregates", func() ([]StepAggregateRow, error) {
+			return client.GetStepAggregates(client, input)
+		})
+	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("GetStepAggregates")
+	}
 	if input.TimeBucketSize < 0 {
 		return nil, errors.New("TimeBucketSize must be >= 0")
 	}
@@ -6986,6 +7463,9 @@ func ListRegisteredWorkflows(ctx Context) []WorkflowRegistryEntry {
 }
 
 func (c *dbosContext) ListenQueues(_ Context, names ...string) {
+	if c.queueRunner == nil {
+		return
+	}
 	newSet := make(map[string]bool, len(names))
 	for _, name := range names {
 		newSet[name] = true
@@ -6996,6 +7476,9 @@ func (c *dbosContext) ListenQueues(_ Context, names ...string) {
 }
 
 func (c *dbosContext) ListenedQueues(_ Context) []string {
+	if c.queueRunner == nil {
+		return nil
+	}
 	c.queueRunner.listenMu.Lock()
 	names := make([]string, 0, len(c.queueRunner.listenedQueues))
 	for name := range c.queueRunner.listenedQueues {
@@ -7008,7 +7491,8 @@ func (c *dbosContext) ListenedQueues(_ Context) []string {
 
 // ListenQueues configures which queues the current DBOS process should listen to.
 // By default, all queues are listened to. Once ListenQueues has been called, only
-// the named queues (and the internal DBOS queue) are listened to. This lets
+// the named queues (and the internal DBOS queues: _dbos_internal_queue, and those an
+// enterprise feature such as Kafka consumers adds) are listened to. This lets
 // multiple DBOS processes share the same queues but listen to different subsets.
 //
 // Each call REPLACES the entire listen set. Calling with a
@@ -7086,6 +7570,14 @@ func (c *dbosContext) resolveScheduleWorkflowName(spec ScheduleSpec) (string, er
 }
 
 func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "createSchedule", func() error {
+			return client.CreateSchedule(client, spec)
+		})
+	}
+	if c.conductorClient != nil {
+		return conductorRefusal("CreateSchedule")
+	}
 	if spec.ScheduleName == "" {
 		return models.NewInvalidOptionError("schedule_name is required")
 	}
@@ -7160,6 +7652,14 @@ func CreateSchedule(ctx Client, spec ScheduleSpec) error {
 }
 
 func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "applySchedules", func() error {
+			return client.ApplySchedules(client, schedules)
+		})
+	}
+	if c.conductorClient != nil {
+		return conductorRefusal("ApplySchedules")
+	}
 	if state, ok := c.Value(workflowStateKey).(*workflowState); ok && state != nil {
 		return errors.New("DBOS.ApplySchedules cannot be called from within a workflow")
 	}
@@ -7249,6 +7749,14 @@ func ApplySchedules(ctx Client, schedules []ScheduleSpec) error {
 }
 
 func (c *dbosContext) PauseSchedule(_ Client, scheduleName string) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "pauseSchedule", func() error {
+			return client.PauseSchedule(client, scheduleName)
+		})
+	}
+	if c.conductorClient != nil {
+		return conductorRefusal("PauseSchedule")
+	}
 	if scheduleName == "" {
 		return errors.New("schedule_name is required")
 	}
@@ -7289,6 +7797,14 @@ func PauseSchedule(ctx Client, scheduleName string) error {
 }
 
 func (c *dbosContext) ResumeSchedule(_ Client, scheduleName string) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "resumeSchedule", func() error {
+			return client.ResumeSchedule(client, scheduleName)
+		})
+	}
+	if c.conductorClient != nil {
+		return conductorRefusal("ResumeSchedule")
+	}
 	if scheduleName == "" {
 		return errors.New("schedule_name is required")
 	}
@@ -7329,6 +7845,14 @@ func ResumeSchedule(ctx Client, scheduleName string) error {
 }
 
 func (c *dbosContext) DeleteSchedule(_ Client, scheduleName string) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "deleteSchedule", func() error {
+			return client.DeleteSchedule(client, scheduleName)
+		})
+	}
+	if c.conductorClient != nil {
+		return conductorRefusal("DeleteSchedule")
+	}
 	if scheduleName == "" {
 		return errors.New("schedule_name is required")
 	}
@@ -7359,6 +7883,22 @@ func DeleteSchedule(ctx Client, scheduleName string) error {
 }
 
 func (c *dbosContext) GetSchedule(_ Client, scheduleName string) (WorkflowSchedule, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		schedule, err := clientStep(host, "getSchedule", func() (*WorkflowSchedule, error) {
+			schedule, err := client.GetSchedule(client, scheduleName)
+			if err != nil {
+				return nil, err
+			}
+			return &schedule, nil
+		})
+		if err != nil || schedule == nil {
+			return WorkflowSchedule{}, err
+		}
+		return *schedule, nil
+	}
+	if c.conductorClient != nil {
+		return WorkflowSchedule{}, conductorRefusal("GetSchedule")
+	}
 	if scheduleName == "" {
 		return WorkflowSchedule{}, errors.New("schedule_name is required")
 	}
@@ -7399,6 +7939,14 @@ func GetSchedule(ctx Client, scheduleName string) (WorkflowSchedule, error) {
 }
 
 func (c *dbosContext) ListSchedules(_ Client, opts ...ListSchedulesOption) ([]WorkflowSchedule, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "listSchedules", func() ([]WorkflowSchedule, error) {
+			return client.ListSchedules(client, opts...)
+		})
+	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("ListSchedules")
+	}
 	var o models.ListSchedulesInput
 	for _, opt := range opts {
 		opt(&o)
@@ -7473,6 +8021,12 @@ func ListSchedules(ctx Client, opts ...ListSchedulesOption) ([]WorkflowSchedule,
 }
 
 func (c *dbosContext) BackfillSchedule(_ Client, scheduleName string, start time.Time, end time.Time) ([]string, error) {
+	if host, _ := c.boundWorkflow(); host != nil {
+		return nil, refusedInWorkflowBody("backfillSchedule")
+	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("BackfillSchedule")
+	}
 	if state, ok := c.Value(workflowStateKey).(*workflowState); ok && state != nil {
 		return nil, errors.New("DBOS.BackfillSchedule cannot be called from within a workflow")
 	}
@@ -7511,6 +8065,12 @@ func BackfillSchedule(ctx Client, scheduleName string, start, end time.Time) ([]
 }
 
 func (c *dbosContext) TriggerSchedule(_ Client, scheduleName string) (WorkflowHandle[any], error) {
+	if host, _ := c.boundWorkflow(); host != nil {
+		return nil, refusedInWorkflowBody("triggerSchedule")
+	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("TriggerSchedule")
+	}
 	if scheduleName == "" {
 		return nil, errors.New("schedule_name is required")
 	}
@@ -7547,6 +8107,14 @@ func TriggerSchedule[R any](ctx Client, scheduleName string) (WorkflowHandle[R],
 // ListApplicationVersions returns every registered application version ordered
 // by timestamp (newest first).
 func (c *dbosContext) ListApplicationVersions(_ Client) ([]VersionInfo, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "listApplicationVersions", func() ([]VersionInfo, error) {
+			return client.ListApplicationVersions(client)
+		})
+	}
+	if c.conductorClient != nil {
+		return nil, conductorRefusal("ListApplicationVersions")
+	}
 	return sysdb.RetryWithResult(c, func() ([]VersionInfo, error) {
 		return c.systemDB.ListApplicationVersions(c)
 	}, sysdb.WithRetrierLogger(c.logger))
@@ -7563,6 +8131,14 @@ func ListApplicationVersions(ctx Client) ([]VersionInfo, error) {
 // GetLatestApplicationVersion returns the application version with the most
 // recent timestamp.
 func (c *dbosContext) GetLatestApplicationVersion(_ Client) (VersionInfo, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "getLatestApplicationVersion", func() (VersionInfo, error) {
+			return client.GetLatestApplicationVersion(client)
+		})
+	}
+	if c.conductorClient != nil {
+		return VersionInfo{}, conductorRefusal("GetLatestApplicationVersion")
+	}
 	latest, err := sysdb.RetryWithResult(c, func() (*VersionInfo, error) {
 		return c.systemDB.GetLatestApplicationVersion(c, nil, "")
 	}, sysdb.WithRetrierLogger(c.logger))
@@ -7584,6 +8160,14 @@ func GetLatestApplicationVersion(ctx Client) (VersionInfo, error) {
 // updating its timestamp to the current time, bumped past the current latest so
 // the promoted version sorts strictly ahead even on same-millisecond ties.
 func (c *dbosContext) SetLatestApplicationVersion(_ Client, versionName string) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "setLatestApplicationVersion", func() error {
+			return client.SetLatestApplicationVersion(client, versionName)
+		})
+	}
+	if c.conductorClient != nil {
+		return conductorRefusal("SetLatestApplicationVersion")
+	}
 	if versionName == "" {
 		return errors.New("version_name is required")
 	}
@@ -7616,6 +8200,14 @@ type RenameApplicationInput struct {
 }
 
 func (c *dbosContext) RenameApplication(_ Client, input RenameApplicationInput) (ApplicationRowCounts, error) {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStep(host, "renameApplication", func() (ApplicationRowCounts, error) {
+			return client.RenameApplication(client, input)
+		})
+	}
+	if c.conductorClient != nil {
+		return ApplicationRowCounts{}, conductorRefusal("RenameApplication")
+	}
 	if input.OldName == "" && !input.AdoptUnclaimedRows {
 		return ApplicationRowCounts{}, errors.New("nothing to re-own: name the application to rename, adopt unclaimed rows, or both")
 	}

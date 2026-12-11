@@ -1,3 +1,4 @@
+TestAPlainErrorReadBackIsStoredAsItsMessage
 TestApplicationNameListScoping
 TestApplicationNameQueueIsolation
 TestApplicationNameRecoveryIsolation
@@ -36,6 +37,7 @@ TestPartitionedQueueDoesNotStarvePartitions
 TestPartitionedQueues
 TestPortablePerOperationOptions
 TestPostgresConnectionStringForms
+TestQueueDequeueSaturatesOverflowingTimeout
 TestQueryExecModes
 TestRecoverWorkflowsReturnsStatementError
 TestRecvStepConflict
