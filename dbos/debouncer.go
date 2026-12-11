@@ -47,6 +47,7 @@ type debouncerParams struct {
 
 	registered bool               // Resolved in this process's registry (NewDebouncer)
 	objectType *durableObjectType // The durable object type of a method; each Debounce names the object
+	portable   bool               // Portable by the method's registration or its type's (NewDebouncer)
 }
 
 // DebouncerOption is a functional option for configuring debouncer creation parameters.
@@ -269,13 +270,14 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 
 	// Serialize new inputs with the same encoder Enqueue uses, so a bounce stays
 	// consistent with the initial enqueue. The workflow is portable when the caller
-	// asks for it, passes the envelope, or registered it portable, itself or by its object type.
+	// asks for it, passes the envelope, or registered it with WithWorkflowPortable; a
+	// Debouncer's, also by its object type.
 	_, isPortableArgs := any(input).(PortableWorkflowArgs)
 	var objectName string
 	if object != nil {
 		objectName = object.Name
 	}
-	isPortable := options.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, params.configName, objectName, true)
+	isPortable := options.isPortableWorkflow || isPortableArgs || params.portable || c.isRegisteredPortable(params.workflowName, params.configName, objectName)
 	encodedInput, serialization, err := encodeWorkflowInput(c, input, isPortable)
 	if err != nil {
 		return nil, err
@@ -482,6 +484,7 @@ func NewDebouncer[R any, P any](
 			queueName:    options.queueName,
 			registered:   true,
 			objectType:   entry.object,
+			portable:     entry.startsPortable(),
 		},
 	}, nil
 }

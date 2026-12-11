@@ -391,12 +391,18 @@ func TestDurableObjectWorkflows(t *testing.T) {
 		debounced, err := debouncer.Debounce(dbosCtx, "k", 100*time.Millisecond, 4, WithRunObject(box("debounced")))
 		require.NoError(t, err)
 		handles["debounced"] = debounced
+		// A debounce by name, through a DebouncerClient on the application's context.
+		byNameDebouncer := NewDebouncerClient[int, int](funcName((*testPortableBox).Put), dbosCtx, WithDebouncerQueue(queue.GetName()))
+		debouncedByName, err := byNameDebouncer.Debounce("k", 100*time.Millisecond, 6, WithDebounceObject("PortableBox", "debounced-by-name"))
+		require.NoError(t, err)
+		handles["debounced-by-name"] = debouncedByName
 		ownName, err := Enqueue[int](dbosCtx, queue.GetName(), funcName((*testPortableBox).PutPortable), 5, WithEnqueueObject("PortableBox", "own-by-name"))
 		require.NoError(t, err)
 		native := nativeEncoder(dbosCtx.(*dbosContext)).Name()
-		want := map[string]int{"direct": 1, "queued": 2, "by-name": 3, "debounced": 4}
-		// An enqueue by name takes the method's own registration, not its object type's.
-		formats := map[string]string{"direct": PortableSerializerName, "queued": PortableSerializerName, "by-name": native, "debounced": PortableSerializerName}
+		want := map[string]int{"direct": 1, "queued": 2, "by-name": 3, "debounced": 4, "debounced-by-name": 6}
+		// A start by name takes the method's own registration, not its object type's.
+		formats := map[string]string{"direct": PortableSerializerName, "queued": PortableSerializerName, "by-name": native,
+			"debounced": PortableSerializerName, "debounced-by-name": native}
 		for id, handle := range handles {
 			result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
 			require.NoError(t, err, id)

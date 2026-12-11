@@ -835,7 +835,7 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 				ScheduledTime: scheduledTime,
 				Context:       scheduleContext,
 			}
-			return encodeWorkflowInput(ctx, input, initExecutor.isRegisteredPortable(workflowName, "", objectName, false))
+			return encodeWorkflowInput(ctx, input, initExecutor.isRegisteredPortable(workflowName, "", objectName))
 		},
 	}
 

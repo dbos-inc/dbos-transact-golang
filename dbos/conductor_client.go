@@ -186,7 +186,7 @@ func (c *dbosContext) enqueueThroughConductor(queueName, workflowName string, in
 		if params.Object != nil {
 			objectName = params.Object.Name
 		}
-		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(workflowName, configName, objectName, false)
+		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(workflowName, configName, objectName)
 		var err error
 		if encodedInput, serialization, err = encodeWorkflowInput(c, input, portable); err != nil {
 			return nil, err
