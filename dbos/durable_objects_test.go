@@ -3,6 +3,7 @@ package dbos
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"runtime"
 	"sync"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -557,4 +560,373 @@ func TestDurableObjectsRefusedWhenSharded(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, &Error{Code: ErrorCodeInitialization}), "got %v", err)
 	assert.Contains(t, err.Error(), "Durable objects are not supported on a sharded system database")
+}
+
+// testStore is a durable object whose workflows read and write its state.
+type testStore struct{ DurableObject }
+
+func (s *testStore) Write(ctx Context, _ string) (map[string]any, error) {
+	if err := SetObjectStates(ctx, s, map[string]any{"a": 1, "b": []int{1, 2}}); err != nil {
+		return nil, err
+	}
+	if err := SetObjectState(ctx, s, "p", map[string]int{"x": 1}, WithPortableSetObjectState()); err != nil {
+		return nil, err
+	}
+	if err := ClearObjectState(ctx, s, "b"); err != nil {
+		return nil, err
+	}
+	if _, err := RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+		return "", SetObjectState(stepCtx.(Context), s, "s", "from-step")
+	}, WithStepName("saveFromStep")); err != nil {
+		return nil, err
+	}
+	return GetObjectStates[any](ctx, s, []string{"a", "b", "p", "s", "missing"})
+}
+
+func (s *testStore) Wipe(ctx Context, _ string) ([]string, error) {
+	if err := ClearAllObjectState(ctx, s); err != nil {
+		return nil, err
+	}
+	return ObjectStateKeys(ctx, s)
+}
+
+func (s *testStore) Bump(ctx Context, _ string) (int, error) {
+	n, _, err := GetObjectState[int](ctx, s, "n")
+	if err != nil {
+		return 0, err
+	}
+	return n + 1, SetObjectState(ctx, s, "n", n+1)
+}
+
+func (s *testStore) WriteFromPortable(ctx Context, value string) (string, error) {
+	return value, SetObjectState(ctx, s, "fromPortable", value)
+}
+
+// stealWorkflow takes the workflow from its owner in StolenStepWrite's step, before the write;
+// stolenStepWriteErrs receives the step's error.
+var (
+	stealWorkflow       func(workflowID string)
+	stolenStepWriteErrs = make(chan error, 1)
+)
+
+func (s *testStore) StolenStepWrite(ctx Context, key string) (string, error) {
+	_, err := RunAsStep(ctx, func(stepCtx context.Context) (string, error) {
+		workflowID, err := GetWorkflowID(stepCtx.(Context))
+		if err != nil {
+			return "", err
+		}
+		stealWorkflow(workflowID)
+		return "", SetObjectState(stepCtx.(Context), s, key, 1)
+	}, WithStepName("stolenStepWrite"))
+	stolenStepWriteErrs <- err
+	return "", err
+}
+
+// testDeletable cancels its pending workflows and clears its state when deleted.
+type testDeletable struct{ DurableObject }
+
+func (d *testDeletable) Remember(ctx Context, text string) (string, error) {
+	return text, SetObjectState(ctx, d, "text", text)
+}
+
+func (d *testDeletable) OnDelete(ctx Context, _ string) (int, error) {
+	pending, err := ListWorkflows(ctx, WithFilterObjectName(d.ObjectName()), WithFilterObjectID(d.ObjectID()),
+		WithFilterStatus(WorkflowStatusEnqueued, WorkflowStatusDelayed))
+	if err != nil {
+		return 0, err
+	}
+	for _, wf := range pending {
+		if err := CancelWorkflow(ctx, wf.ID); err != nil {
+			return 0, err
+		}
+	}
+	return len(pending), ClearAllObjectState(ctx, d)
+}
+
+// objectStateColumn reads one column of a stored state row.
+func objectStateColumn(t *testing.T, ctx Context, column, objectName, objectID, key string) string {
+	t.Helper()
+	sdb := ctx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	query := sdb.Dialect().RewriteQuery(fmt.Sprintf(
+		`SELECT %s FROM %sdurable_object_state WHERE object_name = $1 AND object_id = $2 AND key = $3`,
+		column, sdb.Dialect().SchemaPrefix(sdb.Schema())))
+	var value string
+	require.NoError(t, sdb.Pool().QueryRow(context.Background(), query, objectName, objectID, key).Scan(&value))
+	return value
+}
+
+// An object's state: its operations in a workflow, in a step and outside, each recorded as
+// one step in a workflow, replayed from its record, and its refusals.
+func TestDurableObjectState(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
+
+	RegisterDurableObject[testStore](dbosCtx, "Store", nil)
+	RegisterObjectWorkflow(dbosCtx, (*testStore).Write)
+	RegisterObjectWorkflow(dbosCtx, (*testStore).Wipe)
+	RegisterObjectWorkflow(dbosCtx, (*testStore).Bump)
+	RegisterObjectWorkflow(dbosCtx, (*testStore).WriteFromPortable, WithWorkflowPortable())
+	RegisterObjectWorkflow(dbosCtx, (*testStore).StolenStepWrite)
+	RegisterDurableObject[testDeletable](dbosCtx, "Deletable", nil)
+	RegisterObjectWorkflow(dbosCtx, (*testDeletable).Remember)
+	RegisterObjectWorkflow(dbosCtx, (*testDeletable).OnDelete)
+	queue, err := RegisterQueue(dbosCtx, "object-state-queue", WithQueueBasePollingInterval(10*time.Millisecond))
+	require.NoError(t, err)
+
+	ref := func(id string) *testStore {
+		object, err := Ref[testStore](dbosCtx, id)
+		require.NoError(t, err)
+		return object
+	}
+	err = SetObjectState(dbosCtx, ref("early"), "k", 1)
+	require.True(t, errors.Is(err, &Error{Code: ErrorCodeInitialization}), "state before Launch: got %v", err)
+	require.NoError(t, Launch(dbosCtx))
+
+	stepNames := func(workflowID string) []string {
+		steps, err := GetWorkflowSteps(dbosCtx, workflowID)
+		require.NoError(t, err)
+		names := make([]string, len(steps))
+		for i, step := range steps {
+			names[i] = step.StepName
+		}
+		return names
+	}
+	reexecute := func(workflowID string) any {
+		markWorkflowPending(t, dbosCtx, workflowID, "dead-executor")
+		handles, err := RecoverWorkflows[any](dbosCtx, []string{"dead-executor"})
+		require.NoError(t, err)
+		require.Len(t, handles, 1)
+		result, err := handles[0].GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		return result
+	}
+
+	t.Run("Operations", func(t *testing.T) {
+		store := ref("one")
+		writeID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, store.Write, "", WithWorkflowID(writeID), WithRunObject(store))
+		require.NoError(t, err)
+		written, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		// Read as any, a JSON value is its JSON text, and a portable one its generic value.
+		want := map[string]any{"a": "1", "p": map[string]any{"x": float64(1)}, "s": `"from-step"`}
+		assert.Equal(t, want, written, "the step's write is read back, the cleared and unset keys are left out")
+		assert.Equal(t, []string{
+			"DBOS.objectState.setMany", "DBOS.objectState.set", "DBOS.objectState.clear", "saveFromStep", "DBOS.objectState.getMany",
+		}, stepNames(writeID))
+
+		keys, err := ObjectStateKeys(dbosCtx, store)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a", "p", "s"}, keys)
+		typed, err := GetObjectStates[int](dbosCtx, store, []string{"a", "missing"})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"a": 1}, typed)
+		p, found, err := GetObjectState[map[string]int](dbosCtx, store, "p")
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, map[string]int{"x": 1}, p)
+		missing, found, err := GetObjectState[string](dbosCtx, store, "missing")
+		require.NoError(t, err)
+		assert.False(t, found)
+		assert.Empty(t, missing)
+		assert.Equal(t, PortableSerializerName, objectStateColumn(t, dbosCtx, "serialization", "Store", "one", "p"))
+		assert.Equal(t, "DBOS_JSON", objectStateColumn(t, dbosCtx, "serialization", "Store", "one", "a"))
+
+		// Outside a workflow, plain reads and writes; a stored nil is a value, not an unset key.
+		require.NoError(t, SetObjectState(dbosCtx, store, "outside", 3))
+		outside, found, err := GetObjectState[int](dbosCtx, store, "outside")
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, 3, outside)
+		require.NoError(t, SetObjectState[*int](dbosCtx, store, "nil", nil))
+		stored, found, err := GetObjectState[*int](dbosCtx, store, "nil")
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Nil(t, stored)
+		otherKeys, err := ObjectStateKeys(dbosCtx, ref("two"))
+		require.NoError(t, err)
+		assert.Empty(t, otherKeys, "each object has its own state")
+
+		wipeID := uuid.NewString()
+		wipe, err := RunWorkflow(dbosCtx, store.Wipe, "", WithWorkflowID(wipeID), WithRunObject(store))
+		require.NoError(t, err)
+		left, err := wipe.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Empty(t, left)
+		assert.Equal(t, []string{"DBOS.objectState.clearAll", "DBOS.objectState.keys"}, stepNames(wipeID))
+		after, err := GetObjectStates[int](dbosCtx, store, []string{"a", "outside"})
+		require.NoError(t, err)
+		assert.Empty(t, after)
+
+		// A replay returns the recorded read and repeats none of the writes.
+		assert.Equal(t, want, reexecute(writeID))
+		keys, err = ObjectStateKeys(dbosCtx, store)
+		require.NoError(t, err)
+		assert.Empty(t, keys, "a replay writes nothing")
+
+		// Keys sort by their bytes, whatever the database's collation or the order they were written in.
+		ordered := ref("ordered")
+		for _, key := range []string{"a", "_", "B"} {
+			require.NoError(t, SetObjectState(dbosCtx, ordered, key, 1))
+		}
+		keys, err = ObjectStateKeys(dbosCtx, ordered)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"B", "_", "a"}, keys)
+
+		// A portable workflow stores state in the context's format.
+		portable, err := RunWorkflow(dbosCtx, store.WriteFromPortable, "v", WithRunObject(store))
+		require.NoError(t, err)
+		_, err = portable.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, "DBOS_JSON", objectStateColumn(t, dbosCtx, "serialization", "Store", "one", "fromPortable"))
+	})
+
+	t.Run("Replay", func(t *testing.T) {
+		store := ref("replayed")
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, store.Bump, "", WithWorkflowID(workflowID), WithRunObject(store))
+		require.NoError(t, err)
+		result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, 1, result)
+		assert.Equal(t, []string{"DBOS.objectState.get", "DBOS.objectState.set"}, stepNames(workflowID))
+
+		require.NoError(t, SetObjectState(dbosCtx, store, "n", 100))
+		assert.Equal(t, float64(1), reexecute(workflowID), "a replay returns the recorded read")
+		n, _, err := GetObjectState[int](dbosCtx, store, "n")
+		require.NoError(t, err)
+		assert.Equal(t, 100, n, "a replay skips the recorded write")
+	})
+
+	t.Run("DeletePattern", func(t *testing.T) {
+		d, err := Ref[testDeletable](dbosCtx, "d")
+		require.NoError(t, err)
+		remembered, err := RunWorkflow(dbosCtx, d.Remember, "kept until deleted", WithRunObject(d))
+		require.NoError(t, err)
+		_, err = remembered.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		later, err := RunWorkflow(dbosCtx, d.Remember, "too late", WithQueue(queue), WithDelay(time.Hour), WithRunObject(d))
+		require.NoError(t, err)
+
+		deleted, err := RunWorkflow(dbosCtx, d.OnDelete, "", WithRunObject(d))
+		require.NoError(t, err)
+		cancelled, err := deleted.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, 1, cancelled)
+		keys, err := ObjectStateKeys(dbosCtx, d)
+		require.NoError(t, err)
+		assert.Empty(t, keys)
+		status, err := later.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, WorkflowStatusCancelled, status.Status)
+	})
+
+	t.Run("StepWriteChecksOwner", func(t *testing.T) {
+		// A step's write commits only while its workflow is owned by the step's execution.
+		sdb := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+		store := ref("owned")
+		var newOwner string
+		stealWorkflow = func(workflowID string) { newOwner = setWorkflowOwner(t, sdb, workflowID) }
+		handle, err := RunWorkflow(dbosCtx, store.StolenStepWrite, "stolen", WithRunObject(store))
+		require.NoError(t, err)
+		require.ErrorIs(t, <-stolenStepWriteErrs, ErrConflictingWorkflowID)
+		_, found, err := GetObjectState[int](dbosCtx, store, "stolen")
+		require.NoError(t, err)
+		assert.False(t, found, "a write that fails the owner check commits nothing")
+
+		// The new owner records the outcome.
+		recorded, err := sdb.UpdateWorkflowOutcome(context.Background(), sysdb.UpdateWorkflowOutcomeDBInput{
+			WorkflowID: handle.GetWorkflowID(), Status: WorkflowStatusSuccess, OwnerXID: newOwner,
+		})
+		require.NoError(t, err)
+		require.True(t, recorded)
+		_, err = handle.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+	})
+
+	t.Run("WriteRetriesDeadlock", func(t *testing.T) {
+		skipIfSqlite(t, "SQLite takes no row locks")
+		skipIfCockroach(t, "the lock cycle below is Postgres's deadlock detection")
+		ctx := context.Background()
+		sdb := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+		store := ref("deadlocked")
+		require.NoError(t, SetObjectStates(dbosCtx, store, map[string]int{"a": 0, "z": 0}))
+		lock := func(tx Tx, key string) error {
+			_, err := tx.Exec(ctx, sdb.RenderSQL(`UPDATE %sdurable_object_state SET updated_at = updated_at
+				WHERE object_name = 'Store' AND object_id = 'deadlocked' AND key = $1`, sdb.Dialect().SchemaPrefix(sdb.Schema())), key)
+			return err
+		}
+
+		// One lock cycle: the partner locks z; the write locks a, then waits for z; the partner asks for a.
+		// Postgres checks the write once, a second after its wait began, and aborts it if the cycle is
+		// closed by then; else it aborts the partner. Reports whether it aborted the write.
+		cycle := func(value int) bool {
+			partner, err := sdb.Pool().BeginTx(ctx, TxOptions{})
+			require.NoError(t, err)
+			defer partner.Rollback(ctx)
+			var superuser string
+			require.NoError(t, partner.QueryRow(ctx, `SELECT current_setting('is_superuser')`).Scan(&superuser))
+			if superuser == "on" {
+				// The partner checks for the cycle long after the write does.
+				_, err = partner.Exec(ctx, `SET LOCAL deadlock_timeout = '5s'`)
+				require.NoError(t, err)
+			}
+			require.NoError(t, lock(partner, "z"))
+			written := make(chan error, 1)
+			go func() { written <- SetObjectStates(dbosCtx, store, map[string]int{"a": value, "z": value}) }()
+			require.Eventually(t, func() bool {
+				var waiting int
+				err := sdb.Pool().QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+					WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO%durable_object_state%'`).Scan(&waiting)
+				return err == nil && waiting == 1
+			}, 10*time.Second, 5*time.Millisecond, "the write never waited for z")
+
+			err = lock(partner, "a")
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.DeadlockDetected {
+				// Closed too late: the partner is the victim, and the write goes through.
+				require.NoError(t, partner.Rollback(ctx))
+				require.NoError(t, <-written)
+				return false
+			}
+			require.NoError(t, err)
+			require.NoError(t, partner.Commit(ctx))
+			require.NoError(t, <-written, "a write that loses a deadlock runs again")
+			return true
+		}
+		value := 1
+		for ; !cycle(value); value++ {
+			require.Less(t, value, 5, "the write was never the deadlock's victim")
+		}
+		values, err := GetObjectStates[int](dbosCtx, store, []string{"a", "z"})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"a": value, "z": value}, values)
+	})
+
+	t.Run("Refusals", func(t *testing.T) {
+		store := ref("refused")
+		for _, refused := range []struct {
+			name string
+			run  func() error
+			msg  string
+		}{
+			{"an empty key read", func() error { _, _, err := GetObjectState[int](dbosCtx, store, ""); return err }, "a durable object state key must be a non-empty string"},
+			{"an empty key in a read of several", func() error { _, err := GetObjectStates[int](dbosCtx, store, []string{"a", ""}); return err }, "a durable object state key must be a non-empty string"},
+			{"an empty key write", func() error { return SetObjectState(dbosCtx, store, "", 1) }, "a durable object state key must be a non-empty string"},
+			{"an empty key in a write of several", func() error { return SetObjectStates(dbosCtx, store, map[string]int{"": 1}) }, "a durable object state key must be a non-empty string"},
+			{"an empty key clear", func() error { return ClearObjectState(dbosCtx, store, "") }, "a durable object state key must be a non-empty string"},
+			{"an object built by hand", func() error { return SetObjectState(dbosCtx, &testStore{}, "k", 1) }, "has no durable object name or ID: get it with Ref"},
+			{"a nil object", func() error { return ClearAllObjectState(dbosCtx, (*testStore)(nil)) }, "the durable object is nil"},
+			{"a value that is not an object", func() error { _, _, err := dbosCtx.GetObjectState(dbosCtx, "Store", "k"); return err }, "string is not a durable object"},
+		} {
+			err := refused.run()
+			require.ErrorIs(t, err, ErrInvalidOption, refused.name)
+			assert.Contains(t, err.Error(), refused.msg, refused.name)
+		}
+		keys, err := ObjectStateKeys(dbosCtx, store)
+		require.NoError(t, err)
+		assert.Empty(t, keys, "a refused write writes nothing")
+	})
+
+	require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up")
 }

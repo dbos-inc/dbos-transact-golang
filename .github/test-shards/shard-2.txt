@@ -23,6 +23,7 @@ TestDelayedExecution
 TestDeleteWorkflow
 TestDeleteWorkflows
 TestDurableObjectRegistration
+TestDurableObjectState
 TestDurableObjectWorkflows
 TestDurableObjectsRefusedWhenSharded
 TestEnqueueWithinWorkflowRecordsParentChild
