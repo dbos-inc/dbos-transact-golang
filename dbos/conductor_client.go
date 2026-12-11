@@ -167,7 +167,7 @@ func (c *dbosContext) enqueueThroughConductor(queueName, workflowName string, in
 	case params.Priority > uint(math.MaxInt):
 		return nil, models.NewInvalidOptionError(fmt.Sprintf("priority %d exceeds maximum allowed value %d", params.Priority, math.MaxInt))
 	}
-	if err := validateEnqueueObject(params); err != nil {
+	if err := validateEnqueueObject("WithEnqueueObject", params.Object, params.ClassName != "" || params.ConfigName != nil); err != nil {
 		return nil, err
 	}
 	var shardKey string
