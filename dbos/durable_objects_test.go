@@ -388,8 +388,11 @@ func TestDurableObjectWorkflows(t *testing.T) {
 		handles["by-name"] = byName
 		debouncer, err := NewDebouncer(dbosCtx, (&testPortableBox{}).Put, WithDebouncerQueue(queue.GetName()))
 		require.NoError(t, err)
+		pending, err := debouncer.Debounce(dbosCtx, "k", time.Hour, 0, WithRunObject(box("debounced")))
+		require.NoError(t, err)
 		debounced, err := debouncer.Debounce(dbosCtx, "k", 100*time.Millisecond, 4, WithRunObject(box("debounced")))
 		require.NoError(t, err)
+		require.Equal(t, pending.GetWorkflowID(), debounced.GetWorkflowID(), "the second debounce bounces the first")
 		handles["debounced"] = debounced
 		// A debounce by name, through a DebouncerClient on the application's context.
 		byNameDebouncer := NewDebouncerClient[int, int](funcName((*testPortableBox).Put), dbosCtx, WithDebouncerQueue(queue.GetName()))
@@ -398,6 +401,12 @@ func TestDurableObjectWorkflows(t *testing.T) {
 		handles["debounced-by-name"] = debouncedByName
 		ownName, err := Enqueue[int](dbosCtx, queue.GetName(), funcName((*testPortableBox).PutPortable), 5, WithEnqueueObject("PortableBox", "own-by-name"))
 		require.NoError(t, err)
+		ownDebouncer := NewDebouncerClient[int, int](funcName((*testPortableBox).PutPortable), dbosCtx, WithDebouncerQueue(queue.GetName()))
+		ownPending, err := ownDebouncer.Debounce("k", time.Hour, 0, WithDebounceObject("PortableBox", "own-debounced"))
+		require.NoError(t, err)
+		ownBounced, err := ownDebouncer.Debounce("k", 100*time.Millisecond, 7, WithDebounceObject("PortableBox", "own-debounced"))
+		require.NoError(t, err)
+		require.Equal(t, ownPending.GetWorkflowID(), ownBounced.GetWorkflowID(), "the second debounce by name bounces the first")
 		native := nativeEncoder(dbosCtx.(*dbosContext)).Name()
 		want := map[string]int{"direct": 1, "queued": 2, "by-name": 3, "debounced": 4, "debounced-by-name": 6}
 		// A start by name takes the method's own registration, not its object type's.
@@ -422,6 +431,12 @@ func TestDurableObjectWorkflows(t *testing.T) {
 		status, err := ownName.GetStatus()
 		require.NoError(t, err)
 		assert.Equal(t, PortableSerializerName, status.Serialization, "an enqueue by name of a method registered portable")
+		result, err = ownBounced.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, 7, result)
+		status, err = ownBounced.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, PortableSerializerName, status.Serialization, "a bounce by name of a method registered portable")
 
 		// A scheduled run takes the method's own registration, not its object type's.
 		for _, scheduled := range []struct {
