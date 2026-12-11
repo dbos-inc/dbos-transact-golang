@@ -2424,7 +2424,9 @@ func WithEnqueueConfigName(configName string) EnqueueOption {
 
 // WithEnqueueObject runs the enqueued workflow method on the durable object of type
 // objectName and ID objectID. Both must be non-empty, and it cannot be combined with
-// WithEnqueueClassName or WithEnqueueConfigName.
+// WithEnqueueClassName or WithEnqueueConfigName. Where the application enqueues for
+// itself, Enqueue refuses it when objectName is a type registered there without a
+// method of that workflow name.
 func WithEnqueueObject(objectName, objectID string) EnqueueOption {
 	return func(opts *models.EnqueueOptions) {
 		opts.Object = &models.EnqueueObject{Name: objectName, ID: objectID}
@@ -2599,6 +2601,15 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 
 	if err := validateEnqueueObject(params); err != nil {
 		return nil, err
+	}
+	if params.ApplicationName == "" || params.ApplicationName == c.ownerAppName() {
+		var configName string
+		if params.ConfigName != nil {
+			configName = *params.ConfigName
+		}
+		if err := c.checkObjectMethod("WithEnqueueObject", params.WorkflowName, configName, params.Object); err != nil {
+			return nil, err
+		}
 	}
 
 	// Within a workflow, the enqueue is checkpointed as a step; it cannot run inside a step
@@ -2918,9 +2929,14 @@ func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status 
 //   - WithEnqueueQueuePartitionKey: Queue partition key for partitioned queues
 //   - WithEnqueueClassName: Class/namespace name for cross-language dispatch
 //   - WithEnqueueConfigName: Config/instance name for configured-instance workflows
-//   - WithEnqueueObject: Durable object name and ID to run the workflow method on
+//   - WithEnqueueObject: Durable object name and ID to run the workflow method on (required for a durable object's method)
 //   - WithEnqueueAuthenticatedUser, WithEnqueueAssumedRole, WithEnqueueAuthenticatedRoles: Auth metadata recorded on the workflow
 //   - WithEnqueueAttributes: Custom key-value attributes recorded on the workflow
+//
+// On an application's Context, for its own application, Enqueue refuses a name registered
+// there only as a durable object's method without WithEnqueueObject, and an object whose
+// type is registered there without a method of that name. A Client has no registry and
+// checks neither.
 //
 // Returns a typed workflow handle that can be used to check status and retrieve results.
 // The handle uses polling to check workflow completion since the execution is asynchronous.
