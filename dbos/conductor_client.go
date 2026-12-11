@@ -83,6 +83,7 @@ func newConductorClient(ctx context.Context, config ClientConfig) (Client, error
 		workflowsWg:             &sync.WaitGroup{},
 		workflowRegistry:        &sync.Map{},
 		workflowCustomNametoFQN: &sync.Map{},
+		durableObjects:          newDurableObjectRegistry(),
 		activeExecutions:        &sync.Map{},
 		dataSources:             &dataSourceRegistry{},
 		config: &Config{

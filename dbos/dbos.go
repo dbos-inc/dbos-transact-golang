@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime/debug"
 	"slices"
@@ -318,6 +319,9 @@ type Context interface {
 	GetAuthenticatedUser() (string, error)                                                                  // Get the authenticated user of the current workflow, empty if none (only available within workflows)
 	GetShardKey() (string, error)                                                                           // Get the shard key of the current workflow, empty if unsharded (only available within workflows)
 
+	// Durable objects
+	Ref(_ Context, objectType reflect.Type, objectID string) (any, error) // Build the object with an ID of a registered durable object type, given as its pointer type; call dbos.Ref[T] instead
+
 	// Workflow management
 	RecoverWorkflows(_ Context, executorIDs []string) ([]WorkflowHandle[any], error) // Re-enqueue the given executors' PENDING workflows, on every application version, and return their handles (not available within workflows)
 
@@ -392,6 +396,8 @@ type dbosContext struct {
 	workflowRegistry        *sync.Map // map[string]WorkflowRegistryEntry
 	workflowCustomNametoFQN *sync.Map // Maps fully qualified workflow names to custom names. Usefor when client enqueues a workflow by name because registry is indexed by FQN.
 
+	durableObjects *durableObjectRegistry // Durable object types and their workflow methods
+
 	// Executions running on this context (key = executionKey, value = activeWorkflowEntry)
 	activeExecutions *sync.Map
 
@@ -458,6 +464,7 @@ func SetAlertHandler(ctx Context, handler AlertHandler) {
 func (c *dbosContext) ClearRegistries() {
 	c.workflowRegistry.Clear()
 	c.workflowCustomNametoFQN.Clear()
+	c.durableObjects.clear()
 	c.alertHandler = nil
 }
 
@@ -490,6 +497,7 @@ func (c *dbosContext) clone(ctx context.Context) *dbosContext {
 		workflowsWg:             c.workflowsWg,
 		workflowRegistry:        c.workflowRegistry,
 		workflowCustomNametoFQN: c.workflowCustomNametoFQN,
+		durableObjects:          c.durableObjects,
 		activeExecutions:        c.activeExecutions,
 		applicationVersion:      c.applicationVersion,
 		executorID:              c.executorID,
@@ -702,6 +710,7 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		kafkaRegistration:       &kafkaRegistration{},
 		workflowRegistry:        &sync.Map{},
 		workflowCustomNametoFQN: &sync.Map{},
+		durableObjects:          newDurableObjectRegistry(),
 		activeExecutions:        &sync.Map{},
 		dataSources:             &dataSourceRegistry{},
 	}
