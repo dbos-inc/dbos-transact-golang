@@ -7538,6 +7538,22 @@ func (s *SysDB) scheduleShardKey(scheduleName, key string) error {
 	return nil
 }
 
+// checkSchedulePartition refuses a schedule onto a partitioned queue without a partition key.
+func (s *SysDB) checkSchedulePartition(ctx context.Context, q Querier, scheduleName, queueName, key string) error {
+	if key != "" || queueName == "" {
+		return nil
+	}
+	queue, err := s.getQueueRow(ctx, q, queueName)
+	if err != nil {
+		return err
+	}
+	if queue != nil && queue.IsPartitioned() {
+		return models.NewInvalidOptionError(fmt.Sprintf(
+			"Schedule '%s' runs on partitioned queue '%s', so it needs a queue partition key", scheduleName, queueName))
+	}
+	return nil
+}
+
 // scheduleKeyColumns are the extra insert columns and values of a schedule row when
 // sharded: its global key, and its workflows' key, binding both after args.
 func (s *SysDB) scheduleKeyColumns(workflowKey string, args *[]any) (columns, values string) {
@@ -7555,6 +7571,9 @@ func (s *SysDB) UpsertSchedule(ctx context.Context, input UpsertScheduleDBInput)
 	do := func(tx Tx) error {
 		owner, err := s.scheduleOwner(ctx, tx, input.ScheduleName, input.ApplicationName)
 		if err != nil {
+			return err
+		}
+		if err := s.checkSchedulePartition(ctx, tx, input.ScheduleName, input.QueueName, input.QueuePartitionKey); err != nil {
 			return err
 		}
 
@@ -7661,6 +7680,9 @@ func (s *SysDB) CreateSchedule(ctx context.Context, input CreateScheduleDBInput)
 	do := func(q Querier) error {
 		owner, err := s.scheduleOwner(ctx, q, input.ScheduleName, input.ApplicationName)
 		if err != nil {
+			return err
+		}
+		if err := s.checkSchedulePartition(ctx, q, input.ScheduleName, input.QueueName, input.QueuePartitionKey); err != nil {
 			return err
 		}
 

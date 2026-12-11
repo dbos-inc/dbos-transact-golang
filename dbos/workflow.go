@@ -7681,6 +7681,9 @@ func (c *dbosContext) resolveScheduleWorkflowName(spec ScheduleSpec) (string, er
 	if err := validateEnqueueObject(option, object, spec.WorkflowClassName != ""); err != nil {
 		return "", err
 	}
+	if spec.QueuePartitionKey != "" && spec.QueueName == "" {
+		return "", models.NewInvalidOptionError("ScheduleSpec.QueuePartitionKey requires a ScheduleSpec.QueueName")
+	}
 	if spec.Workflow == nil {
 		if spec.WorkflowName == "" {
 			return "", models.NewInvalidOptionError("one of workflow_name or workflow is required")
