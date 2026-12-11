@@ -7478,13 +7478,16 @@ func (s *SysDB) scheduleOwner(ctx context.Context, q Querier, scheduleName strin
 }
 
 // scheduleShardKey validates the shard key a schedule's workflows run under: required
-// when sharded, refused when not.
-func (s *SysDB) scheduleShardKey(scheduleName, key string) error {
+// when sharded, refused when not. A sharded database refuses a schedule on a durable object.
+func (s *SysDB) scheduleShardKey(scheduleName, key, objectName string) error {
 	if !s.sharded {
 		if key != "" {
 			return models.NewInvalidOptionError("Scheduling under a shard key requires a sharded system database")
 		}
 		return nil
+	}
+	if objectName != "" {
+		return unsupportedWhenSharded("A schedule on a durable object")
 	}
 	if key == "" {
 		return models.NewInvalidOptionError(fmt.Sprintf(
@@ -7520,7 +7523,7 @@ func (s *SysDB) scheduleKeyColumns(workflowKey string, args *[]any) (columns, va
 }
 
 func (s *SysDB) UpsertSchedule(ctx context.Context, input UpsertScheduleDBInput) error {
-	if err := s.scheduleShardKey(input.ScheduleName, input.ShardKey); err != nil {
+	if err := s.scheduleShardKey(input.ScheduleName, input.ShardKey, input.ObjectName); err != nil {
 		return err
 	}
 	do := func(tx Tx) error {
@@ -7629,7 +7632,7 @@ type CreateScheduleDBInput struct {
 }
 
 func (s *SysDB) CreateSchedule(ctx context.Context, input CreateScheduleDBInput) error {
-	if err := s.scheduleShardKey(input.ScheduleName, input.ShardKey); err != nil {
+	if err := s.scheduleShardKey(input.ScheduleName, input.ShardKey, input.ObjectName); err != nil {
 		return err
 	}
 	do := func(q Querier) error {
