@@ -8076,7 +8076,7 @@ func TestWorkflowExecutionMismatch(t *testing.T) {
 		require.Equal(t, "slack: first", result, "expected the existing workflow's result")
 	})
 
-	// A stored empty class name or config name counts as unset.
+	// A stored empty class name, config name or object counts as unset.
 	t.Run("EmptyMatchesUnset", func(t *testing.T) {
 		workflowID := uuid.NewString()
 		handle, err := RunWorkflow(dbosCtx, conflictWorkflowA, "test-input", WithWorkflowID(workflowID))
@@ -8090,9 +8090,9 @@ func TestWorkflowExecutionMismatch(t *testing.T) {
 			WithEnqueueWorkflowID(workflowID), WithEnqueueConfigName(""))
 		require.NoError(t, err, "an empty config name must match an unset one")
 
-		rawExec(t, dbosCtx, `UPDATE %sworkflow_status SET class_name = '', config_name = '' WHERE workflow_uuid = $1`, workflowID)
+		rawExec(t, dbosCtx, `UPDATE %sworkflow_status SET class_name = '', config_name = '', object_name = '', object_id = '' WHERE workflow_uuid = $1`, workflowID)
 		_, err = RunWorkflow(dbosCtx, conflictWorkflowA, "test-input", WithWorkflowID(workflowID))
-		require.NoError(t, err, "an unset config name must match an empty one")
+		require.NoError(t, err, "an unset config name and object must match empty ones")
 		_, err = Enqueue[string](dbosCtx, queue.GetName(), status.Name, "test-input",
 			WithEnqueueWorkflowID(workflowID), WithEnqueueClassName("OtherClass"))
 		require.NoError(t, err, "a row with an empty class name must match any class name")
@@ -8109,6 +8109,54 @@ func TestWorkflowExecutionMismatch(t *testing.T) {
 		_, err = RunWorkflow(dbosCtx, email.Send, "hi", WithWorkflowID(workflowID), WithRunInstance(email))
 		require.ErrorIs(t, err, ErrUnexpectedWorkflow)
 		require.Contains(t, err.Error(), "Workflow already exists with a different config name: slack, but the provided config name is: email")
+	})
+
+	t.Run("ObjectConflict", func(t *testing.T) {
+		// Nothing serves this queue: the row stays ENQUEUED.
+		const objectQueue = "execution-mismatch-object-queue"
+		workflowID := uuid.NewString()
+		enqueue := func(opts ...EnqueueOption) error {
+			_, err := Enqueue[string](dbosCtx, objectQueue, "Agent.onMessage", "x", append(opts, WithEnqueueWorkflowID(workflowID))...)
+			return err
+		}
+		require.NoError(t, enqueue(WithEnqueueObject("Agent", "first")))
+		require.NoError(t, enqueue(WithEnqueueObject("Agent", "first")), "the same object returns the existing workflow")
+
+		// Without its recorded inputs, the row would keep any inputs a rejected start wrote.
+		rawExec(t, dbosCtx, `DELETE FROM %sworkflow_input WHERE workflow_uuid = $1`, workflowID)
+		for _, start := range []struct {
+			opts     []EnqueueOption
+			provided string
+		}{
+			{[]EnqueueOption{WithEnqueueObject("Agent", "second")}, "Agent/second"},
+			{[]EnqueueOption{WithEnqueueObject("Other", "first")}, "Other/first"},
+			{nil, "/"},
+		} {
+			tx, err := dbosCtx.(*dbosContext).systemDB.Pool().BeginTx(dbosCtx, TxOptions{})
+			require.NoError(t, err)
+			defer tx.Rollback(dbosCtx)
+			err = enqueue(append(start.opts, WithEnqueueTransaction(tx))...)
+			require.ErrorIs(t, err, ErrUnexpectedWorkflow)
+			require.Contains(t, err.Error(), "Workflow already exists on a different durable object: Agent/first, but the provided object is: "+start.provided)
+			// Commit anyway, as a caller that owns the transaction may.
+			require.NoError(t, tx.Commit(dbosCtx))
+			require.Nil(t, rawQueryString(t, dbosCtx, `SELECT MAX(inputs) FROM %sworkflow_input WHERE workflow_uuid = $1`, workflowID),
+				"a rejected start must write no inputs")
+		}
+		require.NoError(t, CancelWorkflow(dbosCtx, workflowID))
+
+		// A workflow on no object conflicts with a start on one.
+		plainID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, conflictWorkflowA, "test-input", WithWorkflowID(plainID))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		_, err = Enqueue[string](dbosCtx, queue.GetName(), status.Name, "test-input",
+			WithEnqueueWorkflowID(plainID), WithEnqueueObject("Agent", "first"))
+		require.ErrorIs(t, err, ErrUnexpectedWorkflow)
+		require.Contains(t, err.Error(), "Workflow already exists on a different durable object: /, but the provided object is: Agent/first")
 	})
 
 	t.Run("RejectedStartWritesNoInputs", func(t *testing.T) {
