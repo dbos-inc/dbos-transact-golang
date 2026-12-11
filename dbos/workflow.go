@@ -7722,6 +7722,9 @@ func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
 		QueueName:         spec.QueueName,
 		ApplicationName:   c.requestedOwner(spec.ApplicationName),
 		ShardKey:          spec.ShardKey,
+		ObjectName:        spec.ObjectName,
+		ObjectID:          spec.ObjectID,
+		QueuePartitionKey: spec.QueuePartitionKey,
 	}
 
 	if state, inWorkflow := c.Value(workflowStateKey).(*workflowState); inWorkflow && state != nil {
@@ -7833,6 +7836,9 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 				QueueName:         queueName,
 				ApplicationName:   c.requestedOwner(spec.ApplicationName),
 				ShardKey:          spec.ShardKey,
+				ObjectName:        spec.ObjectName,
+				ObjectID:          spec.ObjectID,
+				QueuePartitionKey: spec.QueuePartitionKey,
 				Tx:                tx,
 			}); err != nil {
 				return fmt.Errorf("failed to upsert schedule: %w", err)

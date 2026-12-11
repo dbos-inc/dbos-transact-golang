@@ -7467,6 +7467,9 @@ type UpsertScheduleDBInput struct {
 	QueueName         string
 	ApplicationName   *string
 	ShardKey          string
+	ObjectName        string // The durable object type the scheduled method runs on
+	ObjectID          string
+	QueuePartitionKey string
 	Tx                Tx // optional: run inside an existing transaction
 }
 
@@ -7532,6 +7535,9 @@ func (s *SysDB) UpsertSchedule(ctx context.Context, input UpsertScheduleDBInput)
 			input.CronTimezone,
 			queueNameVal,
 			owner,
+			nonEmpty(input.ObjectName),
+			nonEmpty(input.ObjectID),
+			nonEmpty(input.QueuePartitionKey),
 		}
 		keyColumns, keyValues := s.scheduleKeyColumns(input.ShardKey, &args)
 		keyUpdate := ""
@@ -7543,8 +7549,9 @@ func (s *SysDB) UpsertSchedule(ctx context.Context, input UpsertScheduleDBInput)
 		query := s.RenderSQL(`
 			INSERT INTO %sworkflow_schedules (
 				schedule_id, schedule_name, workflow_name, workflow_class_name,
-				schedule, context, status, automatic_backfill, cron_timezone, queue_name, application_name`+keyColumns+`
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11`+keyValues+`)
+				schedule, context, status, automatic_backfill, cron_timezone, queue_name, application_name,
+				object_name, object_id, queue_partition_key`+keyColumns+`
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14`+keyValues+`)
 			ON CONFLICT (`+s.keyedColumns("schedule_name")+`) DO UPDATE SET`+keyUpdate+`
 				workflow_name = EXCLUDED.workflow_name,
 				workflow_class_name = EXCLUDED.workflow_class_name,
@@ -7553,6 +7560,9 @@ func (s *SysDB) UpsertSchedule(ctx context.Context, input UpsertScheduleDBInput)
 				cron_timezone = EXCLUDED.cron_timezone,
 				queue_name = EXCLUDED.queue_name,
 				automatic_backfill = EXCLUDED.automatic_backfill,
+				object_name = EXCLUDED.object_name,
+				object_id = EXCLUDED.object_id,
+				queue_partition_key = EXCLUDED.queue_partition_key,
 				application_name = COALESCE(workflow_schedules.application_name, EXCLUDED.application_name)
 		`, s.dialect.SchemaPrefix(s.schema))
 
@@ -7593,6 +7603,9 @@ type CreateScheduleDBInput struct {
 	QueueName         string
 	ApplicationName   *string
 	ShardKey          string
+	ObjectName        string // The durable object type the scheduled method runs on
+	ObjectID          string
+	QueuePartitionKey string
 	Tx                Tx // optional: run inside an existing transaction
 }
 
@@ -7628,13 +7641,17 @@ func (s *SysDB) CreateSchedule(ctx context.Context, input CreateScheduleDBInput)
 			input.CronTimezone,
 			queueNameVal,
 			owner,
+			nonEmpty(input.ObjectName),
+			nonEmpty(input.ObjectID),
+			nonEmpty(input.QueuePartitionKey),
 		}
 		keyColumns, keyValues := s.scheduleKeyColumns(input.ShardKey, &args)
 		query := s.RenderSQL(`
 			INSERT INTO %sworkflow_schedules (
 				schedule_id, schedule_name, workflow_name, workflow_class_name,
-				schedule, context, status, automatic_backfill, cron_timezone, queue_name, application_name`+keyColumns+`
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11`+keyValues+`)
+				schedule, context, status, automatic_backfill, cron_timezone, queue_name, application_name,
+				object_name, object_id, queue_partition_key`+keyColumns+`
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14`+keyValues+`)
 		`, s.dialect.SchemaPrefix(s.schema))
 
 		if _, err := q.Exec(ctx, query, args...); err != nil {
@@ -7666,7 +7683,7 @@ func (s *SysDB) selectSchedulesSQL() string {
 	return s.RenderSQL(`
 		SELECT schedule_id, schedule_name, workflow_name, workflow_class_name,
 		       schedule, status, context, last_fired_at, automatic_backfill,
-		       cron_timezone, queue_name, application_name`+keyColumn+`
+		       cron_timezone, queue_name, application_name, object_name, object_id, queue_partition_key`+keyColumn+`
 		FROM %sworkflow_schedules
 	`, s.dialect.SchemaPrefix(s.schema))
 }
@@ -7786,6 +7803,7 @@ func (s *SysDB) scanSchedules(rows Rows) ([]models.WorkflowSchedule, error) {
 		var queueName *string
 		var workflowClassName *string
 		var applicationName *string
+		var objectName, objectID, queuePartitionKey *string
 		var workflowShardKey *string
 		err := rows.Scan(
 			&schedule.ScheduleID,
@@ -7800,12 +7818,18 @@ func (s *SysDB) scanSchedules(rows Rows) ([]models.WorkflowSchedule, error) {
 			&schedule.CronTimezone,
 			&queueName,
 			&applicationName,
+			&objectName,
+			&objectID,
+			&queuePartitionKey,
 			&workflowShardKey,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan schedule: %w", err)
 		}
 		schedule.ShardKey = derefStr(workflowShardKey)
+		schedule.ObjectName = derefStr(objectName)
+		schedule.ObjectID = derefStr(objectID)
+		schedule.QueuePartitionKey = derefStr(queuePartitionKey)
 		if queueName != nil {
 			schedule.QueueName = *queueName
 		} else {

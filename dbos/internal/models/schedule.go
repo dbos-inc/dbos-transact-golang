@@ -28,6 +28,9 @@ type WorkflowSchedule struct {
 	QueueName         string          `json:"queue_name,omitempty"`
 	ApplicationName   string          `json:"application_name,omitempty"`
 	ShardKey          string          `json:"shard_key,omitempty"`
+	ObjectName        string          `json:"object_name,omitempty"`         // The durable object type the scheduled method runs on
+	ObjectID          string          `json:"object_id,omitempty"`           // The ID of the durable object the scheduled method runs on
+	QueuePartitionKey string          `json:"queue_partition_key,omitempty"` // The queue partition the schedule's runs are enqueued under
 }
 
 // ScheduledWorkflowInput's docs live on its public alias in dbos/aliases.go.
