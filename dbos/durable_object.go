@@ -237,7 +237,7 @@ type durableObjectRegistrationOptions struct {
 type DurableObjectRegistrationOption func(*durableObjectRegistrationOptions)
 
 // WithDurableObjectPortable registers the durable object type in the cross-language
-// portable JSON format: its workflow methods, and its state writes.
+// portable JSON format: its methods' starts by RunWorkflow and Debouncer, and its state writes.
 func WithDurableObjectPortable() DurableObjectRegistrationOption {
 	return func(p *durableObjectRegistrationOptions) {
 		p.portable = true
@@ -248,8 +248,8 @@ func WithDurableObjectPortable() DurableObjectRegistrationOption {
 // T embeds DurableObject. Ref builds each object of T and then calls init, which may be
 // nil, to set its dependencies; an error from init is Ref's error. Register the type's
 // workflow methods with RegisterObjectWorkflow after it. With WithDurableObjectPortable,
-// every method registered on the type is portable, as WithWorkflowPortable makes one, and
-// a state write of its objects is stored in portable JSON. Panics if name is empty or taken,
+// RunWorkflow and a Debouncer start the type's methods in portable JSON, and a state write
+// of its objects is stored in it. Panics if name is empty or taken,
 // if T is already registered, is generic, embeds *DurableObject in place of DurableObject,
 // or is a ConfiguredInstance, or after Launch. Launch refuses a registered durable object type on
 // a sharded system database.
@@ -355,7 +355,7 @@ func RegisterObjectWorkflow[T any, P any, R any](ctx Context, fn func(*T, Contex
 		MaxRetries:  registrationParams.maxRetries,
 		Name:        registrationParams.name,
 		autoUpgrade: registrationParams.autoUpgrade,
-		portable:    registrationParams.portable || objectType.portable,
+		portable:    registrationParams.portable,
 		object:      objectType,
 		bindObject: func(object durableObjectRef) (typeErasedWorkflowFunc, WorkflowFunc) {
 			receiver := any(object).(*T)

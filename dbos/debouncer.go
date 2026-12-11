@@ -275,7 +275,7 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 	if object != nil {
 		objectName = object.Name
 	}
-	isPortable := options.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, params.configName, objectName)
+	isPortable := options.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, params.configName, objectName, true)
 	encodedInput, serialization, err := encodeWorkflowInput(c, input, isPortable)
 	if err != nil {
 		return nil, err
