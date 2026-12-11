@@ -241,6 +241,12 @@ func (s *SysDB) unseenBatchKeys(keys []batchCursorKey) []batchCursorKey {
 // readClockAndSeeds reads the database's time in milliseconds and, in the same statement, the
 // highest created_at among each unseen key's ENQUEUED and PENDING rows.
 func (s *SysDB) readClockAndSeeds(ctx context.Context, unseen []batchCursorKey) (int64, map[batchCursorKey]int64, error) {
+	// Sharded, the statement names the scope's shard key, so the router sends it to that key's shard.
+	shardKey, err := s.scopeKey(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	prefix := s.dialect.SchemaPrefix(s.schema)
 	query := "SELECT 0, NULL, NULL, " + s.dialect.NowMsSQL()
 	var args []any
 	if len(unseen) > 0 {
@@ -258,10 +264,14 @@ func (s *SysDB) readClockAndSeeds(ctx context.Context, unseen []batchCursorKey) 
 		// One arm per status, so the partition dequeue index can seek on the partition key.
 		arm := func(status string) string {
 			return fmt.Sprintf(`SELECT 1, queue_name, queue_partition_key, MAX(created_at) FROM %sworkflow_status
-				WHERE queue_name IN (%s) AND queue_partition_key IN (%s) AND status = %s
-				GROUP BY queue_name, queue_partition_key`, s.dialect.SchemaPrefix(s.schema), queues, partitionKeys, status)
+				WHERE queue_name IN (%s) AND queue_partition_key IN (%s) AND status = %s%s
+				GROUP BY queue_name, queue_partition_key`, prefix, queues, partitionKeys, status, andKey(shardKey, &args))
 		}
 		query += " UNION ALL " + arm("$1") + " UNION ALL " + arm("$2")
+	} else if shardKey != "" {
+		// The clock names no table: an arm that matches no row carries the key.
+		args = append(args, shardKey)
+		query += " UNION ALL SELECT 1, NULL, NULL, NULL FROM " + prefix + "workflow_status WHERE shard_key = $1 AND FALSE"
 	}
 	// The text varies with the number of keys, so it is neither prepared nor cached.
 	if s.dialect.Name() != DialectSQLite {

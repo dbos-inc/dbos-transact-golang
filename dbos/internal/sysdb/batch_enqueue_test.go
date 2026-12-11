@@ -872,3 +872,52 @@ func TestEnqueueWorkflowsRefusedWhenSharded(t *testing.T) {
 		t.Fatalf("got %v; want the sharded refusal", err)
 	}
 }
+
+// On a sharded system database a reservation runs under a shard key, and seeds the cursor of a
+// queue and partition key from that key's rows alone; the cursor is the queue and partition key's,
+// whatever the shard key.
+func TestReserveCreatedAtUnderAShardKey(t *testing.T) {
+	s := openBatchTestSysDB(t, batchTestURL(t))
+	ctx := context.Background()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := s.pool.Exec(ctx, s.RenderSQL(query, s.dialect.SchemaPrefix(s.schema)), args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The sharded schema's key column, on this unsharded one.
+	exec(`ALTER TABLE %sworkflow_status ADD COLUMN shard_key TEXT`)
+	t.Cleanup(func() {
+		if _, err := s.pool.Exec(ctx, s.RenderSQL(`ALTER TABLE %sworkflow_status DROP COLUMN shard_key`, s.dialect.SchemaPrefix(s.schema))); err != nil {
+			t.Error(err)
+		}
+	})
+	queueName, prefix := randomName("unpolled"), randomName("sharded")
+	key := batchCursorKey{queueName: queueName, partitionKey: prefix + "-key"}
+	enqueueRows(t, s, []models.WorkflowStatus{enqueuedRow(prefix+"-a", queueName, key.partitionKey), enqueuedRow(prefix+"-b", queueName, key.partitionKey)})
+	seeded := databaseNowMs(t, s) + 3_600_000
+	exec(`UPDATE %sworkflow_status SET shard_key = $1, created_at = $2 WHERE workflow_uuid = $3`, "a", seeded, prefix+"-a")
+	exec(`UPDATE %sworkflow_status SET shard_key = $1, created_at = $2 WHERE workflow_uuid = $3`, "b", seeded+3_600_000, prefix+"-b")
+	clearCursors(s)
+	s.sharded = true
+
+	keys, counts := []batchCursorKey{key}, map[batchCursorKey]int64{key: 3}
+	if _, err := s.reserveCreatedAt(ctx, keys, counts); !errors.Is(err, errNoShardKeyScope) {
+		t.Fatalf("a reservation with no shard key returned %v; want the refusal", err)
+	}
+	firsts, err := s.reserveCreatedAt(WithShardKeyScope(ctx, "a"), keys, counts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firsts[key] != seeded+1 {
+		t.Fatalf("under key a the first value is %d; want %d, past key a's row alone", firsts[key], seeded+1)
+	}
+	// Seen, the cursor is not seeded again: the read under key b is the clock's alone.
+	firsts, err = s.reserveCreatedAt(WithShardKeyScope(ctx, "b"), keys, counts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firsts[key] != seeded+4 {
+		t.Fatalf("under key b the first value is %d; want %d, after key a's range", firsts[key], seeded+4)
+	}
+}
