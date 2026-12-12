@@ -19,7 +19,8 @@ import (
 // (zero means no limit). The timeout is captured when the first call enqueues
 // the workflow: changing it afterwards only affects the next debounce
 // generation, once the pending workflow has started. Different keys debounce
-// independently.
+// independently, and so does one key on different queue partitions, configured
+// instances, or durable objects.
 //
 // A debounced workflow is enqueued in the DELAYED status holding the debounce
 // key as its deduplication ID; each subsequent Debounce call atomically extends
@@ -39,11 +40,14 @@ type Debouncer[R any, P any] struct {
 // purely on names, so Debouncer and DebouncerClient share one implementation.
 type debouncerParams struct {
 	workflowName string        // Recorded workflow name, matched by the bounce and used for the enqueue
-	dedupPrefix  string        // Debounce-key prefix; instance-qualified for configured instances
 	className    string        // Receiver type name for configured instance workflows
 	configName   string        // Config name for configured instance workflows
 	queueName    string        // Queue the debounced workflow runs on ("" = the internal queue)
 	timeout      time.Duration // Maximum time before starting the workflow (0 = no timeout)
+
+	registered bool               // Resolved in this process's registry (NewDebouncer)
+	objectType *durableObjectType // The durable object type of a method; each Debounce names the object
+	portable   bool               // Portable by the method's registration or its type's (NewDebouncer)
 }
 
 // DebouncerOption is a functional option for configuring debouncer creation parameters.
@@ -119,9 +123,9 @@ func (o *debouncerOptions) resolveConfigName() string {
 
 // A debounce owns the workflow's deduplication ID (the debounce key) and its delay
 // (the debounce period), so a caller must not also set them. The queue is fixed on
-// the debouncer because the debounce key is scoped to it. Priority and partition
-// keys are rejected because they cannot apply to a debounced enqueue, and a
-// deduplication policy because a debounce owns the deduplication behavior.
+// the debouncer because the debounce key is scoped to it. Priority is rejected
+// because it cannot apply to a debounced enqueue, and a deduplication policy
+// because a debounce owns the deduplication behavior.
 func rejectConflictingDebounceOptions(options *workflowOptions) error {
 	if options.queue != nil {
 		return models.NewInvalidOptionError("cannot debounce a workflow with a queue set: the queue is configured on the debouncer (WithDebouncerQueue)")
@@ -135,9 +139,6 @@ func rejectConflictingDebounceOptions(options *workflowOptions) error {
 	if options.Priority != 0 {
 		return models.NewInvalidOptionError("cannot debounce a workflow with a priority set: priority is not supported for debounced workflows")
 	}
-	if options.QueuePartitionKey != "" {
-		return models.NewInvalidOptionError("cannot debounce a workflow with a queue partition key set: partitioned queues do not support deduplication, which debouncing requires")
-	}
 	if options.DeduplicationPolicy != DeduplicationPolicyReject {
 		return models.NewInvalidOptionError("cannot debounce a workflow with a deduplication policy set: a debounce owns the deduplication behavior")
 	}
@@ -145,6 +146,27 @@ func rejectConflictingDebounceOptions(options *workflowOptions) error {
 		return models.NewInvalidOptionError("cannot debounce a workflow with the reject workflow ID reuse policy: a debounce owns how its workflow is started")
 	}
 	return nil
+}
+
+// debounceObject returns the durable object a debounce names: WithRunObject on a Debouncer, WithDebounceObject on a DebouncerClient.
+func (p debouncerParams) debounceObject(c *dbosContext, options *workflowOptions) (*models.EnqueueObject, error) {
+	if p.registered {
+		if options.debounceObject != nil {
+			return nil, models.NewInvalidOptionError("WithDebounceObject names the object on a DebouncerClient: name it on a Debouncer with WithRunObject")
+		}
+		return checkRunObject(p.objectType, p.workflowName, options.runObject)
+	}
+	if options.runObject != nil {
+		return nil, models.NewInvalidOptionError("WithRunObject names the object on a Debouncer: name it on a DebouncerClient with WithDebounceObject")
+	}
+	object := options.debounceObject
+	if err := validateEnqueueObject("WithDebounceObject", object, p.className != "" || p.configName != ""); err != nil {
+		return nil, err
+	}
+	if err := c.checkObjectMethod("WithDebounceObject", p.workflowName, p.configName, object); err != nil {
+		return nil, err
+	}
+	return object, nil
 }
 
 // How long to wait before retrying a bounce that hit a transient race.
@@ -156,7 +178,7 @@ type bounceAction int
 const (
 	bounceReturn  bounceAction = iota // an existing debounced workflow was extended; return a handle to it
 	bounceEnqueue                     // the key is unheld; enqueue a fresh debounced workflow
-	bounceRaise                       // the key is held by a non-debounced workflow or by a different workflow whose debounce key collides; surface the conflict
+	bounceRaise                       // the key is held by a non-debounced workflow, or by a different workflow, partition, configured instance, or durable object whose debounce key collides; surface the conflict
 	bounceRetry                       // a same-name debounced holder flipped out of DELAYED mid-bounce (a rare race); retry the bounce
 )
 
@@ -169,6 +191,8 @@ func classifyBounce(result *sysdb.DebounceResult, workflowName string, appName s
 	case !result.HolderIsDebounced:
 		return bounceRaise
 	case result.HolderWorkflowName != workflowName:
+		return bounceRaise
+	case result.HolderIdentityMatches != nil && !*result.HolderIdentityMatches:
 		return bounceRaise
 	case result.HolderApplicationName != nil && *result.HolderApplicationName != appName:
 		return bounceRaise
@@ -218,13 +242,19 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 		}
 	}
 
+	object, err := params.debounceObject(c, &options)
+	if err != nil {
+		return nil, err
+	}
+
 	// Run on the debouncer's configured queue, else the internal queue.
-	// Debounce keys are scoped to the queue.
+	// Debounce keys are scoped to the queue, and within it to the partition, the
+	// configured instance, and the durable object.
 	queueName := params.queueName
 	if queueName == "" {
 		queueName = models.InternalQueueName
 	}
-	deduplicationID := params.dedupPrefix + "-" + key
+	deduplicationID := debounceDeduplicationID(params.workflowName, key, options.QueuePartitionKey, params.configName, object)
 
 	wfState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && wfState != nil
@@ -235,9 +265,14 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 
 	// Serialize new inputs with the same encoder Enqueue uses, so a bounce stays
 	// consistent with the initial enqueue. The workflow is portable when the caller
-	// asks for it, passes the envelope, or registered it with WithWorkflowPortable.
+	// asks for it, passes the envelope, or registered it with WithWorkflowPortable; a
+	// Debouncer's, also by its object type.
 	_, isPortableArgs := any(input).(PortableWorkflowArgs)
-	isPortable := options.isPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.workflowName, params.configName)
+	var objectName string
+	if object != nil {
+		objectName = object.Name
+	}
+	isPortable := options.isPortableWorkflow || isPortableArgs || params.portable || c.isRegisteredPortable(params.workflowName, params.configName, objectName)
 	encodedInput, serialization, err := encodeWorkflowInput(c, input, isPortable)
 	if err != nil {
 		return nil, err
@@ -261,12 +296,17 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 		// so it commits atomically with its checkpoint: a crash can never commit one
 		// without the other, which on recovery would re-bounce work that already ran.
 		bounceInput := sysdb.DebounceDelayedWorkflowDBInput{
-			WorkflowName:    params.workflowName,
-			QueueName:       queueName,
-			DeduplicationID: deduplicationID,
-			DelayUntil:      time.Now().Add(delay),
-			Input:           encodedInput,
-			Serialization:   serialization,
+			WorkflowName:      params.workflowName,
+			QueueName:         queueName,
+			DeduplicationID:   deduplicationID,
+			DelayUntil:        time.Now().Add(delay),
+			Input:             encodedInput,
+			Serialization:     serialization,
+			QueuePartitionKey: options.QueuePartitionKey,
+			ConfigName:        params.configName,
+		}
+		if object != nil {
+			bounceInput.ObjectName, bounceInput.ObjectID = object.Name, object.ID
 		}
 		var result *sysdb.DebounceResult
 		if isWithinWorkflow {
@@ -335,6 +375,12 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 		if params.configName != "" {
 			enqueueOpts = append(enqueueOpts, WithEnqueueConfigName(params.configName))
 		}
+		if options.QueuePartitionKey != "" {
+			enqueueOpts = append(enqueueOpts, WithEnqueueQueuePartitionKey(options.QueuePartitionKey))
+		}
+		if object != nil {
+			enqueueOpts = append(enqueueOpts, WithEnqueueObject(object.Name, object.ID))
+		}
 		if workflowTimeout > 0 {
 			enqueueOpts = append(enqueueOpts, WithEnqueueTimeout(workflowTimeout))
 		}
@@ -401,13 +447,9 @@ func NewDebouncer[R any, P any](
 	dbosCtx.logger.Debug("Creating new debouncer", "workflow_fqn", fqn)
 
 	// Validate that the workflow is registered in the registry
-	entryAny, exists := dbosCtx.workflowRegistry.Load(fqn)
+	entry, exists := dbosCtx.loadWorkflowEntry(fqn)
 	if !exists {
 		return nil, models.NewNonExistentWorkflowError(fqn)
-	}
-	entry, ok := entryAny.(WorkflowRegistryEntry)
-	if !ok {
-		return nil, fmt.Errorf("invalid workflow registry entry type for workflow %s", fqn)
 	}
 
 	// The debounced workflow is enqueued on a database-backed queue, so require it to
@@ -419,27 +461,23 @@ func NewDebouncer[R any, P any](
 	}
 
 	// The recorded workflow name (custom name if one was registered; unqualified for
-	// configured instances) guards the bounce and names the enqueue, while the
-	// debounce-key prefix stays instance-qualified so instances of the same method
-	// debounce independently.
+	// configured instances) guards the bounce and names the enqueue.
 	workflowName := entry.Name
 	if workflowName == "" {
-		workflowName = fqn
-	}
-	dedupPrefix := workflowName
-	if configName != "" {
-		dedupPrefix = instanceQualifiedName(workflowName, configName)
+		workflowName = entry.FQN
 	}
 
 	return &Debouncer[R, P]{
-		WorkflowFQN: fqn,
+		WorkflowFQN: entry.FQN,
 		Timeout:     options.timeout,
 		params: debouncerParams{
 			workflowName: workflowName,
-			dedupPrefix:  dedupPrefix,
 			className:    entry.ClassName,
 			configName:   configName,
 			queueName:    options.queueName,
+			registered:   true,
+			objectType:   entry.object,
+			portable:     entry.startsPortable(),
 		},
 	}, nil
 }
@@ -453,6 +491,15 @@ func NewDebouncer[R any, P any](
 // clock starts when the workflow is dequeued, so the debounce delay does not
 // count against it. The timeout is captured by the call that enqueues the
 // workflow; later calls coalescing on the same pending workflow do not change it.
+//
+// A durable object's method is debounced per object: name the object with
+// WithRunObject, required for a method and refused for a plain workflow.
+// WithDebounceObject is refused.
+//
+// WithQueuePartitionKey enqueues the debounced workflow on that partition of the
+// debouncer's queue, and debounces the key per partition: calls on another
+// partition do not extend the pending workflow. A debounce on a configured
+// instance's method is likewise per instance.
 func (d *Debouncer[R, P]) Debounce(ctx Context, key string, delay time.Duration, input P, opts ...WorkflowOption) (WorkflowHandle[R], error) {
 	c, ok := ctx.(*dbosContext)
 	if !ok {
@@ -496,24 +543,14 @@ func NewDebouncerClient[R any, P any](
 		opt(&options)
 	}
 
-	// The recorded workflow name stays unqualified for configured instances (the config
-	// name is recorded alongside it), but the debounce-key prefix is instance-qualified
-	// so instances of the same method debounce independently.
-	configName := options.resolveConfigName()
-	dedupPrefix := workflowName
-	if configName != "" {
-		dedupPrefix = instanceQualifiedName(workflowName, configName)
-	}
-
 	return &DebouncerClient[R, P]{
 		WorkflowName: workflowName,
 		Client:       client,
 		Timeout:      options.timeout,
 		params: debouncerParams{
 			workflowName: workflowName,
-			dedupPrefix:  dedupPrefix,
 			className:    options.className,
-			configName:   configName,
+			configName:   options.resolveConfigName(),
 			queueName:    options.queueName,
 		},
 	}
@@ -526,7 +563,18 @@ func NewDebouncerClient[R any, P any](
 //   - key: A unique key to group debounce calls (calls with the same key are debounced together)
 //   - delay: Time by which to delay workflow execution
 //   - input: Input parameters to pass to the workflow
-//   - opts: Optional workflow options (e.g., WithWorkflowID, WithWorkflowAttributes, etc.)
+//   - opts: Optional workflow options (e.g., WithWorkflowID, WithWorkflowAttributes, WithQueuePartitionKey, etc.)
+//
+// WithQueuePartitionKey enqueues the debounced workflow on that partition of the
+// debouncer's queue, and debounces the key per partition: calls on another
+// partition do not extend the pending workflow. A debounce with a config name
+// (WithDebouncerConfigName) is likewise per configured instance.
+//
+// A durable object's method is debounced per object: name the object with
+// WithDebounceObject; WithRunObject is refused. On an application's own Context, a
+// debounce refuses a name registered there only as a durable object's method without
+// WithDebounceObject, and an object whose type is registered there without a method
+// of that name.
 //
 // Returns a WorkflowHandle that can be used to check status and retrieve results.
 func (dc *DebouncerClient[R, P]) Debounce(key string, delay time.Duration, input P, opts ...WorkflowOption) (WorkflowHandle[R], error) {

@@ -67,7 +67,7 @@ func (s *SysDB) enqueueScheduledWorkflows(ctx, dbCtx context.Context, input Enqu
 			versions[owner] = version
 		}
 		workflowID := scheduledWorkflowID(schedule.ScheduleName, tick.At)
-		encodedInput, serialization, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, tick.At, schedule.Context)
+		encodedInput, serialization, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, schedule.ObjectName, tick.At, schedule.Context)
 		if err != nil {
 			return nil, fmt.Errorf("failed to encode scheduled workflow input for %s: %w", workflowID, err)
 		}
@@ -87,6 +87,9 @@ func (s *SysDB) enqueueScheduledWorkflows(ctx, dbCtx context.Context, input Enqu
 			ScheduleName:       schedule.ScheduleName,
 			ApplicationName:    owner,
 			ShardKey:           schedule.ShardKey,
+			ObjectName:         schedule.ObjectName,
+			ObjectID:           schedule.ObjectID,
+			QueuePartitionKey:  schedule.QueuePartitionKey,
 		})
 		if input.StampLastFired {
 			firedAt[workflowID] = tick.At
@@ -126,8 +129,14 @@ func (s *SysDB) insertAndStampScheduledRuns(ctx, dbCtx context.Context, runs []m
 			return errShardKeyUnsharded
 		}
 	}
+	// A run with a queue partition key takes its created_at from the cursor of its queue and key, reserved
+	// once, before the transaction and its retries: the cursor's read runs on another connection.
+	rows, firsts, err := s.reserveScheduledRuns(ctx, dbCtx, runs)
+	if err != nil {
+		return err
+	}
 	return s.retriedTx(ctx, dbCtx, func(tx Tx) error {
-		inserted, err := s.insertScheduledRuns(dbCtx, tx, runs)
+		inserted, err := s.insertScheduledRuns(dbCtx, tx, rows, firsts)
 		if err != nil {
 			return err
 		}
@@ -143,6 +152,9 @@ func (s *SysDB) insertAndStampShardedRuns(ctx, dbCtx context.Context, runs []mod
 		if run.ShardKey == "" {
 			return models.NewInvalidOptionError(fmt.Sprintf(
 				"Workflow %s has no shard key. On a sharded system database, every schedule needs a shard key", run.ID))
+		}
+		if run.ObjectName != "" {
+			return unsupportedWhenSharded("A workflow on a durable object")
 		}
 		if _, ok := byKey[run.ShardKey]; !ok {
 			keys = append(keys, run.ShardKey)
@@ -161,9 +173,14 @@ func (s *SysDB) insertAndStampShardedRuns(ctx, dbCtx context.Context, runs []mod
 		err = errors.Join(err, stampErr)
 	}()
 	for _, key := range keys {
+		// The cursor's seed and clock are read on the key's shard.
+		rows, firsts, err := s.reserveScheduledRuns(ctx, WithShardKeyScope(dbCtx, key), byKey[key])
+		if err != nil {
+			return err
+		}
 		var keyInserted map[string]bool
 		if err := s.retriedTx(ctx, dbCtx, func(tx Tx) (err error) {
-			keyInserted, err = s.insertScheduledRuns(dbCtx, tx, byKey[key])
+			keyInserted, err = s.insertScheduledRuns(dbCtx, tx, rows, firsts)
 			return err
 		}); err != nil {
 			return err
@@ -174,16 +191,21 @@ func (s *SysDB) insertAndStampShardedRuns(ctx, dbCtx context.Context, runs []mod
 }
 
 // insertScheduledRuns inserts the runs through the batch insert, skipping existing IDs, and returns the IDs inserted.
-func (s *SysDB) insertScheduledRuns(ctx context.Context, tx Tx, runs []models.WorkflowStatus) (map[string]bool, error) {
-	rows := make([]batchRow, len(runs))
-	for i := range runs {
-		rows[i] = batchRow{status: &runs[i]}
-	}
-	inserted, err := s.insertWorkflowBatch(ctx, tx, rows, nil)
+func (s *SysDB) insertScheduledRuns(ctx context.Context, tx Tx, rows []batchRow, firsts map[batchCursorKey]int64) (map[string]bool, error) {
+	inserted, err := s.insertWorkflowBatch(ctx, tx, rows, firsts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to insert scheduled workflows: %w", err)
 	}
 	return inserted, nil
+}
+
+// reserveScheduledRuns keys the runs and reserves their created_at, under the SDK's retry.
+func (s *SysDB) reserveScheduledRuns(ctx, dbCtx context.Context, runs []models.WorkflowStatus) ([]batchRow, map[batchCursorKey]int64, error) {
+	rows, keys, counts := keyedBatchRows(runs)
+	firsts, err := RetryWithResult(ctx, func() (map[batchCursorKey]int64, error) {
+		return s.reserveCreatedAt(dbCtx, keys, counts)
+	}, WithRetrierLogger(s.logger))
+	return rows, firsts, err
 }
 
 // stampLastFiredAt sets each schedule's last_fired_at to its last tick inserted.

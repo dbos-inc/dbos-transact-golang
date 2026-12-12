@@ -550,7 +550,6 @@ func TestDebouncerWorkflowOptions(t *testing.T) {
 		{"DeduplicationID", WithDeduplicationID("user-dedup")},
 		{"Delay", WithDelay(time.Second)},
 		{"Priority", WithPriority(5)},
-		{"QueuePartitionKey", WithQueuePartitionKey("pk")},
 		{"DeduplicationPolicy", WithDeduplicationPolicy(DeduplicationPolicyReturnExisting)},
 		{"WorkflowIDReusePolicy", WithWorkflowIDReusePolicy(WorkflowIDReusePolicyReject)},
 	} {
@@ -594,6 +593,366 @@ func TestDebouncerConfiguredInstance(t *testing.T) {
 	result, err = handle.GetResult()
 	require.NoError(t, err, "failed to get result from the email instance")
 	assert.Equal(t, "email: hi", result, "debounced workflow should run on the email instance")
+
+	// One key on two instances gives two runs; one instance's calls coalesce.
+	sendName := resolveWorkflowFunctionName(slack.Send)
+	s1, err := slackDebouncer.Debounce(dbosCtx, "k", 2*time.Second, "1")
+	require.NoError(t, err)
+	status, err := s1.GetStatus()
+	require.NoError(t, err)
+	assert.Equal(t, sendName+`-[null,"slack",null,null,"k"]`, status.DeduplicationID)
+	s2, err := slackDebouncer.Debounce(dbosCtx, "k", 2*time.Second, "2")
+	require.NoError(t, err)
+	e1, err := emailDebouncer.Debounce(dbosCtx, "k", 2*time.Second, "3")
+	require.NoError(t, err)
+	assert.Equal(t, s1.GetWorkflowID(), s2.GetWorkflowID(), "calls on one instance coalesce")
+	assert.NotEqual(t, s1.GetWorkflowID(), e1.GetWorkflowID(), "calls on two instances debounce apart")
+	for handle, want := range map[WorkflowHandle[string]]string{s2: "slack: 2", e1: "email: 3"} {
+		result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, want, result)
+	}
+
+	// A client debouncer takes the instance by its config name.
+	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: backendDatabaseURL(t)})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+	clientDebouncer := NewDebouncerClient[string, string](sendName, client, WithDebouncerConfigName("email"))
+	c1, err := clientDebouncer.Debounce("kc", 2*time.Second, "4")
+	require.NoError(t, err)
+	c2, err := clientDebouncer.Debounce("kc", 2*time.Second, "5")
+	require.NoError(t, err)
+	assert.Equal(t, c1.GetWorkflowID(), c2.GetWorkflowID())
+	result, err = c1.GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	assert.Equal(t, "email: 5", result)
+}
+
+func debouncePartitionWorkflow(ctx Context, x int) (int, error) {
+	return x, nil
+}
+
+// partitionDebouncer debounces on a partitioned queue from a workflow, in TestDebouncerQueuePartition.
+var partitionDebouncer *Debouncer[int, int]
+
+func debouncePartitionFromWorkflow(ctx Context, x int) (string, error) {
+	handle, err := partitionDebouncer.Debounce(ctx, "kw", 2*time.Second, x, WithQueuePartitionKey("r"))
+	if err != nil {
+		return "", err
+	}
+	return handle.GetWorkflowID(), nil
+}
+
+// TestDebouncerQueuePartition verifies a debounce takes a queue partition key: the debounced
+// workflow is enqueued on its partition, and the key debounces per partition.
+func TestDebouncerQueuePartition(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
+	queue, err := RegisterQueue(dbosCtx, "debounce-partitioned", WithPartitionConcurrency(1), WithQueueBasePollingInterval(10*time.Millisecond))
+	require.NoError(t, err)
+
+	release := NewEvent()
+	defer release.Set()
+	blocking := func(ctx Context, tag string) (string, error) {
+		release.Wait()
+		return tag, nil
+	}
+	RegisterWorkflow(dbosCtx, debouncePartitionWorkflow)
+	RegisterWorkflow(dbosCtx, debouncePartitionFromWorkflow)
+	RegisterWorkflow(dbosCtx, blocking)
+	partitionDebouncer, err = NewDebouncer(dbosCtx, debouncePartitionWorkflow, WithDebouncerQueue(queue.GetName()))
+	require.NoError(t, err)
+	plainDebouncer, err := NewDebouncer(dbosCtx, debouncePartitionWorkflow)
+	require.NoError(t, err)
+	blockingDebouncer, err := NewDebouncer(dbosCtx, blocking, WithDebouncerQueue(queue.GetName()))
+	require.NoError(t, err)
+	require.NoError(t, Launch(dbosCtx))
+	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: backendDatabaseURL(t)})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+	name := resolveWorkflowFunctionName(debouncePartitionWorkflow)
+
+	t.Run("CoalescesWithinAPartition", func(t *testing.T) {
+		a1, err := partitionDebouncer.Debounce(dbosCtx, "k", 2*time.Second, 1, WithQueuePartitionKey("a"))
+		require.NoError(t, err)
+		status, err := a1.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, name+`-["a",null,null,null,"k"]`, status.DeduplicationID)
+		a2, err := partitionDebouncer.Debounce(dbosCtx, "k", 2*time.Second, 2, WithQueuePartitionKey("a"))
+		require.NoError(t, err)
+		b1, err := partitionDebouncer.Debounce(dbosCtx, "k", 2*time.Second, 3, WithQueuePartitionKey("b"))
+		require.NoError(t, err)
+		assert.Equal(t, a1.GetWorkflowID(), a2.GetWorkflowID(), "calls on one partition coalesce")
+		assert.NotEqual(t, a1.GetWorkflowID(), b1.GetWorkflowID(), "calls on two partitions debounce apart")
+		for _, want := range []struct {
+			handle    WorkflowHandle[int]
+			result    int
+			partition string
+		}{{a1, 2, "a"}, {b1, 3, "b"}} {
+			result, err := want.handle.GetResult(WithHandleTimeout(objectTestWait))
+			require.NoError(t, err)
+			assert.Equal(t, want.result, result)
+			status, err := want.handle.GetStatus()
+			require.NoError(t, err)
+			assert.Equal(t, want.partition, status.QueuePartitionKey, "the debounced workflow's row has its partition key")
+		}
+
+		// A client debouncer takes the partition key from its workflow options.
+		clientDebouncer := NewDebouncerClient[int, int](name, client, WithDebouncerQueue(queue.GetName()))
+		c1, err := clientDebouncer.Debounce("kc", 2*time.Second, 5, WithQueuePartitionKey("a"))
+		require.NoError(t, err)
+		c2, err := clientDebouncer.Debounce("kc", 2*time.Second, 6, WithQueuePartitionKey("a"))
+		require.NoError(t, err)
+		assert.Equal(t, c1.GetWorkflowID(), c2.GetWorkflowID())
+		result, err := c1.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, 6, result)
+		status, err = c1.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, "a", status.QueuePartitionKey)
+
+		// On a queue that is not partitioned, a partition key only scopes the debounce.
+		p1, err := plainDebouncer.Debounce(dbosCtx, "k", 2*time.Second, 7, WithQueuePartitionKey("p1"))
+		require.NoError(t, err)
+		p2, err := plainDebouncer.Debounce(dbosCtx, "k", 2*time.Second, 8, WithQueuePartitionKey("p2"))
+		require.NoError(t, err)
+		assert.NotEqual(t, p1.GetWorkflowID(), p2.GetWorkflowID())
+		for handle, want := range map[WorkflowHandle[int]]int{p1: 7, p2: 8} {
+			result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+			require.NoError(t, err)
+			assert.Equal(t, want, result)
+		}
+	})
+
+	t.Run("RespectsPartitionLimits", func(t *testing.T) {
+		handles := map[string]WorkflowHandle[string]{}
+		for _, call := range []struct{ partition, key, tag string }{{"pa", "k1", "a1"}, {"pa", "k2", "a2"}, {"pb", "k1", "b1"}} {
+			handle, err := blockingDebouncer.Debounce(dbosCtx, call.key, 100*time.Millisecond, call.tag, WithQueuePartitionKey(call.partition))
+			require.NoError(t, err)
+			handles[call.tag] = handle
+		}
+		// Once promoted, partition pa runs one debounced workflow at a time, alongside pb.
+		statusOf := func(tag string) WorkflowStatusType {
+			status, err := handles[tag].GetStatus()
+			require.NoError(t, err)
+			return status.Status
+		}
+		require.Eventually(t, func() bool {
+			a1, a2 := statusOf("a1"), statusOf("a2")
+			return statusOf("b1") == WorkflowStatusPending &&
+				(a1 == WorkflowStatusPending && a2 == WorkflowStatusEnqueued || a1 == WorkflowStatusEnqueued && a2 == WorkflowStatusPending)
+		}, 10*time.Second, 50*time.Millisecond, "partition pa runs one workflow at a time, beside pb")
+		release.Set()
+		for tag, handle := range handles {
+			result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+			require.NoError(t, err)
+			assert.Equal(t, tag, result)
+		}
+	})
+
+	t.Run("InAWorkflow", func(t *testing.T) {
+		// A debounce in a workflow keeps its partition, and a replay returns its recorded debounce.
+		parent, err := RunWorkflow(dbosCtx, debouncePartitionFromWorkflow, 1)
+		require.NoError(t, err)
+		debouncedID, err := parent.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		debounced, err := RetrieveWorkflow[int](dbosCtx, debouncedID)
+		require.NoError(t, err)
+		status, err := debounced.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, "r", status.QueuePartitionKey)
+		assert.Equal(t, name+`-["r",null,null,null,"kw"]`, status.DeduplicationID)
+
+		markWorkflowPending(t, dbosCtx, parent.GetWorkflowID(), "dead-executor")
+		recovered, err := RecoverWorkflows[string](dbosCtx, []string{"dead-executor"})
+		require.NoError(t, err)
+		require.Len(t, recovered, 1)
+		replayedID, err := recovered[0].GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, debouncedID, replayedID)
+		replayed, err := debounced.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, status.DelayUntil, replayed.DelayUntil, "a replayed debounce does not extend the delay")
+		result, err := debounced.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, 1, result)
+	})
+}
+
+// objectDebouncer debounces a durable object's method from a workflow, in TestDebouncerDurableObject.
+var objectDebouncer *Debouncer[string, string]
+
+func debounceObjectFromWorkflow(ctx Context, text string) (string, error) {
+	agent, err := Ref[testAgent](ctx, "r")
+	if err != nil {
+		return "", err
+	}
+	handle, err := objectDebouncer.Debounce(ctx, "k", 200*time.Millisecond, text, WithRunObject(agent))
+	if err != nil {
+		return "", err
+	}
+	return handle.GetWorkflowID(), nil
+}
+
+// TestDebounceDeduplicationID pins the deduplication ID form shared across SDKs, for each
+// combination of the partition key, the config name, and the object.
+func TestDebounceDeduplicationID(t *testing.T) {
+	agent := &models.EnqueueObject{Name: "Agent", ID: "a"}
+	assert.Equal(t, `wf-k`, debounceDeduplicationID("wf", "k", "", "", nil))
+	assert.Equal(t, `wf-["p",null,null,null,"k"]`, debounceDeduplicationID("wf", "k", "p", "", nil))
+	assert.Equal(t, `wf-[null,"c",null,null,"k-1"]`, debounceDeduplicationID("wf", "k-1", "", "c", nil))
+	assert.Equal(t, `wf-["p","east",null,null,"k"]`, debounceDeduplicationID("wf", "k", "p", "east", nil))
+	assert.Equal(t, `wf-[null,null,"Agent","a","k"]`, debounceDeduplicationID("wf", "k", "", "", agent))
+	assert.Equal(t, `wf-["p",null,"Agent","a","k"]`, debounceDeduplicationID("wf", "k", "p", "", agent))
+	assert.Equal(t, `wf-["a-1",null,"Agent","x\n","k\"é"]`,
+		debounceDeduplicationID("wf", "k\"é", "a-1", "", &models.EnqueueObject{Name: "Agent", ID: "x\n"}))
+	assert.Equal(t, `wf-[null,null,"Agent","x\n","k\"é<&> "]`,
+		debounceDeduplicationID("wf", "k\"é<&> ", "", "", &models.EnqueueObject{Name: "Agent", ID: "x\n"}))
+	assert.Equal(t, `wf-[null,null,"A","\\u2028","\b\f\r\t\u0001"]`,
+		debounceDeduplicationID("wf", "\b\f\r\t\x01", "", "", &models.EnqueueObject{Name: "A", ID: `\u2028`}))
+	// Bytes that are not valid UTF-8 are kept, so two such keys do not share an ID.
+	assert.Equal(t, "wf-[\"p\",null,null,null,\"\xff\ufffd\"]", debounceDeduplicationID("wf", "\xff\ufffd", "p", "", nil))
+	assert.Equal(t, "wf-[\"p\",null,null,null,\"\xfe\"]", debounceDeduplicationID("wf", "\xfe", "p", "", nil))
+}
+
+// TestDebouncerDurableObject verifies a debounce of a durable object's method is scoped by
+// the object, under the deduplication ID form shared across SDKs, and runs on the object.
+func TestDebouncerDurableObject(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
+	RegisterDurableObject(dbosCtx, "Agent", func(a *testAgent) error {
+		a.builtFor = a.ObjectID()
+		return nil
+	})
+	RegisterObjectWorkflow(dbosCtx, (*testAgent).OnMessage)
+	RegisterWorkflow(dbosCtx, debounceTestWorkflow)
+	RegisterWorkflow(dbosCtx, debounceObjectFromWorkflow)
+	var err error
+	objectDebouncer, err = NewDebouncer(dbosCtx, (&testAgent{}).OnMessage)
+	require.NoError(t, err, "a debouncer takes the method value of any object of the type")
+	plainDebouncer, err := NewDebouncer(dbosCtx, debounceTestWorkflow)
+	require.NoError(t, err)
+	require.NoError(t, Launch(dbosCtx))
+
+	a, err := Ref[testAgent](dbosCtx, "a")
+	require.NoError(t, err)
+	b, err := Ref[testAgent](dbosCtx, "b")
+	require.NoError(t, err)
+	onMessage := funcName((*testAgent).OnMessage)
+	assert.Equal(t, onMessage, objectDebouncer.WorkflowFQN, "the debouncer names the method's registry key")
+
+	// Two objects debouncing one method under one key debounce apart; one object's calls coalesce.
+	a1, err := objectDebouncer.Debounce(dbosCtx, "k", 2*time.Second, "1", WithRunObject(a))
+	require.NoError(t, err)
+	status, err := a1.GetStatus()
+	require.NoError(t, err)
+	assert.Equal(t, onMessage+`-[null,null,"Agent","a","k"]`, status.DeduplicationID)
+	assert.Equal(t, "Agent/a", status.ObjectName+"/"+status.ObjectID)
+	a2, err := objectDebouncer.Debounce(dbosCtx, "k", 200*time.Millisecond, "2", WithRunObject(a))
+	require.NoError(t, err)
+	b1, err := objectDebouncer.Debounce(dbosCtx, "k", 200*time.Millisecond, "3", WithRunObject(b))
+	require.NoError(t, err)
+	assert.Equal(t, a1.GetWorkflowID(), a2.GetWorkflowID())
+	assert.NotEqual(t, a1.GetWorkflowID(), b1.GetWorkflowID())
+	for handle, want := range map[WorkflowHandle[string]]string{a2: "a:2/a", b1: "b:3/b"} {
+		result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, want, result)
+	}
+
+	// A client debouncer names the object by its name and ID.
+	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: backendDatabaseURL(t)})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+	clientDebouncer := NewDebouncerClient[string, string](onMessage, client)
+	c1, err := clientDebouncer.Debounce("kc", 2*time.Second, "4", WithDebounceObject("Agent", "c"))
+	require.NoError(t, err)
+	c2, err := clientDebouncer.Debounce("kc", 200*time.Millisecond, "5", WithDebounceObject("Agent", "c"))
+	require.NoError(t, err)
+	assert.Equal(t, c1.GetWorkflowID(), c2.GetWorkflowID())
+	result, err := c2.GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	assert.Equal(t, "c:5/c", result)
+
+	// A debounce with no object, under a key spelled like an object's identity, does not extend that object's workflow.
+	x, err := Ref[testAgent](dbosCtx, "x")
+	require.NoError(t, err)
+	x1, err := objectDebouncer.Debounce(dbosCtx, "kx", 2*time.Second, "6", WithRunObject(x))
+	require.NoError(t, err)
+	_, err = clientDebouncer.Debounce(`[null,null,"Agent","x","kx"]`, 200*time.Millisecond, "7")
+	require.ErrorIs(t, err, ErrQueueDeduplicated)
+	result, err = x1.GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	assert.Equal(t, "x:6/x", result, "the object's workflow keeps its input")
+
+	// A replay of a workflow that debounced returns its recorded debounce.
+	parent, err := RunWorkflow(dbosCtx, debounceObjectFromWorkflow, "r1")
+	require.NoError(t, err)
+	debouncedID, err := parent.GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	markWorkflowPending(t, dbosCtx, parent.GetWorkflowID(), "dead-executor")
+	recovered, err := RecoverWorkflows[string](dbosCtx, []string{"dead-executor"})
+	require.NoError(t, err)
+	require.Len(t, recovered, 1)
+	replayedID, err := recovered[0].GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	assert.Equal(t, debouncedID, replayedID)
+	debounced, err := RetrieveWorkflow[string](dbosCtx, debouncedID)
+	require.NoError(t, err)
+	result, err = debounced.GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	assert.Equal(t, "r:r1/r", result)
+
+	configClient := NewDebouncerClient[string, string](onMessage, client, WithDebouncerConfigName("cfg"))
+	// A client debouncer on the application's own context checks the workflow against its registry.
+	appClientDebouncer := NewDebouncerClient[string, string](onMessage, dbosCtx)
+	appPlainDebouncer := NewDebouncerClient[string, string](funcName(debounceTestWorkflow), dbosCtx)
+	for _, refused := range []struct {
+		name     string
+		debounce func() error
+		msg      string
+	}{
+		{"an object's method without its object", func() error {
+			_, err := objectDebouncer.Debounce(dbosCtx, "k", time.Second, "x")
+			return err
+		}, "is a method of durable object Agent: name the object with WithRunObject"},
+		{"an object built by hand", func() error {
+			_, err := objectDebouncer.Debounce(dbosCtx, "k", time.Second, "x", WithRunObject(&testAgent{}))
+			return err
+		}, "has no durable object name or ID"},
+		{"the client's option on a debouncer", func() error {
+			_, err := objectDebouncer.Debounce(dbosCtx, "k", time.Second, "x", WithDebounceObject("Agent", "a"))
+			return err
+		}, "WithDebounceObject names the object on a DebouncerClient"},
+		{"the debouncer's option on a client debouncer", func() error {
+			_, err := clientDebouncer.Debounce("k", time.Second, "x", WithRunObject(a))
+			return err
+		}, "WithRunObject names the object on a Debouncer"},
+		{"an object's method without its object, on the application's context", func() error {
+			_, err := appClientDebouncer.Debounce("k", time.Second, "x")
+			return err
+		}, "is a method of durable object Agent: name the object with WithDebounceObject"},
+		{"a registered type without the method, on the application's context", func() error {
+			_, err := appPlainDebouncer.Debounce("k", time.Second, "x", WithDebounceObject("Agent", "a"))
+			return err
+		}, "is not a method of durable object Agent"},
+		{"an object on a plain workflow", func() error {
+			_, err := plainDebouncer.Debounce(dbosCtx, "k", time.Second, "x", WithRunObject(a))
+			return err
+		}, "is not a durable object's method"},
+		{"an empty object ID", func() error {
+			_, err := clientDebouncer.Debounce("k", time.Second, "x", WithDebounceObject("Agent", ""))
+			return err
+		}, "the object name and ID cannot be empty"},
+		{"an object with a config name", func() error {
+			_, err := configClient.Debounce("k", time.Second, "x", WithDebounceObject("Agent", "c"))
+			return err
+		}, "cannot be combined with a class name or a config name"},
+	} {
+		err := refused.debounce()
+		require.ErrorIs(t, err, ErrInvalidOption, refused.name)
+		assert.Contains(t, err.Error(), refused.msg, refused.name)
+	}
 }
 
 // TestClassifyBounce covers the four bounce classifications, including the
@@ -613,6 +972,10 @@ func TestClassifyBounce(t *testing.T) {
 		"a same-name debounced holder that left DELAYED mid-bounce is retried")
 	assert.Equal(t, bounceRetry, classifyBounce(&sysdb.DebounceResult{HolderWorkflowID: &id, HolderIsDebounced: true, HolderWorkflowName: "wf"}, "wf", appA),
 		"an unclaimed same-name debounced holder is extendable, so the miss was a transient race")
+	assert.Equal(t, bounceRaise, classifyBounce(&sysdb.DebounceResult{HolderWorkflowID: &id, HolderIsDebounced: true, HolderWorkflowName: "wf", HolderIdentityMatches: new(false)}, "wf", appA),
+		"a same-name debounced holder on another durable object is a key collision")
+	assert.Equal(t, bounceRetry, classifyBounce(&sysdb.DebounceResult{HolderWorkflowID: &id, HolderIsDebounced: true, HolderWorkflowName: "wf", HolderIdentityMatches: new(true)}, "wf", appA),
+		"a same-name debounced holder on the same durable object is retried")
 }
 
 // TestDebounceDeadlineCapsBounce verifies a bounce cannot push the start past
@@ -673,6 +1036,8 @@ func TestDebounceKeyConflicts(t *testing.T) {
 
 	testQueue, err := RegisterQueue(dbosCtx, "debounce-conflict-queue")
 	require.NoError(t, err)
+	partitionedQueue, err := RegisterQueue(dbosCtx, "debounce-conflict-partitioned", WithPartitionConcurrency(1))
+	require.NoError(t, err)
 
 	RegisterWorkflow(dbosCtx, debounceTestWorkflow)
 	// Names crafted so "debounce-collide-a" + key "x-k" and "debounce-collide-a-x"
@@ -710,6 +1075,45 @@ func TestDebounceKeyConflicts(t *testing.T) {
 		_, err = debAX.Debounce(dbosCtx, "k", 100*time.Millisecond, "ax-input")
 		require.Error(t, err, "a debounce-key collision between different workflows must fail")
 		assert.True(t, errors.Is(err, ErrQueueDeduplicated), "expected ErrQueueDeduplicated, got %v", err)
+
+		require.NoError(t, CancelWorkflow(dbosCtx, holder.GetWorkflowID()))
+	})
+
+	t.Run("HolderOnAnotherPartition", func(t *testing.T) {
+		deb, err := NewDebouncer(dbosCtx, debounceTestWorkflow, WithDebouncerQueue(partitionedQueue.GetName()))
+		require.NoError(t, err)
+		holder, err := deb.Debounce(dbosCtx, "k", 10*time.Minute, "holder-input", WithQueuePartitionKey("a"))
+		require.NoError(t, err)
+
+		// A holder of the deduplication ID on another partition is a conflict, never rewritten.
+		sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+		query := sysDB.Dialect().RewriteQuery(fmt.Sprintf(`UPDATE %sworkflow_status SET queue_partition_key = $1 WHERE workflow_uuid = $2`,
+			sysDB.Dialect().SchemaPrefix(sysDB.Schema())))
+		_, err = sysDB.Pool().Exec(context.Background(), query, "b", holder.GetWorkflowID())
+		require.NoError(t, err)
+		before, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDs(holder.GetWorkflowID()), WithFilterLoadInput(true))
+		require.NoError(t, err)
+		require.Len(t, before, 1)
+
+		// Bounded: a holder taken for a match is bounced again without end.
+		bounced := make(chan error, 1)
+		go func() {
+			_, err := deb.Debounce(dbosCtx, "k", 20*time.Minute, "bounced-input", WithQueuePartitionKey("a"))
+			bounced <- err
+		}()
+		select {
+		case err = <-bounced:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the debounce kept bouncing a holder on another partition")
+		}
+		require.ErrorIs(t, err, ErrQueueDeduplicated)
+		after, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDs(holder.GetWorkflowID()), WithFilterLoadInput(true))
+		require.NoError(t, err)
+		require.Len(t, after, 1)
+		assert.Equal(t, WorkflowStatusDelayed, after[0].Status)
+		assert.Equal(t, "b", after[0].QueuePartitionKey, "the holder keeps its partition")
+		assert.Equal(t, before[0].Input, after[0].Input, "the holder keeps its input")
+		assert.Equal(t, before[0].DelayUntil, after[0].DelayUntil, "the holder keeps its delay")
 
 		require.NoError(t, CancelWorkflow(dbosCtx, holder.GetWorkflowID()))
 	})

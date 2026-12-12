@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime/debug"
 	"slices"
@@ -318,6 +319,18 @@ type Context interface {
 	GetAuthenticatedUser() (string, error)                                                                  // Get the authenticated user of the current workflow, empty if none (only available within workflows)
 	GetShardKey() (string, error)                                                                           // Get the shard key of the current workflow, empty if unsharded (only available within workflows)
 
+	// Durable objects
+	Ref(_ Context, objectType reflect.Type, objectID string) (any, error) // Build the object with an ID of a registered durable object type, given as its pointer type; call dbos.Ref[T] instead
+
+	// Durable object state
+	GetObjectState(_ Context, object any, key string) (any, bool, error)                              // Read one key of a durable object's state; returns an opaque envelope, call dbos.GetObjectState[T] instead
+	GetObjectStates(_ Context, object any, keys []string) (map[string]any, error)                     // Read keys of a durable object's state, leaving out unset ones; returns opaque envelopes, call dbos.GetObjectStates[T] instead
+	SetObjectState(_ Context, object any, key string, value any, opts ...SetObjectStateOption) error  // Store a value under a key of a durable object's state
+	SetObjectStates(_ Context, object any, values map[string]any, opts ...SetObjectStateOption) error // Store values in a durable object's state, in one transaction
+	ClearObjectState(_ Context, object any, key string) error                                         // Remove a key of a durable object's state
+	ClearAllObjectState(_ Context, object any) error                                                  // Remove every key of a durable object's state
+	ObjectStateKeys(_ Context, object any) ([]string, error)                                          // List the keys set in a durable object's state, sorted
+
 	// Workflow management
 	RecoverWorkflows(_ Context, executorIDs []string) ([]WorkflowHandle[any], error) // Re-enqueue the given executors' PENDING workflows, on every application version, and return their handles (not available within workflows)
 
@@ -392,6 +405,8 @@ type dbosContext struct {
 	workflowRegistry        *sync.Map // map[string]WorkflowRegistryEntry
 	workflowCustomNametoFQN *sync.Map // Maps fully qualified workflow names to custom names. Usefor when client enqueues a workflow by name because registry is indexed by FQN.
 
+	durableObjects *durableObjectRegistry // Durable object types and their workflow methods
+
 	// Executions running on this context (key = executionKey, value = activeWorkflowEntry)
 	activeExecutions *sync.Map
 
@@ -458,6 +473,7 @@ func SetAlertHandler(ctx Context, handler AlertHandler) {
 func (c *dbosContext) ClearRegistries() {
 	c.workflowRegistry.Clear()
 	c.workflowCustomNametoFQN.Clear()
+	c.durableObjects.clear()
 	c.alertHandler = nil
 }
 
@@ -490,6 +506,7 @@ func (c *dbosContext) clone(ctx context.Context) *dbosContext {
 		workflowsWg:             c.workflowsWg,
 		workflowRegistry:        c.workflowRegistry,
 		workflowCustomNametoFQN: c.workflowCustomNametoFQN,
+		durableObjects:          c.durableObjects,
 		activeExecutions:        c.activeExecutions,
 		applicationVersion:      c.applicationVersion,
 		executorID:              c.executorID,
@@ -702,6 +719,7 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		kafkaRegistration:       &kafkaRegistration{},
 		workflowRegistry:        &sync.Map{},
 		workflowCustomNametoFQN: &sync.Map{},
+		durableObjects:          newDurableObjectRegistry(),
 		activeExecutions:        &sync.Map{},
 		dataSources:             &dataSourceRegistry{},
 	}
@@ -812,12 +830,12 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		NotificationCoalesceInterval: config.NotificationCoalesceInterval,
 		DisableListener:              config.isClient,
 		Sharding:                     shardingFactory,
-		EncodeScheduledInput: func(ctx context.Context, workflowName string, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error) {
+		EncodeScheduledInput: func(ctx context.Context, workflowName, objectName string, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error) {
 			input := ScheduledWorkflowInput{
 				ScheduledTime: scheduledTime,
 				Context:       scheduleContext,
 			}
-			return encodeWorkflowInput(ctx, input, initExecutor.isRegisteredPortable(workflowName, ""))
+			return encodeWorkflowInput(ctx, input, initExecutor.isRegisteredPortable(workflowName, "", objectName))
 		},
 	}
 
@@ -1011,6 +1029,10 @@ func (c *dbosContext) Launch() error {
 			}
 		}
 	}()
+
+	if c.systemDB.Sharded() && !c.durableObjects.empty() {
+		return models.NewInitializationError("Durable objects are not supported on a sharded system database")
+	}
 
 	// Start the system database
 	c.systemDB.Launch(c)

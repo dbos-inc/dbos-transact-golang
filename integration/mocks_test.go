@@ -608,3 +608,31 @@ func TestClientTypedHelpersWithMock(t *testing.T) {
 		t.Fatalf("RetrieveQueue failed: %v", err)
 	}
 }
+
+type mockedStore struct{ dbos.DurableObject }
+
+// The object state helpers decode a mocked Context's typed values, a nil one included.
+func TestObjectStateHelpersWithMock(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	mockCtx := mocks.NewMockContext(t)
+	store := &mockedStore{}
+
+	mockCtx.On("GetObjectState", mockCtx, store, "count").Return(5, true, nil).Once()
+	count, found, err := dbos.GetObjectState[int](mockCtx, store, "count")
+	if err != nil || !found || count != 5 {
+		t.Fatalf("GetObjectState = (%d, %v, %v), want (5, true, nil)", count, found, err)
+	}
+
+	mockCtx.On("GetObjectState", mockCtx, store, "nil").Return(nil, true, nil).Once()
+	stored, found, err := dbos.GetObjectState[*int](mockCtx, store, "nil")
+	if err != nil || !found || stored != nil {
+		t.Fatalf("GetObjectState of a stored nil = (%v, %v, %v), want (nil, true, nil)", stored, found, err)
+	}
+
+	mockCtx.On("GetObjectStates", mockCtx, store, []string{"a", "nil"}).Return(map[string]any{"a": 1, "nil": nil}, nil).Once()
+	values, err := dbos.GetObjectStates[any](mockCtx, store, []string{"a", "nil"})
+	if err != nil || len(values) != 2 || values["a"] != 1 || values["nil"] != nil {
+		t.Fatalf("GetObjectStates = (%v, %v), want (map[a:1 nil:<nil>], nil)", values, err)
+	}
+}

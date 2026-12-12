@@ -479,7 +479,8 @@ func TestConductorClientRequests(t *testing.T) {
 	}
 
 	t.Run("enqueue chooses the workflow ID and the creator", func(t *testing.T) {
-		handle, err := Enqueue[string, int](client, "queue", "workflow", 7, WithEnqueuePriority(3), WithEnqueueDelay(2*time.Second), WithEnqueueTimeout(time.Minute))
+		handle, err := Enqueue[string, int](client, "queue", "workflow", 7, WithEnqueuePriority(3), WithEnqueueDelay(2*time.Second), WithEnqueueTimeout(time.Minute),
+			WithEnqueueQueuePartitionKey("partition"), WithEnqueueDeduplicationID("dedup"))
 		require.NoError(t, err)
 		_, request := fake.last()
 		queueName, enqueue := enqueued(request)
@@ -491,6 +492,8 @@ func TestConductorClientRequests(t *testing.T) {
 		assert.Equal(t, uint(3), enqueue.Priority)
 		assert.Equal(t, 2*time.Second, enqueue.DelayDuration)
 		assert.Equal(t, time.Minute, enqueue.WorkflowTimeout)
+		assert.Equal(t, "partition", enqueue.QueuePartitionKey)
+		assert.Equal(t, "dedup", enqueue.DeduplicationID)
 		assert.Equal(t, encodedJSON(t, 7), enqueue.Serialized.Input)
 		assert.Equal(t, "DBOS_JSON", enqueue.Serialized.Serialization)
 		assert.Empty(t, enqueue.ApplicationVersion, "a client leaves the version to the application")

@@ -27,14 +27,15 @@ import (
 //
 //	class_name, config_name, workflow_id, app_version, timeout_ms,
 //	deadline_epoch_ms, deduplication_id, priority, queue_partition_key,
-//	authenticated_user, authenticated_roles, delay_until_epoch_ms)
+//	authenticated_user, authenticated_roles, delay_until_epoch_ms,
+//	application_name, object_name, object_id)
 //
 // authenticated_roles is a JSON-encoded array of strings.
 func callEnqueueWorkflow(ctx context.Context, pool interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, schema string, params map[string]any) (string, error) {
 	sanitized := pgx.Identifier{schema}.Sanitize()
-	query := fmt.Sprintf(`SELECT %s.enqueue_workflow($1, $2, $3::json[], $4::json, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`, sanitized)
+	query := fmt.Sprintf(`SELECT %s.enqueue_workflow($1, $2, $3::json[], $4::json, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`, sanitized)
 
 	get := func(key string) any { return params[key] }
 
@@ -56,6 +57,9 @@ func callEnqueueWorkflow(ctx context.Context, pool interface {
 		get("authenticated_user"),   // $14
 		get("authenticated_roles"),  // $15
 		get("delay_until_epoch_ms"), // $16
+		get("application_name"),     // $17
+		get("object_name"),          // $18
+		get("object_id"),            // $19
 	).Scan(&wfID)
 	return wfID, err
 }
@@ -140,6 +144,10 @@ func TestPgsqlClient(t *testing.T) {
 		return Recv[string](ctx, topic, 30*time.Second)
 	}
 	RegisterWorkflow(serverCtx, recvWorkflow, WithWorkflowName("pgsql_recv_test"))
+
+	// A durable object's method, which returns "<object ID>:<input>".
+	RegisterDurableObject[testInbox](serverCtx, "SqlEnqueued", nil)
+	RegisterObjectWorkflow(serverCtx, (*testInbox).Receive, WithWorkflowName("SqlEnqueued.run"))
 
 	err = Launch(serverCtx)
 	require.NoError(t, err)
@@ -406,6 +414,74 @@ func TestPgsqlClient(t *testing.T) {
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "delay_until_epoch_ms must be >= 0")
+	})
+
+	t.Run("EnqueueOntoAnObject", func(t *testing.T) {
+		// Nothing serves this queue: the row stays ENQUEUED.
+		wfID, err := callEnqueueWorkflow(context.Background(), pool, schema, map[string]any{
+			"workflow_name":   "SqlEnqueued.run",
+			"queue_name":      "unserved_queue",
+			"positional_args": []string{`"v"`},
+			"object_name":     "SqlEnqueued",
+			"object_id":       "s1",
+		})
+		require.NoError(t, err)
+		handle, err := RetrieveWorkflow[string](serverCtx, wfID)
+		require.NoError(t, err)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, WorkflowStatusEnqueued, status.Status)
+		assert.Equal(t, "SqlEnqueued", status.ObjectName)
+		assert.Equal(t, "s1", status.ObjectID)
+		require.NoError(t, CancelWorkflow(serverCtx, wfID))
+
+		for _, refused := range []struct {
+			params map[string]any
+			msg    string
+		}{
+			{map[string]any{"object_name": "SqlEnqueued"}, "object_name and object_id must be given together"},
+			{map[string]any{"object_id": "s1"}, "object_name and object_id must be given together"},
+			{map[string]any{"object_name": "SqlEnqueued", "object_id": ""}, "object_name and object_id cannot be empty strings"},
+			{map[string]any{"object_name": "SqlEnqueued", "object_id": "s1", "class_name": "C"}, "cannot be combined with class_name or config_name"},
+			{map[string]any{"object_name": "SqlEnqueued", "object_id": "s1", "config_name": "c"}, "cannot be combined with class_name or config_name"},
+		} {
+			refused.params["workflow_name"] = "SqlEnqueued.run"
+			refused.params["queue_name"] = "unserved_queue"
+			_, err := callEnqueueWorkflow(context.Background(), pool, schema, refused.params)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), refused.msg)
+		}
+
+		t.Run("RunsOnTheObject", func(t *testing.T) {
+			wfID, err := callEnqueueWorkflow(context.Background(), pool, schema, map[string]any{
+				"workflow_name":   "SqlEnqueued.run",
+				"queue_name":      queue.GetName(),
+				"positional_args": []string{`"v"`},
+				"object_name":     "SqlEnqueued",
+				"object_id":       "s1",
+			})
+			require.NoError(t, err)
+			handle, err := RetrieveWorkflow[string](serverCtx, wfID)
+			require.NoError(t, err)
+			result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+			require.NoError(t, err)
+			assert.Equal(t, "s1:v", result, "the dequeued workflow runs on the object with the enqueued ID")
+		})
+
+		t.Run("NoOtherOverload", func(t *testing.T) {
+			skipIfCockroach(t, "reads the function's arity from Postgres' pg_proc")
+			var arities []int
+			rows, err := pool.Query(context.Background(), `SELECT p.pronargs FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+				WHERE n.nspname = $1 AND p.proname = 'enqueue_workflow'`, schema)
+			require.NoError(t, err)
+			for rows.Next() {
+				var arity int
+				require.NoError(t, rows.Scan(&arity))
+				arities = append(arities, arity)
+			}
+			require.NoError(t, rows.Err())
+			assert.Equal(t, []int{19}, arities, "the 19-argument signature replaces the 17-argument one")
+		})
 	})
 
 	t.Run("SendWithTopic", func(t *testing.T) {

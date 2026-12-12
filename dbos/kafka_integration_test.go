@@ -484,6 +484,8 @@ func TestKafkaRuntimeAccessors(t *testing.T) {
 	RegisterWorkflow(ctx, unnamed)
 	RegisterWorkflow(ctx, portable, WithWorkflowName("portable"), WithWorkflowPortable())
 	RegisterWorkflow(ctx, instance.Run, WithInstance(instance))
+	RegisterDurableObject[testPortableBox](ctx, "PortableBox", nil, WithDurableObjectPortable())
+	RegisterObjectWorkflow(ctx, (*testPortableBox).Put)
 
 	t.Run("ResolveWorkflowName", func(t *testing.T) {
 		name, err := c.ResolveWorkflowName(named)
@@ -500,17 +502,19 @@ func TestKafkaRuntimeAccessors(t *testing.T) {
 			assert.NotContains(t, err.Error(), "scheduled workflows")
 		}
 		// The scheduler's resolution keeps its hint.
-		_, err = c.resolveWorkflowName(unregistered)
+		_, err = c.resolveScheduleWorkflowName(ScheduleSpec{Workflow: func(ctx Context, _ ScheduledWorkflowInput) (string, error) { return "", nil }})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "scheduled workflows")
 	})
 
 	t.Run("ResolveWorkflowSerialization", func(t *testing.T) {
-		serialization, err := c.ResolveWorkflowSerialization(portable)
-		require.NoError(t, err)
-		assert.Equal(t, PortableSerializerName, serialization)
+		for _, fn := range []any{portable, (*testPortableBox).Put} {
+			serialization, err := c.ResolveWorkflowSerialization(fn)
+			require.NoError(t, err)
+			assert.Equal(t, PortableSerializerName, serialization, funcName(fn))
+		}
 		for _, fn := range []any{named, unnamed} {
-			serialization, err = c.ResolveWorkflowSerialization(fn)
+			serialization, err := c.ResolveWorkflowSerialization(fn)
 			require.NoError(t, err)
 			assert.Equal(t, "DBOS_JSON", serialization)
 		}

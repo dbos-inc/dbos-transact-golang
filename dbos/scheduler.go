@@ -27,7 +27,11 @@ import (
 // workflow is registered — allowing schedules to be managed for workflows
 // owned by any process or language. From a Context, Workflow can be set
 // instead to reference a registered Go workflow function directly; when set,
-// it takes precedence over WorkflowName.
+// it takes precedence over WorkflowName. A durable object's workflow method
+// runs on the object that ObjectName and ObjectID name. From a Context, give
+// Workflow its method expression, such as (*Ticker).Tick: a method value, such
+// as ticker.Tick, is refused. From a Client, give WorkflowName its registered
+// name. A sharded system database refuses a schedule on a durable object.
 type ScheduleSpec struct {
 	ScheduleName      string // Required: unique name of the schedule
 	Schedule          string // Required: cron expression driving the schedule
@@ -40,6 +44,9 @@ type ScheduleSpec struct {
 	QueueName         string // Optional queue to route scheduled invocations to (defaults to the internal queue)
 	ApplicationName   string // Optional application that owns the schedule and runs its workflows (defaults to the caller's application)
 	ShardKey          string // The shard key the schedule's workflows run under: required on a sharded system database, an error otherwise
+	ObjectName        string // The durable object type whose workflow method the schedule runs; given with ObjectID, never with WorkflowClassName
+	ObjectID          string // The ID of the durable object the scheduled method runs on
+	QueuePartitionKey string // The queue partition the schedule's runs are enqueued under: requires QueueName, and required on a partitioned queue
 }
 
 const (
@@ -118,6 +125,9 @@ type scheduleSignature struct {
 	CronTimezone      string
 	QueueName         string
 	ShardKey          string
+	ObjectName        string
+	ObjectID          string
+	QueuePartitionKey string
 }
 
 func (c *dbosContext) calculateSignature(s WorkflowSchedule) scheduleSignature {
@@ -129,6 +139,9 @@ func (c *dbosContext) calculateSignature(s WorkflowSchedule) scheduleSignature {
 		CronTimezone:      s.CronTimezone,
 		QueueName:         s.QueueName,
 		ShardKey:          s.ShardKey,
+		ObjectName:        s.ObjectName,
+		ObjectID:          s.ObjectID,
+		QueuePartitionKey: s.QueuePartitionKey,
 	}
 }
 

@@ -37,6 +37,8 @@ type ListWorkflowsInput struct {
 	IsDebounced      *bool
 	ShardKeys        []string
 	ParentShardKeys  []string
+	ObjectName       []string
+	ObjectID         []string
 
 	SkipSerialization bool // Input, output and error as stored, not decoded
 }
@@ -106,6 +108,7 @@ type GetWorkflowAggregatesInput struct {
 	GroupByExecutorID         bool
 	GroupByApplicationVersion bool
 	GroupByApplicationName    bool
+	GroupByObjectName         bool
 
 	// Select* flags choose which aggregates to compute. At least one must be true.
 	// MinCreatedAt is an epoch-ms timestamp; the latency fields are in milliseconds.
@@ -135,6 +138,8 @@ type GetWorkflowAggregatesInput struct {
 	ForkedFrom         []string
 	ParentWorkflowID   []string
 	ApplicationName    []string
+	ObjectName         []string
+	ObjectID           []string
 	WasForkedFrom      *bool
 	IsFork             *bool
 	HasParent          *bool
@@ -218,6 +223,7 @@ type EnqueueOptions struct {
 	QueuePartitionKey   string
 	ClassName           string
 	ConfigName          *string
+	Object              *EnqueueObject // Durable object the workflow method runs on
 	DelayDuration       time.Duration
 	AuthenticatedUser   string
 	AssumedRole         string
@@ -238,6 +244,11 @@ type EnqueueParent struct {
 	WorkflowID string
 	ShardKey   string
 	CreatorXID string
+}
+
+type EnqueueObject struct {
+	Name string // Durable object type
+	ID   string
 }
 
 type EnqueueOption func(*EnqueueOptions)

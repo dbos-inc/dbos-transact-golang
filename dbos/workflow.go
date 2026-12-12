@@ -762,6 +762,9 @@ type WorkflowRegistryEntry struct {
 	ConfigName   string // Config name for configured instance workflows
 	autoUpgrade  *bool  // WithAutoUpgrade; nil inherits Config.AutoUpgrade
 	portable     bool   // WithWorkflowPortable
+
+	object     *durableObjectType                                                   // The durable object type of an object's method
+	bindObject func(object durableObjectRef) (typeErasedWorkflowFunc, WorkflowFunc) // An object's method, bound to one object
 }
 
 func registerWorkflow(ctx Context, entry WorkflowRegistryEntry) {
@@ -775,10 +778,29 @@ func registerWorkflow(ctx Context, entry WorkflowRegistryEntry) {
 		panic("Cannot register workflow after DBOS has launched")
 	}
 
+	objectMethodName := entry.Name
+	if objectMethodName == "" {
+		objectMethodName = entry.FQN
+	}
+	if entry.object != nil {
+		if _, exists := c.durableObjects.method(entry.object.name, objectMethodName); exists {
+			c.logger.Error("durable object workflow already registered", "object_name", entry.object.name, "workflow_name", objectMethodName)
+			panic(models.NewConflictingRegistrationError(entry.object.name + "/" + objectMethodName))
+		}
+	}
+
 	// Check if workflow already exists and store atomically using LoadOrStore
 	if _, exists := c.workflowRegistry.LoadOrStore(entry.FQN, entry); exists {
 		c.logger.Error("workflow function already registered", "fqn", entry.FQN)
 		panic(models.NewConflictingRegistrationError(entry.FQN))
+	}
+
+	// An object's method is looked up by its object's registration, apart from plain workflows' names.
+	if entry.object != nil {
+		if err := c.durableObjects.addMethod(entry.object, objectMethodName, entry.FQN); err != nil {
+			panic(err)
+		}
+		return
 	}
 
 	// We need to get a mapping from custom name to FQN for registry lookups that might not know the FQN (queue, recovery)
@@ -978,6 +1000,23 @@ func RegisterWorkflow[P any, R any](ctx Context, fn Workflow[P, R], opts ...Work
 		fqn = instanceQualifiedName(fqn, configName)
 	}
 
+	typedErasedWorkflow, registeredWorkflow := workflowFuncs(fqn, fn)
+	registerWorkflow(ctx, WorkflowRegistryEntry{
+		typeErasedFn: typedErasedWorkflow,
+		workflowFn:   registeredWorkflow,
+		FQN:          fqn,
+		MaxRetries:   registrationParams.maxRetries,
+		Name:         registrationParams.name,
+		ClassName:    className,
+		ConfigName:   configName,
+		autoUpgrade:  registrationParams.autoUpgrade,
+		portable:     registrationParams.portable,
+	})
+
+}
+
+// workflowFuncs returns a workflow's two type-erased forms, for an encoded input and for a raw one.
+func workflowFuncs[P any, R any](fqn string, fn Workflow[P, R]) (typeErasedWorkflowFunc, WorkflowFunc) {
 	// Register a type-erased version of the durable workflow for the queue runner.
 	// Input will always come, encoded, from the database, so we decode it into the target type (captured by this wrapped closure)
 	// inputSerialization is the DB-stored serialization format for the encoded input.
@@ -1014,28 +1053,7 @@ func RegisterWorkflow[P any, R any](ctx Context, fn Workflow[P, R], opts ...Work
 		}
 		return fn(ctx, typedInput)
 	})
-
-	registerWorkflow(ctx, WorkflowRegistryEntry{
-		typeErasedFn: typedErasedWorkflow,
-		workflowFn:   registeredWorkflow,
-		FQN:          fqn,
-		MaxRetries:   registrationParams.maxRetries,
-		Name:         registrationParams.name,
-		ClassName:    className,
-		ConfigName:   configName,
-		autoUpgrade:  registrationParams.autoUpgrade,
-		portable:     registrationParams.portable,
-	})
-
-}
-
-// resolveWorkflowName returns either the FQN or the custom name of a function, if present in the workflow registry
-func (c *dbosContext) resolveWorkflowName(workflowFn any) (string, error) {
-	name, err := c.lookupWorkflowName(workflowFn)
-	if err != nil && workflowFn != nil {
-		return "", fmt.Errorf("%w (note: configured instances are not supported with scheduled workflows)", err)
-	}
-	return name, err
+	return typedErasedWorkflow, registeredWorkflow
 }
 
 // lookupWorkflowName returns the registered name of a workflow function, which is not
@@ -1069,10 +1087,19 @@ func (c *dbosContext) lookupWorkflowEntry(workflowFn any) (WorkflowRegistryEntry
 	return registered.(WorkflowRegistryEntry), nil
 }
 
+// startsPortable reports whether a start by the function is portable by registration: the method's own, or its object type's.
+func (e WorkflowRegistryEntry) startsPortable() bool {
+	return e.portable || (e.object != nil && e.object.portable)
+}
+
 // isRegisteredPortable reports whether the workflow registered in this process under
-// name (qualified with configName for a configured instance) was registered with
-// WithWorkflowPortable.
-func (c *dbosContext) isRegisteredPortable(name, configName string) bool {
+// name (qualified with configName for a configured instance, or a method of the durable
+// object type objectName) was registered with WithWorkflowPortable.
+func (c *dbosContext) isRegisteredPortable(name, configName, objectName string) bool {
+	if objectName != "" {
+		entry, ok := c.objectWorkflowEntry(objectName, name)
+		return ok && entry.portable
+	}
 	lookupName := name
 	if configName != "" {
 		lookupName = instanceQualifiedName(name, configName)
@@ -1212,6 +1239,8 @@ type workflowOptions struct {
 	WorkflowAttributes  map[string]any
 	isPortableWorkflow  bool
 	runInstance         ConfiguredInstance
+	runObject           durableObjectRef      // WithRunObject
+	debounceObject      *models.EnqueueObject // WithDebounceObject
 	ShardKey            *string
 	err                 error // invalid option usage, surfaced when options are parsed
 }
@@ -1267,7 +1296,9 @@ func WithApplicationVersion(version string) WorkflowOption {
 	}
 }
 
-// WithDeduplicationID sets a deduplication ID for a queue workflow.
+// WithDeduplicationID sets a deduplication ID for a queue workflow. The ID is unique
+// across the whole queue, all its partitions included: to deduplicate per partition,
+// put the partition key into the ID.
 func WithDeduplicationID(id string) WorkflowOption {
 	return func(p *workflowOptions) {
 		p.DeduplicationID = id
@@ -1292,7 +1323,8 @@ func WithPriority(priority uint) WorkflowOption {
 
 // WithQueuePartitionKey sets the queue partition key for partitioned queues.
 // When a queue is partitioned, workflows with the same partition key are processed
-// with separate concurrency limits per partition.
+// with separate concurrency limits per partition. A deduplication ID (WithDeduplicationID)
+// still spans the whole queue, all its partitions included.
 func WithQueuePartitionKey(partitionKey string) WorkflowOption {
 	return func(p *workflowOptions) {
 		p.QueuePartitionKey = partitionKey
@@ -1536,20 +1568,28 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	}
 
 	// Lookup the registry for registration-time options
-	registeredWorkflowAny, exists := c.workflowRegistry.Load(params.WorkflowName)
+	registeredWorkflow, exists := c.loadWorkflowEntry(params.WorkflowName)
 	if !exists {
 		c.logger.Error("workflow not found in registry", "workflow_name", params.WorkflowName)
 		return nil, models.NewNonExistentWorkflowError(params.WorkflowName)
 	}
-	registeredWorkflow, ok := registeredWorkflowAny.(WorkflowRegistryEntry)
-	if !ok {
-		c.logger.Error("invalid workflow registry entry type for workflow", "workflow_name", params.WorkflowName)
-		return nil, fmt.Errorf("invalid workflow registry entry type for workflow %s", params.WorkflowName)
-	}
 	if len(registeredWorkflow.Name) > 0 {
 		params.WorkflowName = registeredWorkflow.Name
+	} else {
+		params.WorkflowName = registeredWorkflow.FQN
 	}
-	if registeredWorkflow.portable {
+	if params.debounceObject != nil {
+		return nil, models.NewInvalidOptionError("WithDebounceObject applies to a debounce: start a durable object's method with WithRunObject")
+	}
+	object, err := checkRunObject(registeredWorkflow.object, params.WorkflowName, params.runObject)
+	if err != nil {
+		return nil, err
+	}
+	if object != nil {
+		// The object the option names runs the method, whichever object the method value was taken from.
+		_, fn = registeredWorkflow.bindObject(params.runObject)
+	}
+	if registeredWorkflow.startsPortable() {
 		params.isPortableWorkflow = true
 	}
 
@@ -1581,12 +1621,6 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	if params.Priority > 0 && params.queue == nil {
 		c.logger.Error("priority provided but queue name is missing", "workflow_name", params.WorkflowName)
 		return nil, models.NewInvalidOptionError("priority provided but queue name is missing")
-	}
-
-	// Validate partition key and deduplication ID are not both provided (they are incompatible)
-	if len(params.QueuePartitionKey) > 0 && len(params.DeduplicationID) > 0 {
-		c.logger.Error("partition key and deduplication ID cannot be used together", "workflow_name", params.WorkflowName)
-		return nil, models.NewInvalidOptionError("partition key and deduplication ID cannot be used together")
 	}
 
 	// A non-default deduplication policy only applies to a queued workflow with a deduplication ID
@@ -1766,7 +1800,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	}
 
 	// Serialize input before storing in workflow status. The format is this workflow's
-	// own (WithWorkflowPortable or WithPortableWorkflow), never inherited from a portable parent.
+	// own (its registration's or WithPortableWorkflow), never inherited from a portable parent.
 	encodedInput, serialization, serErr := encodeWorkflowInput(c, input, params.isPortableWorkflow)
 	if serErr != nil {
 		c.logger.Error("failed to serialize workflow input", "error", serErr, "workflow_id", workflowID)
@@ -1801,6 +1835,9 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 		Attributes:         params.WorkflowAttributes,
 		Serialization:      serialization,
 		ShardKey:           shardKey,
+	}
+	if object != nil {
+		workflowStatus.ObjectName, workflowStatus.ObjectID = object.Name, object.ID
 	}
 	if isChildWorkflow {
 		workflowStatus.ParentWorkflowID = parentWorkflowState.workflowID
@@ -2333,7 +2370,9 @@ func WithEnqueueApplicationVersion(version string) EnqueueOption {
 	}
 }
 
-// WithEnqueueDeduplicationID sets a deduplication ID for the enqueued workflow.
+// WithEnqueueDeduplicationID sets a deduplication ID for the enqueued workflow. The ID
+// is unique across the whole queue, all its partitions included: to deduplicate per
+// partition, put the partition key into the ID.
 func WithEnqueueDeduplicationID(id string) EnqueueOption {
 	return func(opts *models.EnqueueOptions) {
 		opts.DeduplicationID = id
@@ -2364,7 +2403,8 @@ func WithEnqueueTimeout(timeout time.Duration) EnqueueOption {
 
 // WithEnqueueQueuePartitionKey sets the queue partition key for partitioned queues.
 // When a queue is partitioned, workflows with the same partition key are processed
-// with separate concurrency limits per partition.
+// with separate concurrency limits per partition. A deduplication ID
+// (WithEnqueueDeduplicationID) still spans the whole queue, all its partitions included.
 func WithEnqueueQueuePartitionKey(partitionKey string) EnqueueOption {
 	return func(opts *models.EnqueueOptions) {
 		opts.QueuePartitionKey = partitionKey
@@ -2388,6 +2428,17 @@ func WithEnqueueClassName(className string) EnqueueOption {
 func WithEnqueueConfigName(configName string) EnqueueOption {
 	return func(opts *models.EnqueueOptions) {
 		opts.ConfigName = &configName
+	}
+}
+
+// WithEnqueueObject runs the enqueued workflow method on the durable object of type
+// objectName and ID objectID. Both must be non-empty, and it cannot be combined with
+// WithEnqueueClassName or WithEnqueueConfigName. Where the application enqueues for
+// itself, Enqueue refuses it when objectName is a type registered there without a
+// method of that workflow name.
+func WithEnqueueObject(objectName, objectID string) EnqueueOption {
+	return func(opts *models.EnqueueOptions) {
+		opts.Object = &models.EnqueueObject{Name: objectName, ID: objectID}
 	}
 }
 
@@ -2547,14 +2598,22 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		return nil, models.NewInvalidOptionError("workflow name is required")
 	}
 
-	// Validate partition key and deduplication ID are not both provided (they are incompatible)
-	if len(params.QueuePartitionKey) > 0 && len(params.DeduplicationID) > 0 {
-		return nil, models.NewInvalidOptionError("partition key and deduplication ID cannot be used together")
-	}
-
 	// A non-default deduplication policy only applies with a deduplication ID
 	if params.DeduplicationPolicy != DeduplicationPolicyReject && len(params.DeduplicationID) == 0 {
 		return nil, models.NewInvalidOptionError("a deduplication policy requires a deduplication ID")
+	}
+
+	if err := validateEnqueueObject("WithEnqueueObject", params.Object, params.ClassName != "" || params.ConfigName != nil); err != nil {
+		return nil, err
+	}
+	if params.ApplicationName == "" || params.ApplicationName == c.ownerAppName() {
+		var configName string
+		if params.ConfigName != nil {
+			configName = *params.ConfigName
+		}
+		if err := c.checkObjectMethod("WithEnqueueObject", params.WorkflowName, configName, params.Object); err != nil {
+			return nil, err
+		}
 	}
 
 	// Within a workflow, the enqueue is checkpointed as a step; it cannot run inside a step
@@ -2618,11 +2677,14 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		encodedInput, serialization = params.Serialized.Input, params.Serialized.Serialization
 	} else {
 		_, isPortableArgs := input.(PortableWorkflowArgs)
-		var configName string
+		var configName, objectName string
 		if params.ConfigName != nil {
 			configName = *params.ConfigName
 		}
-		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.WorkflowName, configName)
+		if params.Object != nil {
+			objectName = params.Object.Name
+		}
+		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(params.WorkflowName, configName, objectName)
 		var err error
 		encodedInput, serialization, err = encodeWorkflowInput(c, input, portable)
 		if err != nil {
@@ -2664,6 +2726,9 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 		DebounceDeadline:   params.DebounceDeadline,
 		IsDebounced:        params.IsDebounced,
 		ShardKey:           shardKey,
+	}
+	if params.Object != nil {
+		status.ObjectName, status.ObjectID = params.Object.Name, params.Object.ID
 	}
 	if isWithinWorkflow {
 		status.ParentWorkflowID = wfState.workflowID
@@ -2798,6 +2863,20 @@ func (c *dbosContext) enqueueFromWorkflow(host, client *dbosContext, queueName, 
 	return newWorkflowPollingHandle[any](c, enqueuedID, shardKey), nil
 }
 
+// validateEnqueueObject checks the object an option names: a name and an ID, both non-empty, and no class or config name.
+func validateEnqueueObject(option string, object *models.EnqueueObject, classOrConfig bool) error {
+	if object == nil {
+		return nil
+	}
+	if object.Name == "" || object.ID == "" {
+		return models.NewInvalidOptionError(option + ": the object name and ID cannot be empty")
+	}
+	if classOrConfig {
+		return models.NewInvalidOptionError(option + " cannot be combined with a class name or a config name")
+	}
+	return nil
+}
+
 // Insert the enqueued workflow and, under the return-existing policy, look up the workflow
 // holding its deduplication ID when the insert collides with it. The lookup reads in tx.
 func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status WorkflowStatus, creatorXID string, queueName string, params *models.EnqueueOptions, returnExisting bool) (string, error) {
@@ -2854,8 +2933,14 @@ func (c *dbosContext) insertEnqueuedWorkflow(ctx context.Context, tx Tx, status 
 //   - WithEnqueueQueuePartitionKey: Queue partition key for partitioned queues
 //   - WithEnqueueClassName: Class/namespace name for cross-language dispatch
 //   - WithEnqueueConfigName: Config/instance name for configured-instance workflows
+//   - WithEnqueueObject: Durable object name and ID to run the workflow method on (required for a durable object's method)
 //   - WithEnqueueAuthenticatedUser, WithEnqueueAssumedRole, WithEnqueueAuthenticatedRoles: Auth metadata recorded on the workflow
 //   - WithEnqueueAttributes: Custom key-value attributes recorded on the workflow
+//
+// On an application's Context, for its own application, Enqueue refuses a name registered
+// there only as a durable object's method without WithEnqueueObject, and an object whose
+// type is registered there without a method of that name. A Client has no registry and
+// checks neither.
 //
 // Returns a typed workflow handle that can be used to check status and retrieve results.
 // The handle uses polling to check workflow completion since the execution is asynchronous.
@@ -6891,6 +6976,22 @@ func WithFilterParentShardKeys(shardKeys ...string) ListWorkflowsOption {
 	}
 }
 
+// WithFilterObjectName lists workflows run on durable objects of these types.
+// With no names it filters nothing.
+func WithFilterObjectName(objectName ...string) ListWorkflowsOption {
+	return func(p *models.ListWorkflowsInput) {
+		p.ObjectName = objectName
+	}
+}
+
+// WithFilterObjectID lists workflows run on durable objects with these IDs, of any
+// type unless WithFilterObjectName also applies. With no IDs it filters nothing.
+func WithFilterObjectID(objectID ...string) ListWorkflowsOption {
+	return func(p *models.ListWorkflowsInput) {
+		p.ObjectID = objectID
+	}
+}
+
 // WithFilterApplicationName lists workflows owned by these applications (plus
 // unclaimed ones). By default only this handle's own application's workflows
 // are listed.
@@ -6957,6 +7058,8 @@ func (c *dbosContext) ListWorkflows(_ Client, opts ...ListWorkflowsOption) ([]Wo
 		IsDebounced:        params.IsDebounced,
 		ShardKeys:          params.ShardKeys,
 		ParentShardKeys:    params.ParentShardKeys,
+		ObjectName:         params.ObjectName,
+		ObjectID:           params.ObjectID,
 	}
 
 	decodeInput := params.LoadInput && !params.SkipSerialization
@@ -7313,6 +7416,7 @@ func (c *dbosContext) GetWorkflowAggregates(_ Client, input GetWorkflowAggregate
 		GroupByExecutorID:         input.GroupByExecutorID,
 		GroupByApplicationVersion: input.GroupByApplicationVersion,
 		GroupByApplicationName:    input.GroupByApplicationName,
+		GroupByObjectName:         input.GroupByObjectName,
 		SelectCount:               input.SelectCount,
 		SelectMinCreatedAt:        input.SelectMinCreatedAt,
 		SelectMaxQueueWaitMs:      input.SelectMaxQueueWaitMs,
@@ -7335,6 +7439,8 @@ func (c *dbosContext) GetWorkflowAggregates(_ Client, input GetWorkflowAggregate
 		ForkedFrom:                input.ForkedFrom,
 		ParentWorkflowID:          input.ParentWorkflowID,
 		ApplicationName:           input.ApplicationName,
+		ObjectName:                input.ObjectName,
+		ObjectID:                  input.ObjectID,
 		WasForkedFrom:             input.WasForkedFrom,
 		IsFork:                    input.IsFork,
 		HasParent:                 input.HasParent,
@@ -7361,13 +7467,14 @@ func (c *dbosContext) GetWorkflowAggregates(_ Client, input GetWorkflowAggregate
 // At least one GroupBy* flag in the input must be true, or TimeBucketSize must be > 0.
 // Filter fields (Status, StartTime, EndTime, Name, ApplicationVersion, ExecutorID,
 // QueueName, WorkflowIDPrefix, WorkflowIDs, AuthenticatedUser, ForkedFrom,
-// ParentWorkflowID, WasForkedFrom, IsFork, HasParent, Attributes) narrow which workflows are
-// counted before grouping. Attributes filtering requires a Postgres-compatible system database.
+// ParentWorkflowID, ObjectName, ObjectID, WasForkedFrom, IsFork, HasParent, Attributes) narrow
+// which workflows are counted before grouping. Attributes filtering requires a
+// Postgres-compatible system database.
 //
 // At least one Select* flag must be true. Returns one WorkflowAggregateRow per non-empty
 // group. Each row's Group map contains an entry per enabled grouping column ("status",
 // "name", "queue_name", "executor_id", "application_version", "application_name",
-// "time_bucket"). Map values are
+// "object_name", "time_bucket"). Map values are
 // pointers to allow representing NULL grouping values (e.g. workflows without a queue_name).
 // Count, MinCreatedAt, MaxQueueWaitMs and MaxTotalLatencyMs are populated only for the
 // corresponding enabled Select* flag; the rest are nil.
@@ -7540,36 +7647,77 @@ func ListenedQueues(ctx Context) []string {
 /*******************************/
 
 // validateScheduledWorkflowFn ensures fn has signature
-// func(Context, ScheduledWorkflowInput) (any, error). Used by
+// func(Context, ScheduledWorkflowInput) (any, error), or, for a durable object's
+// method expression, func(*T, Context, ScheduledWorkflowInput) (R, error). Used by
 // ApplySchedules where each entry's WorkflowFn is type-erased.
 func validateScheduledWorkflowFn(fn any) error {
 	t := reflect.TypeOf(fn)
 	if t == nil || t.Kind() != reflect.Func {
 		return errors.New("workflow function must be a function")
 	}
-	if t.NumIn() < 2 {
+	input := 1
+	if t.NumIn() > 0 && t.In(0) != reflect.TypeFor[Context]() {
+		input = 2 // A method expression takes its object first
+	}
+	if t.NumIn() <= input {
 		return errors.New("workflow function must accept (Context, ScheduledWorkflowInput)")
 	}
-	if t.In(1) != reflect.TypeFor[ScheduledWorkflowInput]() {
-		return fmt.Errorf("scheduled workflow function must accept a ScheduledWorkflowInput as input, got %v", t.In(1))
+	if t.In(input) != reflect.TypeFor[ScheduledWorkflowInput]() {
+		return fmt.Errorf("scheduled workflow function must accept a ScheduledWorkflowInput as input, got %v", t.In(input))
 	}
 	return nil
 }
 
 // resolveScheduleWorkflowName returns the workflow name targeted by a
-// ScheduleSpec. When spec.Workflow is set it takes precedence: the function
-// must be registered on this context and its registered name is returned.
+// ScheduleSpec, and checks the durable object it names. When spec.Workflow is
+// set it takes precedence: the function must be registered on this context and
+// its registered name is returned.
 func (c *dbosContext) resolveScheduleWorkflowName(spec ScheduleSpec) (string, error) {
-	if spec.Workflow != nil {
-		if err := validateScheduledWorkflowFn(spec.Workflow); err != nil {
-			return "", err
+	const option = "ScheduleSpec.ObjectName and ScheduleSpec.ObjectID"
+	var object *models.EnqueueObject
+	if spec.ObjectName != "" || spec.ObjectID != "" {
+		object = &models.EnqueueObject{Name: spec.ObjectName, ID: spec.ObjectID}
+	}
+	if err := validateEnqueueObject(option, object, spec.WorkflowClassName != ""); err != nil {
+		return "", err
+	}
+	if spec.QueuePartitionKey != "" && spec.QueueName == "" {
+		return "", models.NewInvalidOptionError("ScheduleSpec.QueuePartitionKey requires a ScheduleSpec.QueueName")
+	}
+	if spec.Workflow == nil {
+		if spec.WorkflowName == "" {
+			return "", models.NewInvalidOptionError("one of workflow_name or workflow is required")
 		}
-		return c.resolveWorkflowName(spec.Workflow)
+		if spec.ApplicationName == "" || spec.ApplicationName == c.ownerAppName() {
+			if err := c.checkObjectMethod(option, spec.WorkflowName, "", object); err != nil {
+				return "", err
+			}
+		}
+		return spec.WorkflowName, nil
 	}
-	if spec.WorkflowName == "" {
-		return "", models.NewInvalidOptionError("one of workflow_name or workflow is required")
+
+	if err := validateScheduledWorkflowFn(spec.Workflow); err != nil {
+		return "", err
 	}
-	return spec.WorkflowName, nil
+	entry, err := c.lookupWorkflowEntry(spec.Workflow)
+	if err != nil {
+		fqn := runtime.FuncForPC(reflect.ValueOf(spec.Workflow).Pointer()).Name()
+		if _, ok := c.durableObjects.alias(fqn); ok {
+			return "", fmt.Errorf("%w (note: schedule a durable object's method by its method expression, such as (*T).Method)", err)
+		}
+		return "", fmt.Errorf("%w (note: configured instances are not supported with scheduled workflows)", err)
+	}
+	name := entry.Name
+	if name == "" {
+		name = entry.FQN
+	}
+	if entry.object != nil && object == nil {
+		return "", models.NewInvalidOptionError(fmt.Sprintf("workflow %s is a method of durable object %s: name the object with %s", name, entry.object.name, option))
+	}
+	if object != nil && (entry.object == nil || entry.object.name != object.Name) {
+		return "", models.NewInvalidOptionError(fmt.Sprintf("%s: workflow %s is not a method of durable object %s", option, name, object.Name))
+	}
+	return name, nil
 }
 
 func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
@@ -7613,6 +7761,9 @@ func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
 		QueueName:         spec.QueueName,
 		ApplicationName:   c.requestedOwner(spec.ApplicationName),
 		ShardKey:          spec.ShardKey,
+		ObjectName:        spec.ObjectName,
+		ObjectID:          spec.ObjectID,
+		QueuePartitionKey: spec.QueuePartitionKey,
 	}
 
 	if state, inWorkflow := c.Value(workflowStateKey).(*workflowState); inWorkflow && state != nil {
@@ -7637,7 +7788,12 @@ func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
 // The target workflow is identified by spec.WorkflowName, so schedules can be
 // created from a Client for workflows owned by any process or language. From a
 // Context, spec.Workflow can reference a registered Go workflow function
-// directly instead.
+// directly instead. A durable object's workflow method runs on the object that
+// spec.ObjectName and spec.ObjectID name: from a Context, spec.Workflow takes its
+// method expression, such as (*Ticker).Tick, and refuses a method value; from a
+// Client, spec.WorkflowName takes its registered name. A sharded system database
+// refuses a schedule on a durable object. On a partitioned queue, spec.QueuePartitionKey
+// gives the partition its runs are enqueued under.
 //
 // Example:
 //
@@ -7646,6 +7802,16 @@ func (c *dbosContext) CreateSchedule(_ Client, spec ScheduleSpec) error {
 //	    Workflow:     myWorkflow,
 //	    Schedule:     "*/5 * * * *",
 //	    Context:      "my context",
+//	})
+//
+//	err = dbos.CreateSchedule(ctx, dbos.ScheduleSpec{
+//	    ScheduleName:      "ticker-t1",
+//	    Workflow:          (*Ticker).Tick,
+//	    ObjectName:        "Ticker",
+//	    ObjectID:          "t1",
+//	    Schedule:          "* * * * * *",
+//	    QueueName:         "ticker-mailbox",
+//	    QueuePartitionKey: "t1",
 //	})
 func CreateSchedule(ctx Client, spec ScheduleSpec) error {
 	if ctx == nil {
@@ -7671,6 +7837,7 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 		return nil
 	}
 
+	workflowNames := make([]string, len(schedules))
 	for i, spec := range schedules {
 		if spec.ScheduleName == "" {
 			return models.NewInvalidOptionError(fmt.Sprintf("schedule entry %d is missing required field 'schedule_name'", i))
@@ -7678,9 +7845,11 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 		if err := validateCronSchedule(spec.Schedule, spec.CronTimezone); err != nil {
 			return fmt.Errorf("schedule entry %d: %w", i, err)
 		}
-		if _, err := c.resolveScheduleWorkflowName(spec); err != nil {
+		workflowName, err := c.resolveScheduleWorkflowName(spec)
+		if err != nil {
 			return fmt.Errorf("schedule entry %d: %w", i, err)
 		}
+		workflowNames[i] = workflowName
 	}
 
 	return sysdb.Retry(c, func() error {
@@ -7691,15 +7860,15 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 		defer tx.Rollback(c)
 
 		// Sorted, so concurrent writers lock schedule rows in one order.
-		sorted := slices.SortedStableFunc(slices.Values(schedules), func(a, b ScheduleSpec) int {
-			return strings.Compare(a.ScheduleName, b.ScheduleName)
+		order := make([]int, len(schedules))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortStableFunc(order, func(a, b int) int {
+			return strings.Compare(schedules[a].ScheduleName, schedules[b].ScheduleName)
 		})
-		for _, spec := range sorted {
-			workflowName, err := c.resolveScheduleWorkflowName(spec)
-			if err != nil {
-				return err
-			}
-
+		for _, i := range order {
+			spec := schedules[i]
 			contextJSON, err := json.Marshal(spec.Context)
 			if err != nil {
 				return fmt.Errorf("failed to serialize context: %w", err)
@@ -7714,7 +7883,7 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 			if err := c.systemDB.UpsertSchedule(c, sysdb.UpsertScheduleDBInput{
 				ScheduleID:        scheduleID,
 				ScheduleName:      spec.ScheduleName,
-				WorkflowName:      workflowName,
+				WorkflowName:      workflowNames[i],
 				WorkflowClassName: spec.WorkflowClassName,
 				Schedule:          spec.Schedule,
 				Context:           string(contextJSON),
@@ -7724,6 +7893,9 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 				QueueName:         queueName,
 				ApplicationName:   c.requestedOwner(spec.ApplicationName),
 				ShardKey:          spec.ShardKey,
+				ObjectName:        spec.ObjectName,
+				ObjectID:          spec.ObjectID,
+				QueuePartitionKey: spec.QueuePartitionKey,
 				Tx:                tx,
 			}); err != nil {
 				return fmt.Errorf("failed to upsert schedule: %w", err)
@@ -7740,7 +7912,8 @@ func (c *dbosContext) ApplySchedules(_ Client, schedules []ScheduleSpec) error {
 // ApplySchedules applies a list of schedules, creating new ones or updating existing ones.
 // Existing rows are upserted by schedule_name: definition fields are replaced while
 // schedule_id, status, and last_fired_at are preserved. Useful for defining a set of
-// static schedules to be created on program start.
+// static schedules to be created on program start. Each schedule names its workflow,
+// its durable object, and its queue partition key as CreateSchedule describes.
 //
 // Example:
 //
