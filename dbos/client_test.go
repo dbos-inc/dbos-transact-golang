@@ -460,15 +460,19 @@ func TestClientEnqueue(t *testing.T) {
 	})
 
 	t.Run("EnqueueWithPartitionKeyAndDeduplicationID", func(t *testing.T) {
-		// Attempt to enqueue with both partition key and deduplication ID
-		// This should return an error
-		_, err := Enqueue[string, string](client, partitionedQueue.GetName(), "PartitionedWorkflow", "test-input",
+		// Both the partition key and the deduplication ID reach the row
+		handle, err := Enqueue[string, string](client, partitionedQueue.GetName(), "PartitionedWorkflow", "test-input",
 			WithEnqueueQueuePartitionKey("partition-1"),
-			WithEnqueueDeduplicationID("dedup-id"))
-		require.Error(t, err, "expected error when enqueueing with both partition key and deduplication ID")
+			WithEnqueueDeduplicationID("dedup-id"),
+			WithEnqueueDelay(time.Hour))
+		require.NoError(t, err, "failed to enqueue with both partition key and deduplication ID")
 
-		// Verify the error message contains the expected text
-		assert.Contains(t, err.Error(), "partition key and deduplication ID cannot be used together", "expected error message to contain validation message")
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, WorkflowStatusDelayed, status.Status)
+		assert.Equal(t, "partition-1", status.QueuePartitionKey)
+		assert.Equal(t, "dedup-id", status.DeduplicationID)
+		require.NoError(t, client.CancelWorkflow(client, handle.GetWorkflowID()))
 	})
 
 	t.Run("EnqueueWithEmptyQueueName", func(t *testing.T) {

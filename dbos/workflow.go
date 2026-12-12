@@ -1296,7 +1296,9 @@ func WithApplicationVersion(version string) WorkflowOption {
 	}
 }
 
-// WithDeduplicationID sets a deduplication ID for a queue workflow.
+// WithDeduplicationID sets a deduplication ID for a queue workflow. The ID is unique
+// across the whole queue, all its partitions included: to deduplicate per partition,
+// put the partition key into the ID.
 func WithDeduplicationID(id string) WorkflowOption {
 	return func(p *workflowOptions) {
 		p.DeduplicationID = id
@@ -1321,7 +1323,8 @@ func WithPriority(priority uint) WorkflowOption {
 
 // WithQueuePartitionKey sets the queue partition key for partitioned queues.
 // When a queue is partitioned, workflows with the same partition key are processed
-// with separate concurrency limits per partition.
+// with separate concurrency limits per partition. A deduplication ID (WithDeduplicationID)
+// still spans the whole queue, all its partitions included.
 func WithQueuePartitionKey(partitionKey string) WorkflowOption {
 	return func(p *workflowOptions) {
 		p.QueuePartitionKey = partitionKey
@@ -1618,12 +1621,6 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	if params.Priority > 0 && params.queue == nil {
 		c.logger.Error("priority provided but queue name is missing", "workflow_name", params.WorkflowName)
 		return nil, models.NewInvalidOptionError("priority provided but queue name is missing")
-	}
-
-	// Validate partition key and deduplication ID are not both provided (they are incompatible)
-	if len(params.QueuePartitionKey) > 0 && len(params.DeduplicationID) > 0 {
-		c.logger.Error("partition key and deduplication ID cannot be used together", "workflow_name", params.WorkflowName)
-		return nil, models.NewInvalidOptionError("partition key and deduplication ID cannot be used together")
 	}
 
 	// A non-default deduplication policy only applies to a queued workflow with a deduplication ID
@@ -2373,7 +2370,9 @@ func WithEnqueueApplicationVersion(version string) EnqueueOption {
 	}
 }
 
-// WithEnqueueDeduplicationID sets a deduplication ID for the enqueued workflow.
+// WithEnqueueDeduplicationID sets a deduplication ID for the enqueued workflow. The ID
+// is unique across the whole queue, all its partitions included: to deduplicate per
+// partition, put the partition key into the ID.
 func WithEnqueueDeduplicationID(id string) EnqueueOption {
 	return func(opts *models.EnqueueOptions) {
 		opts.DeduplicationID = id
@@ -2404,7 +2403,8 @@ func WithEnqueueTimeout(timeout time.Duration) EnqueueOption {
 
 // WithEnqueueQueuePartitionKey sets the queue partition key for partitioned queues.
 // When a queue is partitioned, workflows with the same partition key are processed
-// with separate concurrency limits per partition.
+// with separate concurrency limits per partition. A deduplication ID
+// (WithEnqueueDeduplicationID) still spans the whole queue, all its partitions included.
 func WithEnqueueQueuePartitionKey(partitionKey string) EnqueueOption {
 	return func(opts *models.EnqueueOptions) {
 		opts.QueuePartitionKey = partitionKey
@@ -2596,11 +2596,6 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 
 	if len(workflowName) == 0 {
 		return nil, models.NewInvalidOptionError("workflow name is required")
-	}
-
-	// Validate partition key and deduplication ID are not both provided (they are incompatible)
-	if len(params.QueuePartitionKey) > 0 && len(params.DeduplicationID) > 0 {
-		return nil, models.NewInvalidOptionError("partition key and deduplication ID cannot be used together")
 	}
 
 	// A non-default deduplication policy only applies with a deduplication ID

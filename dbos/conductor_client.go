@@ -156,8 +156,6 @@ func (c *dbosContext) enqueueThroughConductor(queueName, workflowName string, in
 		return nil, models.NewInvalidOptionError("queue name is required")
 	case len(workflowName) == 0:
 		return nil, models.NewInvalidOptionError("workflow name is required")
-	case len(params.QueuePartitionKey) > 0 && len(params.DeduplicationID) > 0:
-		return nil, models.NewInvalidOptionError("partition key and deduplication ID cannot be used together")
 	case params.DeduplicationPolicy != DeduplicationPolicyReject && len(params.DeduplicationID) == 0:
 		return nil, models.NewInvalidOptionError("a deduplication policy requires a deduplication ID")
 	case params.Priority > uint(math.MaxInt):
