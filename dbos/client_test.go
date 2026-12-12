@@ -2296,7 +2296,6 @@ func TestDebouncerClientWorkflowOptions(t *testing.T) {
 		{"DeduplicationID", WithDeduplicationID("user-dedup")},
 		{"Delay", WithDelay(time.Second)},
 		{"Priority", WithPriority(5)},
-		{"QueuePartitionKey", WithQueuePartitionKey("pk")},
 		{"DeduplicationPolicy", WithDeduplicationPolicy(DeduplicationPolicyReturnExisting)},
 	} {
 		_, err := debouncer.Debounce("rejected-options-key", 200*time.Millisecond, testInput, tc.opt)

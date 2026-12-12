@@ -122,9 +122,9 @@ func (o *debouncerOptions) resolveConfigName() string {
 
 // A debounce owns the workflow's deduplication ID (the debounce key) and its delay
 // (the debounce period), so a caller must not also set them. The queue is fixed on
-// the debouncer because the debounce key is scoped to it. Priority and partition
-// keys are rejected because they cannot apply to a debounced enqueue, and a
-// deduplication policy because a debounce owns the deduplication behavior.
+// the debouncer because the debounce key is scoped to it. Priority is rejected
+// because it cannot apply to a debounced enqueue, and a deduplication policy
+// because a debounce owns the deduplication behavior.
 func rejectConflictingDebounceOptions(options *workflowOptions) error {
 	if options.queue != nil {
 		return models.NewInvalidOptionError("cannot debounce a workflow with a queue set: the queue is configured on the debouncer (WithDebouncerQueue)")
@@ -137,9 +137,6 @@ func rejectConflictingDebounceOptions(options *workflowOptions) error {
 	}
 	if options.Priority != 0 {
 		return models.NewInvalidOptionError("cannot debounce a workflow with a priority set: priority is not supported for debounced workflows")
-	}
-	if options.QueuePartitionKey != "" {
-		return models.NewInvalidOptionError("cannot debounce a workflow with a queue partition key set: partitioned queues do not support deduplication, which debouncing requires")
 	}
 	if options.DeduplicationPolicy != DeduplicationPolicyReject {
 		return models.NewInvalidOptionError("cannot debounce a workflow with a deduplication policy set: a debounce owns the deduplication behavior")
@@ -376,6 +373,9 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 		}
 		if params.configName != "" {
 			enqueueOpts = append(enqueueOpts, WithEnqueueConfigName(params.configName))
+		}
+		if options.QueuePartitionKey != "" {
+			enqueueOpts = append(enqueueOpts, WithEnqueueQueuePartitionKey(options.QueuePartitionKey))
 		}
 		if object != nil {
 			enqueueOpts = append(enqueueOpts, WithEnqueueObject(object.Name, object.ID))
