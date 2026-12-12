@@ -19,7 +19,8 @@ import (
 // (zero means no limit). The timeout is captured when the first call enqueues
 // the workflow: changing it afterwards only affects the next debounce
 // generation, once the pending workflow has started. Different keys debounce
-// independently.
+// independently, and so does one key on different queue partitions, configured
+// instances, or durable objects.
 //
 // A debounced workflow is enqueued in the DELAYED status holding the debounce
 // key as its deduplication ID; each subsequent Debounce call atomically extends
@@ -494,6 +495,11 @@ func NewDebouncer[R any, P any](
 // A durable object's method is debounced per object: name the object with
 // WithRunObject, required for a method and refused for a plain workflow.
 // WithDebounceObject is refused.
+//
+// WithQueuePartitionKey enqueues the debounced workflow on that partition of the
+// debouncer's queue, and debounces the key per partition: calls on another
+// partition do not extend the pending workflow. A debounce on a configured
+// instance's method is likewise per instance.
 func (d *Debouncer[R, P]) Debounce(ctx Context, key string, delay time.Duration, input P, opts ...WorkflowOption) (WorkflowHandle[R], error) {
 	c, ok := ctx.(*dbosContext)
 	if !ok {
@@ -557,7 +563,12 @@ func NewDebouncerClient[R any, P any](
 //   - key: A unique key to group debounce calls (calls with the same key are debounced together)
 //   - delay: Time by which to delay workflow execution
 //   - input: Input parameters to pass to the workflow
-//   - opts: Optional workflow options (e.g., WithWorkflowID, WithWorkflowAttributes, etc.)
+//   - opts: Optional workflow options (e.g., WithWorkflowID, WithWorkflowAttributes, WithQueuePartitionKey, etc.)
+//
+// WithQueuePartitionKey enqueues the debounced workflow on that partition of the
+// debouncer's queue, and debounces the key per partition: calls on another
+// partition do not extend the pending workflow. A debounce with a config name
+// (WithDebouncerConfigName) is likewise per configured instance.
 //
 // A durable object's method is debounced per object: name the object with
 // WithDebounceObject; WithRunObject is refused. On an application's own Context, a
