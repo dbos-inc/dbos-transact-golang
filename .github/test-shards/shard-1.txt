@@ -23,6 +23,7 @@ TestDataSourceMigrations
 TestDatabaseBackedQueueRespawnAfterDelete
 TestDatabaseBackedQueues
 TestDebounceDeadlineCapsBounce
+TestDebounceDeduplicationID
 TestDebounceKeyConflicts
 TestDebouncerClient
 TestDebouncerDurableObject
