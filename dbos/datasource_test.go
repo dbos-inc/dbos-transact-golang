@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
@@ -162,6 +163,179 @@ func (u *userBackend) insertCompletion(t *testing.T, wfID string, stepID int, ou
 		`INSERT INTO %s (workflow_id, step_id, output, error, serialization, created_at) VALUES ($1, $2, $3, $4, $5, %s)`,
 		u.completionTable(), u.dialect.NowMsSQL())), wfID, stepID, output, (*string)(nil), serialization)
 	require.NoError(t, err)
+}
+
+// writeThroughUnderlyingTx writes kv rows through tx and through the driver's
+// transaction behind it, and returns how many once the driver's transaction
+// sees them all. With duplicateKey, a driver statement repeats a key and fails.
+func (u *userBackend) writeThroughUnderlyingTx(ctx context.Context, tx Tx, duplicateKey bool) (int, error) {
+	const portableKey = "k_portable"
+	if _, err := tx.Exec(ctx, u.rw(`INSERT INTO kv (k, v) VALUES ($1, $2)`), portableKey, "v"); err != nil {
+		return 0, err
+	}
+	written := 1
+	secondKey := func(k string) string {
+		if duplicateKey {
+			return portableKey
+		}
+		return k
+	}
+	checkSeen := func(seen int) (int, error) {
+		if seen != written {
+			return 0, fmt.Errorf("the driver's transaction sees %d rows, expected the %d written", seen, written)
+		}
+		return written, nil
+	}
+
+	var seen int
+	if u.dialect.Name() == DialectSQLite {
+		if PgxTx(tx) != nil {
+			return 0, errors.New("PgxTx returned a transaction on a database/sql data source")
+		}
+		sqlTx := SQLTx(tx)
+		if sqlTx == nil {
+			return 0, errors.New("SQLTx returned nil on a database/sql data source")
+		}
+		if err := sqlTx.Commit(); !errors.Is(err, sysdb.ErrTxOwned) {
+			return 0, fmt.Errorf("Commit on the driver's transaction returned %v", err)
+		}
+		stmt, err := sqlTx.PrepareContext(ctx, `INSERT INTO kv (k, v) VALUES (?, ?)`)
+		if err != nil {
+			return 0, err
+		}
+		defer stmt.Close()
+		for _, k := range []string{"k_prepared_1", secondKey("k_prepared_2")} {
+			if _, err := stmt.ExecContext(ctx, k, "v"); err != nil {
+				return 0, err
+			}
+			written++
+		}
+		if err := sqlTx.QueryRowContext(ctx, `SELECT count(*) FROM kv`).Scan(&seen); err != nil {
+			return 0, err
+		}
+		return checkSeen(seen)
+	}
+
+	if SQLTx(tx) != nil {
+		return 0, errors.New("SQLTx returned a transaction on a pgx data source")
+	}
+	pgxTx := PgxTx(tx)
+	if pgxTx == nil {
+		return 0, errors.New("PgxTx returned nil on a pgx data source")
+	}
+	if err := pgxTx.Commit(ctx); !errors.Is(err, sysdb.ErrTxOwned) {
+		return 0, fmt.Errorf("Commit on the driver's transaction returned %v", err)
+	}
+	const insert = `INSERT INTO kv (k, v) VALUES ($1, $2)`
+	batch := &pgx.Batch{}
+	batch.Queue(insert, "k_batch_1", "v")
+	batch.Queue(insert, secondKey("k_batch_2"), "v")
+	if err := pgxTx.SendBatch(ctx, batch).Close(); err != nil {
+		return 0, err
+	}
+	written += batch.Len()
+
+	copyRows := [][]any{{"k_copy_1", "v"}, {"k_copy_2", "v"}}
+	copied, err := pgxTx.CopyFrom(ctx, pgx.Identifier{"kv"}, []string{"k", "v"}, pgx.CopyFromRows(copyRows))
+	if err != nil {
+		return 0, err
+	}
+	if int(copied) != len(copyRows) {
+		return 0, fmt.Errorf("COPY wrote %d rows, expected %d", copied, len(copyRows))
+	}
+	written += len(copyRows)
+
+	// A nested transaction is a savepoint: rolling it back recovers from a failed statement.
+	failed, err := pgxTx.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := failed.Exec(ctx, insert, portableKey, "v"); err == nil {
+		_ = failed.Rollback(ctx)
+		return 0, errors.New("expected the insert of a key already written to fail")
+	}
+	if err := failed.Rollback(ctx); err != nil {
+		return 0, err
+	}
+	nested, err := pgxTx.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer nested.Rollback(ctx)
+	if _, err := nested.Exec(ctx, insert, "k_nested", "v"); err != nil {
+		return 0, err
+	}
+	if err := nested.Commit(ctx); err != nil {
+		return 0, err
+	}
+	written++
+
+	if err := pgxTx.QueryRow(ctx, `SELECT count(*) FROM kv`).Scan(&seen); err != nil {
+		return 0, err
+	}
+	return checkSeen(seen)
+}
+
+// runUnderlyingTxWorkflows runs writeThroughUnderlyingTx in three workflows: a
+// statement fails, the function fails after its writes, and all succeeds. The
+// failures must roll back and be recorded, and the success must commit. It
+// returns the successful workflow's ID.
+func runUnderlyingTxWorkflows(t *testing.T, ctx Context, ds *DataSource, ub *userBackend) string {
+	t.Helper()
+	const (
+		succeed       = "succeed"
+		failStatement = "fail a statement"
+		failAfter     = "fail after the writes"
+	)
+	var runs atomic.Int32
+	wf := func(dctx Context, outcome string) (int, error) {
+		return RunAsTransaction(dctx, ds, func(c context.Context, tx Tx) (int, error) {
+			runs.Add(1)
+			written, err := ub.writeThroughUnderlyingTx(c, tx, outcome == failStatement)
+			if err != nil {
+				return 0, err
+			}
+			if outcome != succeed {
+				return 0, errors.New(outcome)
+			}
+			return written, nil
+		})
+	}
+	RegisterWorkflow(ctx, wf)
+	require.NoError(t, Launch(ctx))
+	ub.createAppTable(t)
+
+	run := func(outcome string) (string, int, error) {
+		wfID := uuid.NewString()
+		h, err := RunWorkflow(ctx, wf, outcome, WithWorkflowID(wfID))
+		require.NoError(t, err)
+		written, err := h.GetResult()
+		return wfID, written, err
+	}
+
+	for i, outcome := range []string{failStatement, failAfter} {
+		wfID, _, err := run(outcome)
+		require.Error(t, err, outcome)
+		if outcome == failAfter {
+			require.ErrorContains(t, err, failAfter)
+		}
+		require.Equal(t, int32(i+1), runs.Load(), outcome)
+		require.Equal(t, 0, ub.countRows(t, `SELECT count(*) FROM kv`), outcome)
+		steps, err := GetWorkflowSteps(ctx, wfID)
+		require.NoError(t, err)
+		require.Len(t, steps, 1, outcome)
+		require.NotNil(t, steps[0].Error, outcome)
+	}
+
+	wfID, written, err := run(succeed)
+	require.NoError(t, err)
+	require.Positive(t, written)
+	require.Equal(t, written, ub.countRows(t, `SELECT count(*) FROM kv`))
+	steps, err := GetWorkflowSteps(ctx, wfID)
+	require.NoError(t, err)
+	require.Len(t, steps, 1)
+	require.Nil(t, steps[0].Error)
+	return wfID
 }
 
 // completionTableExists reports whether the transaction_completion table exists.
@@ -605,6 +779,20 @@ func TestRunAsTransaction(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, steps, 1)
 		require.Equal(t, 0, steps[0].StepID)
+	})
+
+	// Writes through PgxTx or SQLTx commit with the completion row and roll back
+	// with the function's error.
+	t.Run("UnderlyingTx", func(t *testing.T) {
+		ctx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+		ub := openUserBackend(t)
+		ds := ub.register(t, ctx, "app")
+
+		wfID := runUnderlyingTxWorkflows(t, ctx, ds, ub)
+
+		output, errStr := ub.completionCells(t, wfID, 0)
+		require.NotNil(t, output)
+		require.Nil(t, errStr)
 	})
 
 	t.Run("UserRetryThenSucceed", func(t *testing.T) {
@@ -1431,6 +1619,16 @@ func TestRunAsTransactionSharedSystemDB(t *testing.T) {
 		require.EqualValues(t, 99, rres)
 		require.Equal(t, int32(1), runs.Load())
 		require.Equal(t, 1, ub.countRows(t, `SELECT count(*) FROM kv`))
+	})
+
+	// PgxTx and SQLTx give the system transaction: writes commit with the
+	// checkpoint and roll back to the step's savepoint.
+	t.Run("UnderlyingTx", func(t *testing.T) {
+		ctx, ds, ub := setupSharedDBOS(t)
+
+		runUnderlyingTxWorkflows(t, ctx, ds, ub)
+
+		require.False(t, ub.completionTableExists(t))
 	})
 
 	// A shared-pool data source's RunAsTransaction invoked inside an enclosing step

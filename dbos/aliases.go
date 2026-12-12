@@ -3,6 +3,7 @@ package dbos
 import (
 	"database/sql"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
@@ -135,12 +136,19 @@ type (
 	Querier = sysdb.Querier
 
 	// Tx is a transaction that can also execute queries. A RunAsTransaction
-	// callback receives one; WithEnqueueTransaction and WithSendTransaction
-	// also accept the underlying pgx.Tx or *sql.Tx directly.
+	// callback receives one, and PgxTx and SQLTx unwrap it. DBOS owns that
+	// transaction: do not call Commit or Rollback on it.
+	//
+	// WithEnqueueTransaction and WithSendTransaction also accept a pgx.Tx or
+	// *sql.Tx the caller began.
 	Tx = sysdb.Tx
 
 	// Pool is a connection pool that can begin transactions.
 	Pool = sysdb.Pool
+
+	// OwnedSQLTx is what SQLTx returns: the method set of *sql.Tx, with Commit
+	// and Rollback returning an error.
+	OwnedSQLTx = sysdb.OwnedSQLTx
 
 	// TxOptions configures a new transaction.
 	TxOptions = sysdb.TxOptions
@@ -183,6 +191,19 @@ func PgxPool(p Pool) *pgxpool.Pool { return sysdb.PgxPool(p) }
 
 // SQLDB unwraps a Pool backed by database/sql, returning nil for other backends.
 func SQLDB(p Pool) *sql.DB { return sysdb.SQLDB(p) }
+
+// PgxTx unwraps a Tx backed by pgx, returning nil for other backends. In a
+// RunAsTransaction callback it gives the pgx.Tx behind the Tx, for sqlc code,
+// SendBatch and CopyFrom.
+//
+// DBOS owns the transaction: Commit and Rollback on it return an error. Do not
+// use it after the callback returns, and close rows and batch results before
+// returning.
+func PgxTx(tx Tx) pgx.Tx { return sysdb.PgxTx(tx) }
+
+// SQLTx unwraps a Tx backed by database/sql, returning nil for other backends.
+// The rules of PgxTx apply.
+func SQLTx(tx Tx) OwnedSQLTx { return sysdb.SQLTx(tx) }
 
 type (
 	// VersionInfo describes a registered application version.

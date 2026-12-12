@@ -336,7 +336,12 @@ func (ds *DataSource) recordCompletion(ctx context.Context, q Querier, workflowI
 // RunAsTransaction durably executes fn as a transaction against the data source
 // ds. fn receives a portable Tx; within it the application can write its own
 // tables and DBOS atomically records a durability row, so the step runs
-// exactly once even across crashes and recovery.
+// exactly once even across crashes and recovery. PgxTx and SQLTx unwrap the
+// Tx.
+//
+// DBOS commits the transaction when fn returns nil and rolls it back when fn
+// returns an error. fn must not call Commit or Rollback on the Tx: the step
+// then fails or, on Postgres, runs fn again without limit.
 //
 // It must be called from within a workflow. Standard StepOptions apply
 // (WithStepName, WithStepMaxRetries, retry predicate).
