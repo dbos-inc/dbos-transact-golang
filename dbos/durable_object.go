@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
 )
@@ -445,10 +446,11 @@ func debounceDeduplicationID(workflowName, key, partitionKey, configName string,
 }
 
 // jsonString encodes s as JSON.stringify does: no HTML escapes, and U+2028 and U+2029 as they are.
+// A byte that is not valid UTF-8 is kept as it is.
 func jsonString(s string) string {
 	var b strings.Builder
 	b.WriteByte('"')
-	for _, r := range s {
+	for i, r := range s {
 		switch r {
 		case '"':
 			b.WriteString(`\"`)
@@ -467,6 +469,9 @@ func jsonString(s string) string {
 		default:
 			if r < 0x20 {
 				fmt.Fprintf(&b, `\u%04x`, r)
+			} else if r == utf8.RuneError {
+				_, size := utf8.DecodeRuneInString(s[i:])
+				b.WriteString(s[i : i+size])
 			} else {
 				b.WriteRune(r)
 			}

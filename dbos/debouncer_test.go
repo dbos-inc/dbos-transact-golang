@@ -810,6 +810,9 @@ func TestDebounceDeduplicationID(t *testing.T) {
 		debounceDeduplicationID("wf", "k\"é<&> ", "", "", &models.EnqueueObject{Name: "Agent", ID: "x\n"}))
 	assert.Equal(t, `wf-[null,null,"A","\\u2028","\b\f\r\t\u0001"]`,
 		debounceDeduplicationID("wf", "\b\f\r\t\x01", "", "", &models.EnqueueObject{Name: "A", ID: `\u2028`}))
+	// Bytes that are not valid UTF-8 are kept, so two such keys do not share an ID.
+	assert.Equal(t, "wf-[\"p\",null,null,null,\"\xff\ufffd\"]", debounceDeduplicationID("wf", "\xff\ufffd", "p", "", nil))
+	assert.Equal(t, "wf-[\"p\",null,null,null,\"\xfe\"]", debounceDeduplicationID("wf", "\xfe", "p", "", nil))
 }
 
 // TestDebouncerDurableObject verifies a debounce of a durable object's method is scoped by
