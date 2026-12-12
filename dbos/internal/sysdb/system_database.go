@@ -3741,6 +3741,7 @@ type RewindWorkflowsDBInput struct {
 	ApplicationVersion string   // Empty keeps each workflow's own
 	QueueName          string   // Empty keeps each workflow's own queue, or the internal queue if it has none
 	QueuePartitionKey  string   // Empty keeps each workflow's own partition key
+	KeepMessages       bool     // Keep each mailbox: taken messages become unread again and unread ones stay. False deletes both
 	Tx                 Tx
 }
 
@@ -3757,7 +3758,8 @@ type RewindWorkflowsDBInput struct {
 //     below it, using workflow_events_history as an undo log. Events published after
 //     are discarded.
 //   - Messages the discarded run consumed at or past the cut are deleted, and so is
-//     every unconsumed message, whenever it was sent.
+//     every unconsumed message, whenever it was sent. With KeepMessages, the first
+//     kind become unconsumed again and the second kind stay as they are.
 //   - Stream entries are untouched.
 //
 // A replayed Send still duplicates into its destination's mailbox; that side effect
@@ -3971,11 +3973,23 @@ func (s *SysDB) rewindWorkflowTx(ctx context.Context, tx Tx, key, workflowID str
 		}
 	}
 
-	// Delete messages consumed or received after the rewind point
-	consumedQuery := s.RenderSQL(`DELETE FROM %snotifications
-		WHERE destination_uuid = $1 AND (consumed_by_function_id >= $2 OR consumed = false)`+eventsKey, schemaPrefix)
-	if _, err := tx.Exec(ctx, consumedQuery, stepArgs...); err != nil {
-		return fmt.Errorf("failed to delete consumed notifications for workflow %s: %w", workflowID, err)
+	if batch.KeepMessages {
+		// Mark messages taken at or after the rewind point as unread again. Unread
+		// messages and created_at_epoch_ms stay, so the replay takes them oldest first
+		// by millisecond. Messages created in the same millisecond have no defined order.
+		unreadQuery := s.RenderSQL(`UPDATE %snotifications
+			SET consumed = false, consumed_by_function_id = NULL
+			WHERE destination_uuid = $1 AND consumed_by_function_id >= $2`+eventsKey, schemaPrefix)
+		if _, err := tx.Exec(ctx, unreadQuery, stepArgs...); err != nil {
+			return fmt.Errorf("failed to restore consumed notifications for workflow %s: %w", workflowID, err)
+		}
+	} else {
+		// Delete messages consumed or received after the rewind point
+		consumedQuery := s.RenderSQL(`DELETE FROM %snotifications
+			WHERE destination_uuid = $1 AND (consumed_by_function_id >= $2 OR consumed = false)`+eventsKey, schemaPrefix)
+		if _, err := tx.Exec(ctx, consumedQuery, stepArgs...); err != nil {
+			return fmt.Errorf("failed to delete consumed notifications for workflow %s: %w", workflowID, err)
+		}
 	}
 
 	// Re-enqueue the workflow. An empty applicationVersion leaves the recorded one in place.

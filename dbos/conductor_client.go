@@ -463,6 +463,9 @@ func (c *dbosContext) rewindThroughConductor(params *models.RewindWorkflowInput)
 	if len(params.DataSources) > 0 {
 		return nil, conductorRefusal("WithRewindDataSources")
 	}
+	if params.KeepMessages {
+		return nil, conductorRefusal("WithRewindKeepMessages")
+	}
 	if params.StartStep > uint(math.MaxInt) {
 		return nil, models.NewInvalidOptionError(fmt.Sprintf("startStep %d exceeds maximum allowed value %d", params.StartStep, math.MaxInt))
 	}

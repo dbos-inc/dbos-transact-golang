@@ -9,12 +9,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2717,6 +2719,40 @@ func TestClientSend(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, []string{"bulk-a|bulk-b", "bulk-b|bulk-a"}, result)
 	})
+}
+
+// TestClientRewind verifies a Client's rewind keeps the messages when asked to.
+func TestClientRewind(t *testing.T) {
+	serverCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	var runs atomic.Int64
+	approval := func(ctx Context, _ string) (string, error) {
+		runs.Add(1)
+		return Recv[string](ctx, "approval", 5*time.Second)
+	}
+	RegisterWorkflow(serverCtx, approval, WithWorkflowName("clientRewindApproval"))
+	require.NoError(t, Launch(serverCtx))
+
+	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: backendDatabaseURL(t)})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+
+	workflowID := uuid.NewString()
+	handle, err := RunWorkflow(serverCtx, approval, "", WithWorkflowID(workflowID))
+	require.NoError(t, err)
+	require.NoError(t, client.Send(client, workflowID, "approved", "approval"))
+	got, err := handle.GetResult()
+	require.NoError(t, err)
+	require.Equal(t, "approved", got)
+
+	_, err = client.RewindWorkflow(client, workflowID, WithRewindKeepMessages())
+	require.NoError(t, err)
+
+	replayed, err := RetrieveWorkflow[string](serverCtx, workflowID)
+	require.NoError(t, err)
+	result, err := replayed.GetResult()
+	require.NoError(t, err)
+	assert.Equal(t, "approved", result, "the replay received the message the client had sent")
+	assert.Equal(t, int64(2), runs.Load())
 }
 
 // TestClientGetEvent verifies ClientGetEvent decodes an event value into the
