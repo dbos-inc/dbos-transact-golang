@@ -424,9 +424,24 @@ func WithDebounceObject(objectName, objectID string) WorkflowOption {
 	}
 }
 
-// debounceObjectDeduplicationID is the shared form: the workflow name, a dash, and [queue_partition_key, config_name, object_name, object_id, key] in compact JSON.
-func debounceObjectDeduplicationID(workflowName string, object models.EnqueueObject, key string) string {
-	return workflowName + "-[null,null," + jsonString(object.Name) + "," + jsonString(object.ID) + "," + jsonString(key) + "]"
+// debounceDeduplicationID is the shared form: the workflow name, a dash, and the key when the partition key, the config
+// name, and the object are unset; else the workflow name, a dash, and [queue_partition_key, config_name, object_name,
+// object_id, key] in compact JSON, unset fields null.
+func debounceDeduplicationID(workflowName, key, partitionKey, configName string, object *models.EnqueueObject) string {
+	if partitionKey == "" && configName == "" && object == nil {
+		return workflowName + "-" + key
+	}
+	field := func(s string) string {
+		if s == "" {
+			return "null"
+		}
+		return jsonString(s)
+	}
+	var objectName, objectID string
+	if object != nil {
+		objectName, objectID = object.Name, object.ID
+	}
+	return workflowName + "-[" + field(partitionKey) + "," + field(configName) + "," + field(objectName) + "," + field(objectID) + "," + jsonString(key) + "]"
 }
 
 // jsonString encodes s as JSON.stringify does: no HTML escapes, and U+2028 and U+2029 as they are.

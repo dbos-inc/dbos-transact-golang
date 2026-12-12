@@ -594,6 +594,39 @@ func TestDebouncerConfiguredInstance(t *testing.T) {
 	result, err = handle.GetResult()
 	require.NoError(t, err, "failed to get result from the email instance")
 	assert.Equal(t, "email: hi", result, "debounced workflow should run on the email instance")
+
+	// One key on two instances gives two runs; one instance's calls coalesce.
+	sendName := resolveWorkflowFunctionName(slack.Send)
+	s1, err := slackDebouncer.Debounce(dbosCtx, "k", 2*time.Second, "1")
+	require.NoError(t, err)
+	status, err := s1.GetStatus()
+	require.NoError(t, err)
+	assert.Equal(t, sendName+`-[null,"slack",null,null,"k"]`, status.DeduplicationID)
+	s2, err := slackDebouncer.Debounce(dbosCtx, "k", 2*time.Second, "2")
+	require.NoError(t, err)
+	e1, err := emailDebouncer.Debounce(dbosCtx, "k", 2*time.Second, "3")
+	require.NoError(t, err)
+	assert.Equal(t, s1.GetWorkflowID(), s2.GetWorkflowID(), "calls on one instance coalesce")
+	assert.NotEqual(t, s1.GetWorkflowID(), e1.GetWorkflowID(), "calls on two instances debounce apart")
+	for handle, want := range map[WorkflowHandle[string]]string{s2: "slack: 2", e1: "email: 3"} {
+		result, err := handle.GetResult(WithHandleTimeout(objectTestWait))
+		require.NoError(t, err)
+		assert.Equal(t, want, result)
+	}
+
+	// A client debouncer takes the instance by its config name.
+	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: backendDatabaseURL(t)})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+	clientDebouncer := NewDebouncerClient[string, string](sendName, client, WithDebouncerConfigName("email"))
+	c1, err := clientDebouncer.Debounce("kc", 2*time.Second, "4")
+	require.NoError(t, err)
+	c2, err := clientDebouncer.Debounce("kc", 2*time.Second, "5")
+	require.NoError(t, err)
+	assert.Equal(t, c1.GetWorkflowID(), c2.GetWorkflowID())
+	result, err = c1.GetResult(WithHandleTimeout(objectTestWait))
+	require.NoError(t, err)
+	assert.Equal(t, "email: 5", result)
 }
 
 // objectDebouncer debounces a durable object's method from a workflow, in TestDebouncerDurableObject.
@@ -611,14 +644,27 @@ func debounceObjectFromWorkflow(ctx Context, text string) (string, error) {
 	return handle.GetWorkflowID(), nil
 }
 
+// TestDebounceDeduplicationID pins the deduplication ID form shared across SDKs, for each
+// combination of the partition key, the config name, and the object.
+func TestDebounceDeduplicationID(t *testing.T) {
+	agent := &models.EnqueueObject{Name: "Agent", ID: "a"}
+	assert.Equal(t, `wf-k`, debounceDeduplicationID("wf", "k", "", "", nil))
+	assert.Equal(t, `wf-["p",null,null,null,"k"]`, debounceDeduplicationID("wf", "k", "p", "", nil))
+	assert.Equal(t, `wf-[null,"c",null,null,"k-1"]`, debounceDeduplicationID("wf", "k-1", "", "c", nil))
+	assert.Equal(t, `wf-["p","east",null,null,"k"]`, debounceDeduplicationID("wf", "k", "p", "east", nil))
+	assert.Equal(t, `wf-[null,null,"Agent","a","k"]`, debounceDeduplicationID("wf", "k", "", "", agent))
+	assert.Equal(t, `wf-["p",null,"Agent","a","k"]`, debounceDeduplicationID("wf", "k", "p", "", agent))
+	assert.Equal(t, `wf-["a-1",null,"Agent","x\n","k\"é"]`,
+		debounceDeduplicationID("wf", "k\"é", "a-1", "", &models.EnqueueObject{Name: "Agent", ID: "x\n"}))
+	assert.Equal(t, `wf-[null,null,"Agent","x\n","k\"é<&> "]`,
+		debounceDeduplicationID("wf", "k\"é<&> ", "", "", &models.EnqueueObject{Name: "Agent", ID: "x\n"}))
+	assert.Equal(t, `wf-[null,null,"A","\\u2028","\b\f\r\t\u0001"]`,
+		debounceDeduplicationID("wf", "\b\f\r\t\x01", "", "", &models.EnqueueObject{Name: "A", ID: `\u2028`}))
+}
+
 // TestDebouncerDurableObject verifies a debounce of a durable object's method is scoped by
 // the object, under the deduplication ID form shared across SDKs, and runs on the object.
 func TestDebouncerDurableObject(t *testing.T) {
-	assert.Equal(t, `wf-[null,null,"Agent","x\n","k\"é<&> "]`,
-		debounceObjectDeduplicationID("wf", models.EnqueueObject{Name: "Agent", ID: "x\n"}, "k\"é<&> "))
-	assert.Equal(t, `wf-[null,null,"A","\\u2028","\b\f\r\t\u0001"]`,
-		debounceObjectDeduplicationID("wf", models.EnqueueObject{Name: "A", ID: `\u2028`}, "\b\f\r\t\x01"))
-
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
 	dbosCtx.(*dbosContext).queueRunner.internalQueues[0].basePollingInterval = 10 * time.Millisecond
 	RegisterDurableObject(dbosCtx, "Agent", func(a *testAgent) error {

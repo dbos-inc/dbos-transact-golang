@@ -39,7 +39,6 @@ type Debouncer[R any, P any] struct {
 // purely on names, so Debouncer and DebouncerClient share one implementation.
 type debouncerParams struct {
 	workflowName string        // Recorded workflow name, matched by the bounce and used for the enqueue
-	dedupPrefix  string        // Debounce-key prefix; instance-qualified for configured instances
 	className    string        // Receiver type name for configured instance workflows
 	configName   string        // Config name for configured instance workflows
 	queueName    string        // Queue the debounced workflow runs on ("" = the internal queue)
@@ -251,15 +250,13 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 	}
 
 	// Run on the debouncer's configured queue, else the internal queue.
-	// Debounce keys are scoped to the queue.
+	// Debounce keys are scoped to the queue, and within it to the partition, the
+	// configured instance, and the durable object.
 	queueName := params.queueName
 	if queueName == "" {
 		queueName = models.InternalQueueName
 	}
-	deduplicationID := params.dedupPrefix + "-" + key
-	if object != nil {
-		deduplicationID = debounceObjectDeduplicationID(params.workflowName, *object, key)
-	}
+	deduplicationID := debounceDeduplicationID(params.workflowName, key, options.QueuePartitionKey, params.configName, object)
 
 	wfState, ok := c.Value(workflowStateKey).(*workflowState)
 	isWithinWorkflow := ok && wfState != nil
@@ -461,16 +458,10 @@ func NewDebouncer[R any, P any](
 	}
 
 	// The recorded workflow name (custom name if one was registered; unqualified for
-	// configured instances) guards the bounce and names the enqueue, while the
-	// debounce-key prefix stays instance-qualified so instances of the same method
-	// debounce independently.
+	// configured instances) guards the bounce and names the enqueue.
 	workflowName := entry.Name
 	if workflowName == "" {
 		workflowName = entry.FQN
-	}
-	dedupPrefix := workflowName
-	if configName != "" {
-		dedupPrefix = instanceQualifiedName(workflowName, configName)
 	}
 
 	return &Debouncer[R, P]{
@@ -478,7 +469,6 @@ func NewDebouncer[R any, P any](
 		Timeout:     options.timeout,
 		params: debouncerParams{
 			workflowName: workflowName,
-			dedupPrefix:  dedupPrefix,
 			className:    entry.ClassName,
 			configName:   configName,
 			queueName:    options.queueName,
@@ -545,24 +535,14 @@ func NewDebouncerClient[R any, P any](
 		opt(&options)
 	}
 
-	// The recorded workflow name stays unqualified for configured instances (the config
-	// name is recorded alongside it), but the debounce-key prefix is instance-qualified
-	// so instances of the same method debounce independently.
-	configName := options.resolveConfigName()
-	dedupPrefix := workflowName
-	if configName != "" {
-		dedupPrefix = instanceQualifiedName(workflowName, configName)
-	}
-
 	return &DebouncerClient[R, P]{
 		WorkflowName: workflowName,
 		Client:       client,
 		Timeout:      options.timeout,
 		params: debouncerParams{
 			workflowName: workflowName,
-			dedupPrefix:  dedupPrefix,
 			className:    options.className,
-			configName:   configName,
+			configName:   options.resolveConfigName(),
 			queueName:    options.queueName,
 		},
 	}
