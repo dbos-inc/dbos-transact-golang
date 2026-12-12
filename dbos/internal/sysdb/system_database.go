@@ -6450,18 +6450,20 @@ func (s *SysDB) cancelTimedOutShardedWorkflows(ctx context.Context, input Cancel
 	return cancelled, nil
 }
 
-// DebounceDelayedWorkflowDBInput identifies a debounced workflow by
-// (name, queue, deduplication ID) and carries the new delay and inputs.
+// DebounceDelayedWorkflowDBInput identifies a debounced workflow by (name, queue,
+// deduplication ID, partition key, config name, object) and carries the new delay and inputs.
 type DebounceDelayedWorkflowDBInput struct {
-	WorkflowName    string
-	QueueName       string
-	DeduplicationID string
-	DelayUntil      time.Time
-	Input           *string // encoded
-	Serialization   string
-	ObjectName      string // The durable object of the debounce; empty for none
-	ObjectID        string
-	Tx              Tx
+	WorkflowName      string
+	QueueName         string
+	DeduplicationID   string
+	DelayUntil        time.Time
+	Input             *string // encoded
+	Serialization     string
+	QueuePartitionKey string // The queue partition of the debounce; empty for none
+	ConfigName        string // The configured instance of the debounce; empty for none
+	ObjectName        string // The durable object of the debounce; empty for none
+	ObjectID          string
+	Tx                Tx
 }
 
 // DebounceResult reports the outcome of a bounce attempt.
@@ -6471,15 +6473,17 @@ type DebounceResult struct {
 	HolderIsDebounced     bool    `json:"holder_is_debounced"`     // Whether the holder is itself a debounced workflow
 	HolderWorkflowName    string  `json:"holder_workflow_name"`    // The holder's workflow name; a mismatch with the caller's means a debounce-key collision between workflows
 	HolderApplicationName *string `json:"holder_application_name"` // The holder's owning application; nil if unclaimed
-	HolderIdentityMatches *bool   `json:"holder_identity_matches"` // Whether the holder is on the caller's durable object, or on none as the caller; nil (recorded before the field) counts as true
+	HolderIdentityMatches *bool   `json:"holder_identity_matches"` // Whether the holder has the caller's queue partition key, config name, and durable object; nil (recorded before the field) counts as true
 }
 
 // DebounceDelayedWorkflow extends an existing debounced DELAYED workflow's delay and
 // updates its inputs, atomically. The new delay is capped at the workflow's
 // debounce_deadline_epoch_ms, if one is set. Matching on workflow name ensures a
 // debounce-key collision between different workflows (e.g. "a"+"b-c" vs "a-b"+"c")
-// never overwrites another workflow's inputs. If nothing matched, returns the current
-// holder (or that the key is unheld) so the caller can start fresh or surface a conflict.
+// never overwrites another workflow's inputs, and matching on the queue partition key,
+// the config name, and the durable object never moves a workflow to another of them.
+// If nothing matched, returns the current holder (or that the key is unheld) so the
+// caller can start fresh or surface a conflict.
 // Runs on input.Tx if given, joining its transaction (e.g. a checkpointed step's);
 // otherwise in its own retried transaction.
 func (s *SysDB) DebounceDelayedWorkflow(ctx context.Context, input DebounceDelayedWorkflowDBInput) (*DebounceResult, error) {
@@ -6516,12 +6520,14 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 		input.QueueName,
 		input.DeduplicationID,
 		models.WorkflowStatusDelayed,
+		input.QueuePartitionKey,
+		input.ConfigName,
 		input.ObjectName,
 		input.ObjectID,
 	}
 	if s.appName != "" {
-		appNameSet = ", application_name = COALESCE(application_name, $9)"
-		appNameClause = " AND " + nameFilterSQL("application_name", 9)
+		appNameSet = ", application_name = COALESCE(application_name, $11)"
+		appNameClause = " AND " + nameFilterSQL("application_name", 11)
 		args = append(args, s.appName)
 	}
 	// Cap the new delay at the debounce deadline, if any (CASE not LEAST, for Postgres/SQLite portability).
@@ -6534,7 +6540,8 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 		    serialization = $2, updated_at = %s`+appNameSet+`
 		WHERE name = $3 AND queue_name = $4 AND deduplication_id = $5
 		  AND status = $6 AND is_debounced = TRUE
-		  AND COALESCE(object_name, '') = $7 AND COALESCE(object_id, '') = $8`+appNameClause+`
+		  AND COALESCE(queue_partition_key, '') = $7 AND COALESCE(config_name, '') = $8
+		  AND COALESCE(object_name, '') = $9 AND COALESCE(object_id, '') = $10`+appNameClause+`
 		RETURNING workflow_uuid`, s.dialect.SchemaPrefix(s.schema), s.dialect.NowMsSQL())
 
 	var bouncedWorkflowID string
@@ -6557,14 +6564,15 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 	// 2. A workflow exists, is_debounced is true: this can be a deduplication key collision, maybe due a name + key collision or some other rare situation.
 	// The query is not scoped to a specific application, so a holder that blocked the update above is reportable.
 	holderQuery := s.RenderSQL(`SELECT workflow_uuid, is_debounced, name, application_name,
-		COALESCE(object_name, ''), COALESCE(object_id, '')
+		COALESCE(queue_partition_key, ''), COALESCE(config_name, ''), COALESCE(object_name, ''), COALESCE(object_id, '')
 		FROM %sworkflow_status
 		WHERE queue_name = $1 AND deduplication_id = $2`, s.dialect.SchemaPrefix(s.schema))
 
-	var holderWorkflowID, holderWorkflowName, holderObjectName, holderObjectID string
+	var holderWorkflowID, holderWorkflowName, holderPartitionKey, holderConfigName, holderObjectName, holderObjectID string
 	var holderIsDebounced bool
 	var holderApplicationName *string
-	err = tx.QueryRow(ctx, holderQuery, input.QueueName, input.DeduplicationID).Scan(&holderWorkflowID, &holderIsDebounced, &holderWorkflowName, &holderApplicationName, &holderObjectName, &holderObjectID)
+	err = tx.QueryRow(ctx, holderQuery, input.QueueName, input.DeduplicationID).Scan(&holderWorkflowID, &holderIsDebounced, &holderWorkflowName, &holderApplicationName,
+		&holderPartitionKey, &holderConfigName, &holderObjectName, &holderObjectID)
 	// No result means we should create a new debounced workflow.
 	if errors.Is(err, ErrNoRows) {
 		return &DebounceResult{}, nil
@@ -6577,7 +6585,8 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 		HolderIsDebounced:     holderIsDebounced,
 		HolderWorkflowName:    holderWorkflowName,
 		HolderApplicationName: holderApplicationName,
-		HolderIdentityMatches: new(holderObjectName == input.ObjectName && holderObjectID == input.ObjectID),
+		HolderIdentityMatches: new(holderPartitionKey == input.QueuePartitionKey && holderConfigName == input.ConfigName &&
+			holderObjectName == input.ObjectName && holderObjectID == input.ObjectID),
 	}, nil
 }
 

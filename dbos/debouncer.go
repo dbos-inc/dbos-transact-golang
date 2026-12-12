@@ -180,7 +180,7 @@ type bounceAction int
 const (
 	bounceReturn  bounceAction = iota // an existing debounced workflow was extended; return a handle to it
 	bounceEnqueue                     // the key is unheld; enqueue a fresh debounced workflow
-	bounceRaise                       // the key is held by a non-debounced workflow or by a different workflow or durable object whose debounce key collides; surface the conflict
+	bounceRaise                       // the key is held by a non-debounced workflow, or by a different workflow, partition, configured instance, or durable object whose debounce key collides; surface the conflict
 	bounceRetry                       // a same-name debounced holder flipped out of DELAYED mid-bounce (a rare race); retry the bounce
 )
 
@@ -298,12 +298,14 @@ func debounce[R any, P any](c *dbosContext, params debouncerParams, key string, 
 		// so it commits atomically with its checkpoint: a crash can never commit one
 		// without the other, which on recovery would re-bounce work that already ran.
 		bounceInput := sysdb.DebounceDelayedWorkflowDBInput{
-			WorkflowName:    params.workflowName,
-			QueueName:       queueName,
-			DeduplicationID: deduplicationID,
-			DelayUntil:      time.Now().Add(delay),
-			Input:           encodedInput,
-			Serialization:   serialization,
+			WorkflowName:      params.workflowName,
+			QueueName:         queueName,
+			DeduplicationID:   deduplicationID,
+			DelayUntil:        time.Now().Add(delay),
+			Input:             encodedInput,
+			Serialization:     serialization,
+			QueuePartitionKey: options.QueuePartitionKey,
+			ConfigName:        params.configName,
 		}
 		if object != nil {
 			bounceInput.ObjectName, bounceInput.ObjectID = object.Name, object.ID

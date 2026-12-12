@@ -883,6 +883,8 @@ func TestDebounceKeyConflicts(t *testing.T) {
 
 	testQueue, err := RegisterQueue(dbosCtx, "debounce-conflict-queue")
 	require.NoError(t, err)
+	partitionedQueue, err := RegisterQueue(dbosCtx, "debounce-conflict-partitioned", WithPartitionConcurrency(1))
+	require.NoError(t, err)
 
 	RegisterWorkflow(dbosCtx, debounceTestWorkflow)
 	// Names crafted so "debounce-collide-a" + key "x-k" and "debounce-collide-a-x"
@@ -920,6 +922,45 @@ func TestDebounceKeyConflicts(t *testing.T) {
 		_, err = debAX.Debounce(dbosCtx, "k", 100*time.Millisecond, "ax-input")
 		require.Error(t, err, "a debounce-key collision between different workflows must fail")
 		assert.True(t, errors.Is(err, ErrQueueDeduplicated), "expected ErrQueueDeduplicated, got %v", err)
+
+		require.NoError(t, CancelWorkflow(dbosCtx, holder.GetWorkflowID()))
+	})
+
+	t.Run("HolderOnAnotherPartition", func(t *testing.T) {
+		deb, err := NewDebouncer(dbosCtx, debounceTestWorkflow, WithDebouncerQueue(partitionedQueue.GetName()))
+		require.NoError(t, err)
+		holder, err := deb.Debounce(dbosCtx, "k", 10*time.Minute, "holder-input", WithQueuePartitionKey("a"))
+		require.NoError(t, err)
+
+		// A holder of the deduplication ID on another partition is a conflict, never rewritten.
+		sysDB := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+		query := sysDB.Dialect().RewriteQuery(fmt.Sprintf(`UPDATE %sworkflow_status SET queue_partition_key = $1 WHERE workflow_uuid = $2`,
+			sysDB.Dialect().SchemaPrefix(sysDB.Schema())))
+		_, err = sysDB.Pool().Exec(context.Background(), query, "b", holder.GetWorkflowID())
+		require.NoError(t, err)
+		before, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDs(holder.GetWorkflowID()), WithFilterLoadInput(true))
+		require.NoError(t, err)
+		require.Len(t, before, 1)
+
+		// Bounded: a holder taken for a match is bounced again without end.
+		bounced := make(chan error, 1)
+		go func() {
+			_, err := deb.Debounce(dbosCtx, "k", 20*time.Minute, "bounced-input", WithQueuePartitionKey("a"))
+			bounced <- err
+		}()
+		select {
+		case err = <-bounced:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the debounce kept bouncing a holder on another partition")
+		}
+		require.ErrorIs(t, err, ErrQueueDeduplicated)
+		after, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDs(holder.GetWorkflowID()), WithFilterLoadInput(true))
+		require.NoError(t, err)
+		require.Len(t, after, 1)
+		assert.Equal(t, WorkflowStatusDelayed, after[0].Status)
+		assert.Equal(t, "b", after[0].QueuePartitionKey, "the holder keeps its partition")
+		assert.Equal(t, before[0].Input, after[0].Input, "the holder keeps its input")
+		assert.Equal(t, before[0].DelayUntil, after[0].DelayUntil, "the holder keeps its delay")
 
 		require.NoError(t, CancelWorkflow(dbosCtx, holder.GetWorkflowID()))
 	})
