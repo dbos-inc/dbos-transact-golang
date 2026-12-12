@@ -12,6 +12,7 @@ TestClientEnqueueDelay
 TestClientGetEvent
 TestClientListAndSteps
 TestClientReadStreamAsyncGoroutineLeak
+TestClientRewind
 TestClientSchedules
 TestClientSteps
 TestConcurrentStartRaceSameExecutor

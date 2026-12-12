@@ -13350,6 +13350,58 @@ func TestRewind(t *testing.T) {
 		return msg, nil
 	}
 
+	// Takes one message and returns it.
+	var keepOnceRuns atomic.Int64
+	keepOnceWorkflow := func(ctx Context, _ string) (string, error) {
+		keepOnceRuns.Add(1)
+		return Recv[string](ctx, "inbox", 5*time.Second)
+	}
+
+	// Fails its first run before it receives, then takes one message.
+	var approvalRuns atomic.Int64
+	approvalWorkflow := func(ctx Context, _ string) (string, error) {
+		if _, err := RunAsStep(ctx, func(context.Context) (string, error) {
+			if approvalRuns.Add(1) == 1 {
+				return "", errors.New("prepare failed")
+			}
+			return "ready", nil
+		}, WithStepName("prepare")); err != nil {
+			return "", err
+		}
+		return Recv[string](ctx, "approval", 5*time.Second)
+	}
+
+	// Takes three messages and returns them in the order it took them.
+	drainWorkflow := func(ctx Context, _ string) (string, error) {
+		var got []string
+		for range 3 {
+			msg, err := Recv[string](ctx, "inbox", 5*time.Second)
+			if err != nil {
+				return "", err
+			}
+			got = append(got, msg)
+		}
+		return strings.Join(got, ","), nil
+	}
+
+	// Takes one message on its first run, and two on every replay.
+	var keepRuns atomic.Int64
+	keepWorkflow := func(ctx Context, _ string) (string, error) {
+		run := keepRuns.Add(1)
+		first, err := Recv[string](ctx, "inbox", 5*time.Second)
+		if err != nil {
+			return "", err
+		}
+		if run == 1 {
+			return first, nil
+		}
+		second, err := Recv[string](ctx, "inbox", 5*time.Second)
+		if err != nil {
+			return "", err
+		}
+		return first + "," + second, nil
+	}
+
 	// Does nothing; it only ever needs to sit in a saturated queue's backlog.
 	idleWorkflow := func(ctx Context, _ string) (string, error) {
 		return "idle", nil
@@ -13370,6 +13422,10 @@ func TestRewind(t *testing.T) {
 	RegisterWorkflow(dbosCtx, publisher, WithWorkflowName("rewindPublisherWorkflow"))
 	RegisterWorkflow(dbosCtx, divergentPublisher, WithWorkflowName("rewindDivergentPublisher"))
 	RegisterWorkflow(dbosCtx, recvWorkflow, WithWorkflowName("rewindRecvWorkflow"))
+	RegisterWorkflow(dbosCtx, keepOnceWorkflow, WithWorkflowName("rewindKeepOnceWorkflow"))
+	RegisterWorkflow(dbosCtx, approvalWorkflow, WithWorkflowName("rewindApprovalWorkflow"))
+	RegisterWorkflow(dbosCtx, drainWorkflow, WithWorkflowName("rewindDrainWorkflow"))
+	RegisterWorkflow(dbosCtx, keepWorkflow, WithWorkflowName("rewindKeepWorkflow"))
 	RegisterWorkflow(dbosCtx, idleWorkflow, WithWorkflowName("rewindIdleWorkflow"))
 	RegisterWorkflow(dbosCtx, blocker, WithWorkflowName("rewindBlockingWorkflow"))
 	// One slot, so a blocked workflow leaves everything behind it ENQUEUED.
@@ -13709,6 +13765,125 @@ func TestRewind(t *testing.T) {
 		assert.Equal(t, int64(2), recvRuns.Load())
 	})
 
+	// runKeepWorkflow runs keepWorkflow to success on message "a", then sends "b", which
+	// stays unread. It returns the workflow ID.
+	runKeepWorkflow := func(t *testing.T) string {
+		t.Helper()
+		keepRuns.Store(0)
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, keepWorkflow, "", WithWorkflowID(workflowID))
+		require.NoError(t, err)
+		require.NoError(t, Send(dbosCtx, workflowID, "a", "inbox"))
+		got, err := handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "a", got)
+		// Messages sort by the millisecond they were sent, so keep the two apart.
+		time.Sleep(5 * time.Millisecond)
+		require.NoError(t, Send(dbosCtx, workflowID, "b", "inbox"))
+		return workflowID
+	}
+
+	notificationCounts := func(t *testing.T, workflowID string) (consumed, unread int) {
+		t.Helper()
+		consumed = rawQueryInt(t, dbosCtx,
+			`SELECT COUNT(*) FROM %snotifications WHERE destination_uuid = $1 AND consumed = true`, workflowID)
+		unread = rawQueryInt(t, dbosCtx,
+			`SELECT COUNT(*) FROM %snotifications WHERE destination_uuid = $1 AND consumed = false`, workflowID)
+		return consumed, unread
+	}
+
+	t.Run("KeepMessagesRedeliversAMessageADiscardedStepReceived", func(t *testing.T) {
+		keepOnceRuns.Store(0)
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, keepOnceWorkflow, "", WithWorkflowID(workflowID))
+		require.NoError(t, err)
+		require.NoError(t, Send(dbosCtx, workflowID, "a", "inbox"))
+		got, err := handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "a", got)
+
+		_, err = RewindWorkflow[string](dbosCtx, workflowID, WithRewindKeepMessages())
+		require.NoError(t, err)
+
+		replayed, err := RetrieveWorkflow[string](dbosCtx, workflowID)
+		require.NoError(t, err)
+		result, err := replayed.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, "a", result, "the replay received the message the dropped recv had taken")
+		assert.Equal(t, int64(2), keepOnceRuns.Load())
+		consumed, unread := notificationCounts(t, workflowID)
+		assert.Equal(t, 1, consumed, "the message is received once, by the replay")
+		assert.Equal(t, 0, unread)
+	})
+
+	t.Run("KeepMessagesDeliversAnUnreadMessageSentBeforeTheRewind", func(t *testing.T) {
+		approvalRuns.Store(0)
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, approvalWorkflow, "", WithWorkflowID(workflowID))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.ErrorContains(t, err, "prepare failed")
+
+		// The workflow is in ERROR and no step has received yet.
+		require.NoError(t, Send(dbosCtx, workflowID, "approved", "approval"))
+		consumed, unread := notificationCounts(t, workflowID)
+		require.Equal(t, 0, consumed)
+		require.Equal(t, 1, unread)
+
+		_, err = RewindWorkflow[string](dbosCtx, workflowID, WithRewindKeepMessages())
+		require.NoError(t, err)
+
+		replayed, err := RetrieveWorkflow[string](dbosCtx, workflowID)
+		require.NoError(t, err)
+		result, err := replayed.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, "approved", result, "the replay received the message that was sent before the rewind")
+		consumed, unread = notificationCounts(t, workflowID)
+		assert.Equal(t, 1, consumed)
+		assert.Equal(t, 0, unread)
+	})
+
+	t.Run("KeepMessagesLeavesMessagesTakenBelowTheCutConsumed", func(t *testing.T) {
+		workflowID := runKeepWorkflow(t)
+		takenAt := rawQueryInt(t, dbosCtx,
+			`SELECT consumed_by_function_id FROM %snotifications WHERE destination_uuid = $1 AND consumed = true`, workflowID)
+
+		// The cut is past the recv, so the recorded step stays and its message stays taken.
+		_, err := RewindWorkflow[string](dbosCtx, workflowID,
+			WithRewindStartStep(uint(takenAt+1)), WithRewindKeepMessages())
+		require.NoError(t, err)
+
+		replayed, err := RetrieveWorkflow[string](dbosCtx, workflowID)
+		require.NoError(t, err)
+		result, err := replayed.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, "a,b", result, "a message taken below the cut is not delivered a second time")
+		assert.Equal(t, int64(2), keepRuns.Load())
+	})
+
+	t.Run("KeepMessagesKeepsTheOrderTheyWereSentIn", func(t *testing.T) {
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, drainWorkflow, "", WithWorkflowID(workflowID))
+		require.NoError(t, err)
+		// Send order differs from alphabetical order, and each send gets its own millisecond.
+		for _, msg := range []string{"c", "a", "b"} {
+			require.NoError(t, Send(dbosCtx, workflowID, msg, "inbox"))
+			time.Sleep(5 * time.Millisecond)
+		}
+		got, err := handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "c,a,b", got)
+
+		_, err = RewindWorkflow[string](dbosCtx, workflowID, WithRewindKeepMessages())
+		require.NoError(t, err)
+
+		replayed, err := RetrieveWorkflow[string](dbosCtx, workflowID)
+		require.NoError(t, err)
+		result, err := replayed.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, "c,a,b", result, "the replay received the messages in the order they were sent")
+	})
+
 	t.Run("RewindsOntoADifferentApplicationVersion", func(t *testing.T) {
 		publisherRuns.Store(0)
 		handle, err := RunWorkflow(dbosCtx, publisher, "")
@@ -13847,6 +14022,14 @@ func TestRewindWorkflows(t *testing.T) {
 		return results, nil
 	}
 	RegisterWorkflow(dbosCtx, threeSteps, WithWorkflowName("batchRewindThreeSteps"))
+	// A step, then a recv of one message, which it returns.
+	stepThenRecv := func(ctx Context, _ string) (string, error) {
+		if _, err := RunAsStep(ctx, func(context.Context) (string, error) { return "step", nil }, WithStepName("first")); err != nil {
+			return "", err
+		}
+		return Recv[string](ctx, "inbox", 5*time.Second)
+	}
+	RegisterWorkflow(dbosCtx, stepThenRecv, WithWorkflowName("batchRewindStepThenRecv"))
 	partitionedQueue, err := registerWFQ(dbosCtx, "batch-rewind-partitioned", WithPartitionQueue())
 	require.NoError(t, err)
 	plainQueue, err := registerWFQ(dbosCtx, "batch-rewind-plain")
@@ -13912,6 +14095,39 @@ func TestRewindWorkflows(t *testing.T) {
 		plain := getStatus(t, plainID)
 		assert.Equal(t, plainQueue.Name, plain.QueueName)
 		assert.Empty(t, plain.QueuePartitionKey)
+	})
+
+	t.Run("KeepMessagesRestoresEachWorkflowsMailbox", func(t *testing.T) {
+		// The recv is step 1. One workflow is cut at the recv, the other past it.
+		ids := []string{uuid.NewString(), uuid.NewString()}
+		for i, id := range ids {
+			handle, err := RunWorkflow(dbosCtx, stepThenRecv, "", WithWorkflowID(id))
+			require.NoError(t, err)
+			require.NoError(t, Send(dbosCtx, id, fmt.Sprintf("msg-%d", i), "inbox"))
+			got, err := handle.GetResult()
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprintf("msg-%d", i), got)
+		}
+
+		require.NoError(t, dbosCtx.(*dbosContext).RewindWorkflows(sysdb.RewindWorkflowsDBInput{
+			WorkflowIDs: ids, StartSteps: []int{1, 2}, KeepMessages: true,
+		}))
+
+		for i, id := range ids {
+			handle, err := RetrieveWorkflow[string](dbosCtx, id)
+			require.NoError(t, err)
+			got, err := handle.GetResult()
+			require.NoError(t, err)
+			assert.Equal(t, fmt.Sprintf("msg-%d", i), got)
+		}
+		// Cut at the recv: the message was received again. Cut past it: the recorded recv was
+		// kept, and its message stayed received.
+		for _, id := range ids {
+			assert.Equal(t, 1, rawQueryInt(t, dbosCtx,
+				`SELECT COUNT(*) FROM %snotifications WHERE destination_uuid = $1 AND consumed = true`, id))
+			assert.Equal(t, 0, rawQueryInt(t, dbosCtx,
+				`SELECT COUNT(*) FROM %snotifications WHERE destination_uuid = $1 AND consumed = false`, id))
+		}
 	})
 
 	t.Run("RefusesAnUnfinishedWorkflow", func(t *testing.T) {

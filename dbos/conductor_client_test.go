@@ -455,6 +455,14 @@ func TestConductorClientEveryMethod(t *testing.T) {
 		})
 	}
 	_ = ctx
+
+	// Conductor's rewind request has no field for the option, so a Client refuses it.
+	t.Run("RewindWorkflowKeepMessages", func(t *testing.T) {
+		before := fake.callCount()
+		_, err := client.RewindWorkflow(client, "wf", WithRewindKeepMessages())
+		assert.True(t, isConductorRefusal(err), "want the refusal, got %v", err)
+		assert.Equal(t, before, fake.callCount(), "a refused rewind sends no request")
+	})
 }
 
 func TestConductorClientRequests(t *testing.T) {
