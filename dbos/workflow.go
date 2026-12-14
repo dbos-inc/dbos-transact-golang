@@ -7702,7 +7702,7 @@ func (c *dbosContext) resolveScheduleWorkflowName(spec ScheduleSpec) (string, er
 	entry, err := c.lookupWorkflowEntry(spec.Workflow)
 	if err != nil {
 		fqn := runtime.FuncForPC(reflect.ValueOf(spec.Workflow).Pointer()).Name()
-		if _, ok := c.durableObjects.alias(fqn); ok {
+		if _, ok := c.loadWorkflowEntry(fqn); ok {
 			return "", fmt.Errorf("%w (note: schedule a durable object's method by its method expression, such as (*T).Method)", err)
 		}
 		return "", fmt.Errorf("%w (note: configured instances are not supported with scheduled workflows)", err)

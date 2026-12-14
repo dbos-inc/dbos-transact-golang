@@ -131,6 +131,9 @@ func TestDurableObjectRegistration(t *testing.T) {
 	_, err = Ref[testInbox](dbosCtx, "i")
 	require.ErrorIs(t, err, initErr, "Ref returns the init function's error")
 
+	RegisterDurableObject[testSharing](dbosCtx, "Sharing", nil)
+	RegisterObjectWorkflow(dbosCtx, (*testSharing).Forwarded)
+
 	for _, refused := range []struct {
 		name     string
 		register func()
@@ -148,6 +151,8 @@ func TestDurableObjectRegistration(t *testing.T) {
 		}, "is not a method expression of *dbos.testAgent"},
 		{"a function declared in a method of the type", func() { RegisterObjectWorkflow(dbosCtx, a.closure()) }, "is not a method expression of *dbos.testAgent"},
 		{"a method value", func() { RegisterObjectWorkflow(dbosCtx, a.Takes) }, "is not a method expression of *dbos.testAgent"},
+		{"a value-receiver method", func() { RegisterObjectWorkflow(dbosCtx, (*testSharing).ByValue) }, "must be declared on dbos.testSharing with a pointer receiver"},
+		{"a promoted method", func() { RegisterObjectWorkflow(dbosCtx, (*testSharing).Shared) }, "must be declared on dbos.testSharing with a pointer receiver"},
 		{"a method registered twice", func() { RegisterObjectWorkflow(dbosCtx, (*testAgent).OnMessage) }, "is already registered"},
 		{"a method name taken on its type", func() {
 			RegisterObjectWorkflow(dbosCtx, (*testAgent).Block, WithWorkflowName(funcName((*testAgent).OnMessage)))
@@ -175,6 +180,22 @@ func (a *testAgent) closure() func(*testAgent, Context, string) (string, error) 
 }
 
 type testBox[T any] struct{ DurableObject }
+
+type testShared struct{}
+
+func (*testShared) Shared(ctx Context, s string) (string, error) { return s, nil }
+
+// testSharing has a value-receiver method, a method promoted from testShared, and one that forwards to it.
+type testSharing struct {
+	DurableObject
+	testShared
+}
+
+func (s testSharing) ByValue(ctx Context, in string) (string, error) { return in, nil }
+
+func (s *testSharing) Forwarded(ctx Context, in string) (string, error) {
+	return s.testShared.Shared(ctx, in)
+}
 
 // ObjectID2 is a method of a type never registered.
 func (p *pointerEmbeddedObject) ObjectID2(ctx Context, s string) (string, error) { return s, nil }
