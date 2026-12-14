@@ -1146,26 +1146,37 @@ func (qr *queueRunner) startDequeuedWorkflows(ctx *dbosContext, queueLogger *slo
 			continue
 		}
 
-		// Find the workflow in the registry. Configured instance workflows are
-		// registered under a name qualified with their config name.
-		lookupName := status.Name
-		if status.ConfigName != nil && *status.ConfigName != "" {
-			lookupName = instanceQualifiedName(status.Name, *status.ConfigName)
-		}
-		wfName, ok := ctx.workflowCustomNametoFQN.Load(lookupName)
-		if !ok {
-			queueLogger.Error("Workflow not found in registry", "workflow_name", status.Name)
-			continue
-		}
-		registeredWorkflowAny, exists := ctx.workflowRegistry.Load(wfName.(string))
-		if !exists {
-			queueLogger.Error("workflow function not found in registry", "workflow_name", status.Name)
-			continue
-		}
-		registeredWorkflow, ok := registeredWorkflowAny.(WorkflowRegistryEntry)
-		if !ok {
-			queueLogger.Error("invalid workflow registry entry type", "workflow_name", status.Name)
-			continue
+		var registeredWorkflow WorkflowRegistryEntry
+		if status.ObjectName != "" {
+			// A durable object's method, looked up by its object's registration.
+			entry, ok := ctx.objectWorkflowEntry(status.ObjectName, status.Name)
+			if !ok || status.ObjectID == "" {
+				queueLogger.Error("Workflow not found in registry", "workflow_name", status.Name, "object_name", status.ObjectName)
+				continue
+			}
+			registeredWorkflow = entry
+		} else {
+			// Find the workflow in the registry. Configured instance workflows are
+			// registered under a name qualified with their config name.
+			lookupName := status.Name
+			if status.ConfigName != nil && *status.ConfigName != "" {
+				lookupName = instanceQualifiedName(status.Name, *status.ConfigName)
+			}
+			wfName, ok := ctx.workflowCustomNametoFQN.Load(lookupName)
+			if !ok {
+				queueLogger.Error("Workflow not found in registry", "workflow_name", status.Name)
+				continue
+			}
+			registeredWorkflowAny, exists := ctx.workflowRegistry.Load(wfName.(string))
+			if !exists {
+				queueLogger.Error("workflow function not found in registry", "workflow_name", status.Name)
+				continue
+			}
+			registeredWorkflow, ok = registeredWorkflowAny.(WorkflowRegistryEntry)
+			if !ok {
+				queueLogger.Error("invalid workflow registry entry type", "workflow_name", status.Name)
+				continue
+			}
 		}
 
 		// The claim counted this dispatch: dead-letter the workflow if that exhausted its attempts.
@@ -1195,6 +1206,20 @@ func (qr *queueRunner) startDequeuedWorkflows(ctx *dbosContext, queueLogger *slo
 		fn := WorkflowFunc(func(ctx Context, input any) (any, error) {
 			return registeredWorkflow.typeErasedFn(ctx, input, serialization)
 		})
+		if registeredWorkflow.object != nil {
+			// Built on the workflow's goroutine, not here: the type's init function would stall this queue's dispatch.
+			objectType, objectID := registeredWorkflow.object, status.ObjectID
+			fn = func(ctx Context, input any) (any, error) {
+				object, err := objectType.build(objectID)
+				if err != nil {
+					// Recorded as the workflow's error, so the workflow does not stay PENDING and hold its partition.
+					queueLogger.Error("Could not build the durable object of a dequeued workflow", "workflow_id", id, "object_name", objectType.name, "object_id", objectID, "error", err)
+					return nil, err
+				}
+				run, _ := registeredWorkflow.bindObject(object)
+				return run(ctx, input, serialization)
+			}
+		}
 		ctx.executeWorkflow(fn, status.Input, workflowExecution{
 			workflowID:         id,
 			shardKey:           status.ShardKey,

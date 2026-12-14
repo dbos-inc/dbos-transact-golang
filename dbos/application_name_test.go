@@ -715,6 +715,7 @@ func TestRenameApplication(t *testing.T) {
 	}
 	RegisterWorkflow(ctxA, twoSteps("app-a"), WithWorkflowName("rename-wf"))
 	RegisterWorkflow(ctxB, twoSteps("app-b"), WithWorkflowName("rename-wf"))
+	RegisterDurableObject[testInbox](ctxA, "Inbox", nil)
 	require.NoError(t, Launch(ctxA))
 	require.NoError(t, Launch(ctxB))
 
@@ -740,6 +741,10 @@ func TestRenameApplication(t *testing.T) {
 	_, err = hB.GetResult()
 	require.NoError(t, err)
 
+	inbox, err := Ref[testInbox](ctxA, "i")
+	require.NoError(t, err)
+	require.NoError(t, SetObjectState(ctxA, inbox, "k", "v"))
+
 	// Stop the application being renamed: its dequeues race the rename.
 	require.NoError(t, Shutdown(ctxA, 30*time.Second))
 
@@ -755,7 +760,8 @@ func TestRenameApplication(t *testing.T) {
 	// Batch size 1 forces the range loop over the terminal history.
 	counts, err := RenameApplication(client, RenameApplicationInput{OldName: "app-a", NewName: "app-c", BatchSize: 1})
 	require.NoError(t, err)
-	assert.Equal(t, ApplicationRowCounts{Queues: 1, Schedules: 1, Versions: 1, Workflows: 4, Steps: 6}, counts)
+	assert.Equal(t, ApplicationRowCounts{Queues: 1, Schedules: 1, Versions: 1, Workflows: 4, Steps: 6, ObjectState: 1}, counts)
+	assert.Equal(t, "app-c", objectStateColumn(t, ctxB, "application_name", "Inbox", "i", "k"), "the application's object state moves")
 
 	for _, h := range done {
 		owner := rowApplicationName(t, ctxB, h.GetWorkflowID())
@@ -776,9 +782,15 @@ func TestRenameApplication(t *testing.T) {
 	noAdopt, err := RenameApplication(client, RenameApplicationInput{OldName: "no-such-app", NewName: "app-d"})
 	require.NoError(t, err)
 	assert.Equal(t, ApplicationRowCounts{}, noAdopt)
+	// A state row with an empty name is not unclaimed: adoption leaves it.
+	sdb := ctxB.(*dbosContext).systemDB.(*sysdb.SysDB)
+	_, err = sdb.Pool().Exec(context.Background(), sdb.RenderSQL(`INSERT INTO %sdurable_object_state (application_name, object_name, object_id, key, value)
+		VALUES ('', 'Inbox', 'nameless', 'k', 'v')`, sdb.Dialect().SchemaPrefix(sdb.Schema())))
+	require.NoError(t, err)
 	adopted, err := RenameApplication(client, RenameApplicationInput{NewName: "app-d", AdoptUnclaimedRows: true})
 	require.NoError(t, err)
-	assert.Equal(t, ApplicationRowCounts{Workflows: 1}, adopted)
+	assert.Equal(t, ApplicationRowCounts{Workflows: 1}, adopted, "adopting unclaimed rows moves no object state")
+	assert.Equal(t, "", objectStateColumn(t, ctxB, "application_name", "Inbox", "nameless", "k"))
 	adoptedOwner := rowApplicationName(t, ctxB, unclaimed.GetWorkflowID())
 	require.NotNil(t, adoptedOwner)
 	assert.Equal(t, "app-d", *adoptedOwner)

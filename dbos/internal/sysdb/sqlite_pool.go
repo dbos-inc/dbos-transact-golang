@@ -159,7 +159,7 @@ func OpenSQLitePool(ctx context.Context, databaseURL string) (*sql.DB, error) {
 // owns its lifecycle and PRAGMA configuration); otherwise the function opens
 // a fresh pool from databaseURL and applies default PRAGMAs.
 // Either way it runs SQLite migrations, or verifies them under skipMigrations.
-func newSqliteSystemDatabase(encodeScheduledInput func(context.Context, string, time.Time, json.RawMessage) (*string, string, error),
+func newSqliteSystemDatabase(encodeScheduledInput func(context.Context, string, string, time.Time, json.RawMessage) (*string, string, error),
 
 	ctx context.Context,
 	databaseURL, databaseSchema string,

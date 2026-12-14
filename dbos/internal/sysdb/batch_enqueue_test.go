@@ -45,10 +45,15 @@ func batchTestURL(t *testing.T) string {
 // openBatchTestSysDB opens a system database with no cursors, as a process starting does.
 func openBatchTestSysDB(t *testing.T, databaseURL string) *SysDB {
 	t.Helper()
+	return openBatchTestSysDBIn(t, databaseURL, batchTestSchema)
+}
+
+func openBatchTestSysDBIn(t *testing.T, databaseURL, schema string) *SysDB {
+	t.Helper()
 	ctx := context.Background()
 	input := NewSystemDatabaseInput{
 		DatabaseURL:    databaseURL,
-		DatabaseSchema: batchTestSchema,
+		DatabaseSchema: schema,
 		Logger:         slog.New(slog.DiscardHandler),
 		AppName:        "batch-test",
 		StartupTimeout: time.Minute,
@@ -211,7 +216,8 @@ func TestEnqueueWorkflowsIdempotent(t *testing.T) {
 	}
 }
 
-// An empty batch inserts nothing; a row that is not ENQUEUED, or has a deduplication ID, refuses the batch.
+// An empty batch inserts nothing; a row that is not ENQUEUED, has a deduplication ID, names half a durable
+// object, or a durable object with a class or config name, refuses the batch.
 func TestEnqueueWorkflowsRefusals(t *testing.T) {
 	s := openBatchTestSysDB(t, batchTestURL(t))
 	ctx := context.Background()
@@ -224,12 +230,24 @@ func TestEnqueueWorkflowsRefusals(t *testing.T) {
 	notEnqueued.Status = models.WorkflowStatusPending
 	deduplicated := enqueuedRow(prefix+"-dedup", queueName, "")
 	deduplicated.DeduplicationID = "some-dedup-id"
+	objectNameOnly := enqueuedRow(prefix+"-object-name", queueName, "")
+	objectNameOnly.ObjectName = "Agent"
+	objectIDOnly := enqueuedRow(prefix+"-object-id", queueName, "")
+	objectIDOnly.ObjectID = "a1"
+	objectAndClass := enqueuedRow(prefix+"-object-class", queueName, "")
+	objectAndClass.ObjectName, objectAndClass.ObjectID, objectAndClass.ClassName = "Agent", "a1", "Agent"
+	objectAndConfig := enqueuedRow(prefix+"-object-config", queueName, "")
+	objectAndConfig.ObjectName, objectAndConfig.ObjectID, objectAndConfig.ConfigName = "Agent", "a1", new("")
 	for _, tt := range []struct {
 		row  models.WorkflowStatus
 		want string
 	}{
 		{notEnqueued, "only accepts ENQUEUED"},
 		{deduplicated, "does not support deduplication IDs"},
+		{objectNameOnly, "needs a durable object's name and ID together"},
+		{objectIDOnly, "needs a durable object's name and ID together"},
+		{objectAndClass, "does not combine a durable object with a class or config name"},
+		{objectAndConfig, "does not combine a durable object with a class or config name"},
 	} {
 		// The good row is not inserted either.
 		_, err := s.EnqueueWorkflows(ctx, EnqueueWorkflowsDBInput{Workflows: []models.WorkflowStatus{enqueuedRow(prefix+"-ok", queueName, ""), tt.row}})
@@ -240,6 +258,17 @@ func TestEnqueueWorkflowsRefusals(t *testing.T) {
 	if rows := storedRows(t, s, prefix); len(rows) != 0 {
 		t.Fatalf("a refused batch left %d rows", len(rows))
 	}
+}
+
+// Records the arguments of the statements run on the pool outside a transaction.
+type recordingPool struct {
+	Pool
+	args [][]any
+}
+
+func (p *recordingPool) Query(ctx context.Context, q string, args ...any) (Rows, error) {
+	p.args = append(p.args, args)
+	return p.Pool.Query(ctx, q, args...)
 }
 
 // Counts the statements run on the pool outside a transaction.
@@ -331,16 +360,21 @@ func TestEnqueueWorkflowsWritesEveryColumn(t *testing.T) {
 	row.ScheduleName = "schedule"
 	unowned := enqueuedRow(prefix+"-1", row.QueueName, "")
 	unowned.ApplicationName = "other-app"
-	enqueueRows(t, s, []models.WorkflowStatus{row, unowned})
+	onObject := enqueuedRow(prefix+"-2", row.QueueName, "")
+	onObject.ObjectName, onObject.ObjectID = "Agent", "a1"
+	enqueueRows(t, s, []models.WorkflowStatus{row, unowned, onObject})
 
-	listed, err := s.ListWorkflows(ctx, ListWorkflowsDBInput{WorkflowIDs: []string{row.ID, unowned.ID}, LoadInput: true})
+	listed, err := s.ListWorkflows(ctx, ListWorkflowsDBInput{WorkflowIDs: []string{row.ID, unowned.ID, onObject.ID}, LoadInput: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listed) != 2 {
-		t.Fatalf("listed %d workflows; want 2", len(listed))
+	if len(listed) != 3 {
+		t.Fatalf("listed %d workflows; want 3", len(listed))
 	}
-	byID := map[string]models.WorkflowStatus{listed[0].ID: listed[0], listed[1].ID: listed[1]}
+	byID := make(map[string]models.WorkflowStatus, len(listed))
+	for _, wf := range listed {
+		byID[wf.ID] = wf
+	}
 	got := byID[row.ID]
 	checks := []struct {
 		name      string
@@ -370,6 +404,8 @@ func TestEnqueueWorkflowsWritesEveryColumn(t *testing.T) {
 		{"attempts", got.Attempts, 0},
 		{"input", fmt.Sprint(*got.Input.(*string)), *row.Input.(*string)},
 		{"explicit application name", byID[unowned.ID].ApplicationName, "other-app"},
+		{"object", byID[onObject.ID].ObjectName + "/" + byID[onObject.ID].ObjectID, "Agent/a1"},
+		{"no object", got.ObjectName + "/" + got.ObjectID, "/"},
 	}
 	for _, c := range checks {
 		if fmt.Sprint(c.got) != fmt.Sprint(c.want) {
@@ -850,5 +886,64 @@ func TestEnqueueWorkflowsRefusedWhenSharded(t *testing.T) {
 	}})
 	if err == nil || !strings.Contains(err.Error(), "Batch-inserting workflows is not supported on a sharded system database") {
 		t.Fatalf("got %v; want the sharded refusal", err)
+	}
+}
+
+// On a sharded system database a reservation runs under a shard key, and seeds the cursor of a
+// queue and partition key from that key's rows alone; the cursor is the queue and partition key's,
+// whatever the shard key.
+func TestReserveCreatedAtUnderAShardKey(t *testing.T) {
+	// A schema of its own: the key column below marks a schema as sharded, which an unsharded handle refuses to open.
+	s := openBatchTestSysDBIn(t, batchTestURL(t), fmt.Sprintf("dbos_sharded_cursor_test_%d", rand.Int64N(1_000_000_000)))
+	ctx := context.Background()
+	if s.dialect.Name() != DialectSQLite {
+		t.Cleanup(func() {
+			if _, err := s.pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+s.schema+" CASCADE"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := s.pool.Exec(ctx, s.RenderSQL(query, s.dialect.SchemaPrefix(s.schema)), args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The sharded schema's key column, on this unsharded one.
+	exec(`ALTER TABLE %sworkflow_status ADD COLUMN shard_key TEXT`)
+	queueName, prefix := randomName("unpolled"), randomName("sharded")
+	key := batchCursorKey{queueName: queueName, partitionKey: prefix + "-key"}
+	enqueueRows(t, s, []models.WorkflowStatus{enqueuedRow(prefix+"-a", queueName, key.partitionKey), enqueuedRow(prefix+"-b", queueName, key.partitionKey)})
+	seeded := databaseNowMs(t, s) + 3_600_000
+	exec(`UPDATE %sworkflow_status SET shard_key = $1, created_at = $2 WHERE workflow_uuid = $3`, "a", seeded, prefix+"-a")
+	exec(`UPDATE %sworkflow_status SET shard_key = $1, created_at = $2 WHERE workflow_uuid = $3`, "b", seeded+3_600_000, prefix+"-b")
+	clearCursors(s)
+	s.sharded = true
+
+	keys, counts := []batchCursorKey{key}, map[batchCursorKey]int64{key: 3}
+	if _, err := s.reserveCreatedAt(ctx, keys, counts); !errors.Is(err, errNoShardKeyScope) {
+		t.Fatalf("a reservation with no shard key returned %v; want the refusal", err)
+	}
+	firsts, err := s.reserveCreatedAt(WithShardKeyScope(ctx, "a"), keys, counts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firsts[key] != seeded+1 {
+		t.Fatalf("under key a the first value is %d; want %d, past key a's row alone", firsts[key], seeded+1)
+	}
+	// Seen, the cursor is not seeded again: the read under key b is the clock's alone, and still names
+	// the key, so a router sends it to the key's shard.
+	pool := &recordingPool{Pool: s.pool}
+	s.pool = pool
+	firsts, err = s.reserveCreatedAt(WithShardKeyScope(ctx, "b"), keys, counts)
+	s.pool = pool.Pool
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firsts[key] != seeded+4 {
+		t.Fatalf("under key b the first value is %d; want %d, after key a's range", firsts[key], seeded+4)
+	}
+	if len(pool.args) != 1 || !slices.Contains(pool.args[0], any("b")) {
+		t.Fatalf("the clock read under key b had arguments %v; want one read that names key b", pool.args)
 	}
 }

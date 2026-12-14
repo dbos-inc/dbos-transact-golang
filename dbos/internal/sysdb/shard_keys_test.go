@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -92,4 +93,46 @@ func TestKeyResolution(t *testing.T) {
 	assert.Empty(t, key)
 	assert.Error(t, unsharded.rejectShardKey(ctx, "bound", ""))
 	assert.Error(t, unsharded.rejectShardKey(context.Background(), "wf", "explicit"))
+}
+
+// A sharded system database refuses a status row that names a durable object, before it reads or writes.
+func TestInsertWorkflowStatusRefusesObjectWhenSharded(t *testing.T) {
+	s := &SysDB{sharded: true}
+	_, err := s.InsertWorkflowStatus(context.Background(), InsertWorkflowStatusDBInput{
+		Status: models.WorkflowStatus{ID: "wf", Status: models.WorkflowStatusEnqueued, ObjectName: "Agent", ObjectID: "a"},
+		Tx:     struct{ Tx }{},
+	})
+	assert.ErrorContains(t, err, "A workflow on a durable object is not supported on a sharded system database")
+}
+
+func TestObjectStateRefusedWhenSharded(t *testing.T) {
+	s := &SysDB{sharded: true}
+	ctx := context.Background()
+	const refused = "Durable object state is not supported on a sharded system database"
+	_, err := s.GetObjectState(ctx, GetObjectStateDBInput{ObjectName: "Agent", ObjectID: "a"})
+	assert.ErrorContains(t, err, refused)
+	_, err = s.GetObjectStateKeys(ctx, GetObjectStateKeysDBInput{ObjectName: "Agent", ObjectID: "a"})
+	assert.ErrorContains(t, err, refused)
+	err = s.WriteObjectState(ctx, WriteObjectStateDBInput{ObjectName: "Agent", ObjectID: "a", ClearAll: true})
+	assert.ErrorContains(t, err, refused)
+}
+
+// A sharded system database refuses a schedule that targets a durable object, before it reads or writes.
+func TestScheduleOnObjectRefusedWhenSharded(t *testing.T) {
+	s := &SysDB{sharded: true}
+	ctx := context.Background()
+	const refused = "A schedule on a durable object is not supported on a sharded system database"
+	var err error
+	assert.NotPanics(t, func() {
+		err = s.CreateSchedule(ctx, CreateScheduleDBInput{ScheduleName: "s", ShardKey: "k", ObjectName: "Ticker", ObjectID: "t1"})
+	}, "the refusal reads nothing")
+	assert.ErrorContains(t, err, refused)
+	assert.NotPanics(t, func() {
+		err = s.UpsertSchedule(ctx, UpsertScheduleDBInput{ScheduleName: "s", ShardKey: "k", ObjectName: "Ticker", ObjectID: "t1"})
+	}, "the refusal reads nothing")
+	assert.ErrorContains(t, err, refused)
+	assert.NotPanics(t, func() {
+		err = s.insertAndStampScheduledRuns(ctx, ctx, []models.WorkflowStatus{{ID: "sched-s-t", ShardKey: "k", ObjectName: "Ticker", ObjectID: "t1"}}, nil)
+	}, "the refusal of a scheduled run writes nothing")
+	assert.ErrorContains(t, err, "A workflow on a durable object is not supported on a sharded system database")
 }

@@ -151,6 +151,11 @@ type SystemDatabase interface {
 	ListApplicationVersions(ctx context.Context) ([]VersionInfo, error)
 	GetLatestApplicationVersion(ctx context.Context, tx Tx, applicationName string) (*VersionInfo, error)
 	RenameApplication(ctx context.Context, input RenameApplicationDBInput) (ApplicationRowCounts, error)
+
+	// Durable object state
+	GetObjectState(ctx context.Context, input GetObjectStateDBInput) (map[string]ObjectStateValue, error)
+	GetObjectStateKeys(ctx context.Context, input GetObjectStateKeysDBInput) ([]string, error)
+	WriteObjectState(ctx context.Context, input WriteObjectStateDBInput) error
 }
 
 type SysDB struct {
@@ -166,7 +171,7 @@ type SysDB struct {
 	notificationCoalesceInterval time.Duration
 
 	logger               *slog.Logger
-	encodeScheduledInput func(ctx context.Context, workflowName string, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error)
+	encodeScheduledInput func(ctx context.Context, workflowName, objectName string, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error)
 	schema               string
 	launched             bool
 	disableListener      bool
@@ -179,7 +184,7 @@ type SysDB struct {
 	customPool bool
 
 	batchCursorsMu sync.Mutex
-	batchCursors   map[batchCursorKey]int64 // EnqueueWorkflows' next created_at per (queue, partition key)
+	batchCursors   map[batchCursorKey]int64 // The next created_at per (queue, partition key), for EnqueueWorkflows and scheduled runs
 }
 
 func (s *SysDB) owner() *string {
@@ -561,6 +566,27 @@ var migration135SQL string
 //go:embed migrations/136_add_workflow_status_result_waiter_ids.sql
 var migration136SQL string
 
+//go:embed migrations/137_add_workflow_status_object_columns.sql
+var migration137SQL string
+
+//go:embed migrations/138_create_durable_object_state.sql
+var migration138SQL string
+
+//go:embed migrations/139_add_workflow_schedules_object_columns.sql
+var migration139SQL string
+
+//go:embed migrations/140_create_workflow_status_object_index.sql
+var migration140SQL string
+
+//go:embed migrations/141_update_enqueue_workflow.sql
+var migration141SQL string
+
+//go:embed migrations/141_set_enqueue_workflow_search_path.sql
+var migration141SearchPathSQL string
+
+//go:embed migrations/142_create_workflow_status_object_id_index.sql
+var migration142SQL string
+
 type MigrationFile struct {
 	Version int64
 	SQL     string
@@ -691,6 +717,11 @@ func BuildMigrations(schema string, isCockroach bool) []MigrationFile {
 	}
 	migration132SQLProcessed = migration132SQLProcessed + "\n" + fmt.Sprintf(migration132TimestampDefaultsSQL, sanitizedSchema)
 
+	migration141SQLProcessed := fmt.Sprintf(migration141SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema)
+	if !isCockroach {
+		migration141SQLProcessed = migration141SQLProcessed + "\n" + fmt.Sprintf(migration141SearchPathSQL, sanitizedSchema)
+	}
+
 	return []MigrationFile{
 		{Version: 1, SQL: migration1SQLProcessed},
 		{Version: 2, SQL: fmt.Sprintf(migration2SQL, sanitizedSchema)},
@@ -778,6 +809,12 @@ func BuildMigrations(schema string, isCockroach bool) []MigrationFile {
 		{Version: 134, SQL: fmt.Sprintf(migration134SQL, sanitizedSchema)},
 		{Version: 135, SQL: fmt.Sprintf(migration135SQL, c, sanitizedSchema), Online: !isCockroach},
 		{Version: 136, SQL: fmt.Sprintf(migration136SQL, sanitizedSchema)},
+		{Version: 137, SQL: fmt.Sprintf(migration137SQL, sanitizedSchema, sanitizedSchema)},
+		{Version: 138, SQL: fmt.Sprintf(migration138SQL, sanitizedSchema)},
+		{Version: 139, SQL: fmt.Sprintf(migration139SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)},
+		{Version: 140, SQL: fmt.Sprintf(migration140SQL, c, sanitizedSchema), Online: !isCockroach},
+		{Version: 141, SQL: migration141SQLProcessed},
+		{Version: 142, SQL: fmt.Sprintf(migration142SQL, c, sanitizedSchema), Online: !isCockroach},
 	}
 }
 
@@ -1065,7 +1102,7 @@ type NewSystemDatabaseInput struct {
 	// EncodeScheduledInput serializes the input of a schedule-created workflow
 	// (backfill/trigger). Injected by the caller to keep serialization concerns
 	// out of the system database.
-	EncodeScheduledInput func(ctx context.Context, workflowName string, scheduledTime time.Time, scheduleContext json.RawMessage) (encoded *string, serialization string, err error)
+	EncodeScheduledInput func(ctx context.Context, workflowName, objectName string, scheduledTime time.Time, scheduleContext json.RawMessage) (encoded *string, serialization string, err error)
 }
 
 func startupError(ctx context.Context, timeout time.Duration, phase string, pool *pgxpool.Pool, err error) error {
@@ -1570,6 +1607,9 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 	// A sharded database stores every workflow under an explicit key, which it never infers.
 	var shardKey, parentShardKey string
 	if s.sharded {
+		if input.Status.ObjectName != "" || input.Status.ObjectID != "" {
+			return nil, unsupportedWhenSharded("A workflow on a durable object")
+		}
 		if input.Status.ShardKey == "" {
 			return nil, models.NewInvalidOptionError(fmt.Sprintf(
 				"Workflow %s has no shard key. On a sharded system database, start or enqueue every workflow under an "+
@@ -1677,10 +1717,10 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 	keyColumns, keyValues := "", ""
 	if shardKey != "" {
 		keyArgs = append(keyArgs, shardKey)
-		keyColumns, keyValues = "shard_key, ", "$29, "
+		keyColumns, keyValues = "shard_key, ", "$31, "
 		if parentShardKey != "" {
 			keyArgs = append(keyArgs, parentShardKey)
-			keyColumns, keyValues = keyColumns+"parent_shard_key, ", keyValues+"$30, "
+			keyColumns, keyValues = keyColumns+"parent_shard_key, ", keyValues+"$32, "
 		}
 	}
 	query := s.RenderSQL(`INSERT INTO %sworkflow_status (
@@ -1713,17 +1753,19 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
         schedule_name,
         debounce_deadline_epoch_ms,
         is_debounced,
-        application_name
-    ) VALUES(`+keyValues+`$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, %s, $11, %s, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+        application_name,
+        object_name,
+        object_id
+    ) VALUES(`+keyValues+`$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, %s, $11, %s, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
     ON CONFLICT (`+s.keyedColumns("workflow_uuid")+`)
         DO UPDATE SET creator_xid = workflow_status.creator_xid
-        RETURNING status, name, class_name, config_name, queue_name, queue_partition_key, workflow_timeout_ms, workflow_deadline_epoch_ms, creator_xid`, s.dialect.SchemaPrefix(s.schema), nowMs, nowMs)
+        RETURNING status, name, class_name, config_name, object_name, object_id, queue_name, queue_partition_key, workflow_timeout_ms, workflow_deadline_epoch_ms, creator_xid`, s.dialect.SchemaPrefix(s.schema), nowMs, nowMs)
 
 	var result InsertWorkflowResult
 	var timeoutMSResult *int64
 	var workflowDeadlineEpochMS *int64
 	var creatorXIDReturn *string
-	var storedClassName, storedConfigName *string
+	var storedClassName, storedConfigName, storedObjectName, storedObjectID *string
 
 	// Marshal authenticated roles (slice of strings) to JSON for TEXT column
 	authenticatedRoles, err := json.Marshal(input.Status.AuthenticatedRoles)
@@ -1766,12 +1808,16 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 		debounceDeadlineEpochMs,
 		input.Status.IsDebounced,
 		owner,
+		nonEmpty(input.Status.ObjectName),
+		nonEmpty(input.Status.ObjectID),
 	}
 	err = input.Tx.QueryRow(ctx, query, append(args, keyArgs...)...).Scan(
 		&result.Status,
 		&result.Name,
 		&storedClassName,
 		&storedConfigName,
+		&storedObjectName,
+		&storedObjectID,
 		&result.QueueName,
 		&result.QueuePartitionKey,
 		&timeoutMSResult,
@@ -1814,6 +1860,11 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 		if field.stored != field.provided {
 			return nil, models.NewUnexpectedWorkflowError(input.Status.ID, fmt.Sprintf("Workflow already exists with a different %s: %s, but the provided %s is: %s", field.label, field.stored, field.label, field.provided))
 		}
+	}
+	// Name and ID compared apart, so no separator in either can make two objects look alike.
+	storedObject := [2]string{derefStr(storedObjectName), derefStr(storedObjectID)}
+	if providedObject := [2]string{input.Status.ObjectName, input.Status.ObjectID}; storedObject != providedObject {
+		return nil, models.NewUnexpectedWorkflowError(input.Status.ID, fmt.Sprintf("Workflow already exists on a different durable object: %s/%s, but the provided object is: %s/%s", storedObject[0], storedObject[1], providedObject[0], providedObject[1]))
 	}
 	if storedQueue := derefStr(result.QueueName); storedQueue != input.Status.QueueName {
 		s.logger.Warn("Workflow already exists in another queue; the queue is not updated", "workflow_id", input.Status.ID, "queue_name", storedQueue, "provided_queue_name", input.Status.QueueName)
@@ -1869,6 +1920,8 @@ type ListWorkflowsDBInput struct {
 	IsDebounced        *bool
 	ShardKeys          []string
 	ParentShardKeys    []string
+	ObjectName         []string
+	ObjectID           []string
 	Limit              *int
 	Offset             *int
 	SortDesc           bool
@@ -1938,7 +1991,8 @@ func (s *SysDB) ListWorkflows(ctx context.Context, input ListWorkflowsDBInput) (
 	return rows, nil
 }
 
-func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, idGroups map[string][]string) ([]models.WorkflowStatus, error) {
+// listWorkflowsQuery builds the statement listWorkflows runs, rendered for the dialect.
+func (s *SysDB) listWorkflowsQuery(input ListWorkflowsDBInput, idGroups map[string][]string) (string, []any, error) {
 	qb := newQueryBuilder(s.dialect)
 
 	// Build the base query with conditional column selection
@@ -1949,6 +2003,7 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 		"deduplication_id", "priority", "queue_partition_key", "forked_from", "parent_workflow_id",
 		"serialization", "delay_until_epoch_ms", "was_forked_from", "completed_at", "class_name", "config_name",
 		"attributes", "schedule_name", "debounce_deadline_epoch_ms", "is_debounced", "application_name",
+		"object_name", "object_id",
 	}
 	if s.sharded {
 		loadColumns = append(loadColumns, "shard_key", "parent_shard_key")
@@ -2027,6 +2082,12 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 	if len(input.ScheduleName) > 0 {
 		qb.addWhereAny("schedule_name", input.ScheduleName)
 	}
+	if len(input.ObjectName) > 0 {
+		qb.addWhereAny("object_name", input.ObjectName)
+	}
+	if len(input.ObjectID) > 0 {
+		qb.addWhereAny("object_id", input.ObjectID)
+	}
 	// ID-keyed reads shouldn't be defaulted to this application.
 	appNames := input.ApplicationName
 	if appNames == nil && len(input.WorkflowIDs) == 0 {
@@ -2069,11 +2130,11 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 	}
 	if len(input.Attributes) > 0 {
 		if !s.dialect.SupportsAttributesContainment() {
-			return nil, fmt.Errorf("filtering workflows by attributes is not supported on %s; use a Postgres system database to filter by attributes", s.dialect.Name())
+			return "", nil, fmt.Errorf("filtering workflows by attributes is not supported on %s; use a Postgres system database to filter by attributes", s.dialect.Name())
 		}
 		attributesJSON, err := json.Marshal(input.Attributes)
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal attributes filter: %w", err)
+			return "", nil, fmt.Errorf("failed to marshal attributes filter: %w", err)
 		}
 		// JSONB containment (@>), served by the GIN index on the attributes column
 		qb.argCounter++
@@ -2110,15 +2171,21 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 		query += fmt.Sprintf(" OFFSET $%d", qb.argCounter)
 		qb.args = append(qb.args, *input.Offset)
 	}
+	return s.dialect.RewriteQuery(query), qb.args, nil
+}
+
+func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, idGroups map[string][]string) ([]models.WorkflowStatus, error) {
+	query, args, err := s.listWorkflowsQuery(input, idGroups)
+	if err != nil {
+		return nil, err
+	}
 
 	// Execute the query against the input tx if provided, else the pool.
-	query = s.dialect.RewriteQuery(query)
 	var rows Rows
-	var err error
 	if input.Tx != nil {
-		rows, err = input.Tx.Query(ctx, query, qb.args...)
+		rows, err = input.Tx.Query(ctx, query, args...)
 	} else {
-		rows, err = s.pool.Query(ctx, query, qb.args...)
+		rows, err = s.pool.Query(ctx, query, args...)
 	}
 
 	if err != nil {
@@ -2153,6 +2220,7 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 		var scheduleName *string
 		var debounceDeadlineEpochMs *int64
 		var applicationName *string
+		var objectName, objectID *string
 		var shardKey, parentShardKey *string
 
 		// Build scan arguments dynamically based on loaded columns.
@@ -2164,6 +2232,7 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 			&deadlineMs, &startedAtMs, &deduplicationID, &wf.Priority, &queuePartitionKey, &forkedFrom, &parentWorkflowID,
 			&serialization, &delayUntilEpochMs, &wf.WasForkedFrom, &completedAtMs, &className, &wf.ConfigName,
 			&attributesJSON, &scheduleName, &debounceDeadlineEpochMs, &wf.IsDebounced, &applicationName,
+			&objectName, &objectID,
 		}
 		if s.sharded {
 			scanArgs = append(scanArgs, &shardKey, &parentShardKey)
@@ -2196,6 +2265,7 @@ func (s *SysDB) listWorkflows(ctx context.Context, input ListWorkflowsDBInput, i
 		if className != nil {
 			wf.ClassName = *className
 		}
+		wf.ObjectName, wf.ObjectID = derefStr(objectName), derefStr(objectID)
 		if assumedRole != nil {
 			wf.AssumedRole = *assumedRole
 		}
@@ -3462,7 +3532,7 @@ func (s *SysDB) ForkWorkflows(ctx context.Context, input ForkWorkflowsDBInput) (
 		"authenticated_roles", "application_version", "application_id", "queue_name",
 		"queue_partition_key", "priority", "recovery_attempts",
 		"forked_from", "serialization", "class_name", "config_name", "attributes",
-		"application_name",
+		"application_name", "object_name", "object_id",
 	}
 	// Compute the timeout. Deadline is set on dequeue
 	var timeoutMs *int64
@@ -3554,7 +3624,9 @@ func (s *SysDB) ForkWorkflows(ctx context.Context, input ForkWorkflowsDBInput) (
 			className,
 			originalWorkflow.ConfigName,
 			attributesJSON,
-			forkOwner)
+			forkOwner,
+			nonEmpty(originalWorkflow.ObjectName),
+			nonEmpty(originalWorkflow.ObjectID))
 		if timeoutMs != nil {
 			insertArgs = append(insertArgs, *timeoutMs)
 		}
@@ -4782,6 +4854,7 @@ type GetWorkflowAggregatesDBInput struct {
 	GroupByExecutorID         bool
 	GroupByApplicationVersion bool
 	GroupByApplicationName    bool
+	GroupByObjectName         bool
 	SelectCount               bool
 	SelectMinCreatedAt        bool
 	SelectMaxQueueWaitMs      bool
@@ -4804,6 +4877,8 @@ type GetWorkflowAggregatesDBInput struct {
 	ForkedFrom                []string
 	ParentWorkflowID          []string
 	ApplicationName           []string
+	ObjectName                []string
+	ObjectID                  []string
 	WasForkedFrom             *bool
 	IsFork                    *bool
 	HasParent                 *bool
@@ -4840,6 +4915,9 @@ func (s *SysDB) GetWorkflowAggregates(ctx context.Context, input GetWorkflowAggr
 	}
 	if input.GroupByApplicationName {
 		groups = append(groups, groupCol{name: "application_name", expr: "application_name"})
+	}
+	if input.GroupByObjectName {
+		groups = append(groups, groupCol{name: "object_name", expr: "object_name"})
 	}
 
 	qb := newQueryBuilder(s.dialect)
@@ -4907,6 +4985,12 @@ func (s *SysDB) GetWorkflowAggregates(ctx context.Context, input GetWorkflowAggr
 	}
 	if len(input.ParentWorkflowID) > 0 {
 		qb.addWhereAny("parent_workflow_id", input.ParentWorkflowID)
+	}
+	if len(input.ObjectName) > 0 {
+		qb.addWhereAny("object_name", input.ObjectName)
+	}
+	if len(input.ObjectID) > 0 {
+		qb.addWhereAny("object_id", input.ObjectID)
 	}
 	if input.WasForkedFrom != nil {
 		qb.addWhere("was_forked_from", *input.WasForkedFrom)
@@ -6366,16 +6450,20 @@ func (s *SysDB) cancelTimedOutShardedWorkflows(ctx context.Context, input Cancel
 	return cancelled, nil
 }
 
-// DebounceDelayedWorkflowDBInput identifies a debounced workflow by
-// (name, queue, deduplication ID) and carries the new delay and inputs.
+// DebounceDelayedWorkflowDBInput identifies a debounced workflow by (name, queue,
+// deduplication ID, partition key, config name, object) and carries the new delay and inputs.
 type DebounceDelayedWorkflowDBInput struct {
-	WorkflowName    string
-	QueueName       string
-	DeduplicationID string
-	DelayUntil      time.Time
-	Input           *string // encoded
-	Serialization   string
-	Tx              Tx
+	WorkflowName      string
+	QueueName         string
+	DeduplicationID   string
+	DelayUntil        time.Time
+	Input             *string // encoded
+	Serialization     string
+	QueuePartitionKey string // The queue partition of the debounce; empty for none
+	ConfigName        string // The configured instance of the debounce; empty for none
+	ObjectName        string // The durable object of the debounce; empty for none
+	ObjectID          string
+	Tx                Tx
 }
 
 // DebounceResult reports the outcome of a bounce attempt.
@@ -6385,14 +6473,17 @@ type DebounceResult struct {
 	HolderIsDebounced     bool    `json:"holder_is_debounced"`     // Whether the holder is itself a debounced workflow
 	HolderWorkflowName    string  `json:"holder_workflow_name"`    // The holder's workflow name; a mismatch with the caller's means a debounce-key collision between workflows
 	HolderApplicationName *string `json:"holder_application_name"` // The holder's owning application; nil if unclaimed
+	HolderIdentityMatches *bool   `json:"holder_identity_matches"` // Whether the holder has the caller's queue partition key, config name, and durable object; nil (recorded before the field) counts as true
 }
 
 // DebounceDelayedWorkflow extends an existing debounced DELAYED workflow's delay and
 // updates its inputs, atomically. The new delay is capped at the workflow's
 // debounce_deadline_epoch_ms, if one is set. Matching on workflow name ensures a
 // debounce-key collision between different workflows (e.g. "a"+"b-c" vs "a-b"+"c")
-// never overwrites another workflow's inputs. If nothing matched, returns the current
-// holder (or that the key is unheld) so the caller can start fresh or surface a conflict.
+// never overwrites another workflow's inputs, and matching on the queue partition key,
+// the config name, and the durable object never moves a workflow to another of them.
+// If nothing matched, returns the current holder (or that the key is unheld) so the
+// caller can start fresh or surface a conflict.
 // Runs on input.Tx if given, joining its transaction (e.g. a checkpointed step's);
 // otherwise in its own retried transaction.
 func (s *SysDB) DebounceDelayedWorkflow(ctx context.Context, input DebounceDelayedWorkflowDBInput) (*DebounceResult, error) {
@@ -6429,10 +6520,14 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 		input.QueueName,
 		input.DeduplicationID,
 		models.WorkflowStatusDelayed,
+		input.QueuePartitionKey,
+		input.ConfigName,
+		input.ObjectName,
+		input.ObjectID,
 	}
 	if s.appName != "" {
-		appNameSet = ", application_name = COALESCE(application_name, $7)"
-		appNameClause = " AND " + nameFilterSQL("application_name", 7)
+		appNameSet = ", application_name = COALESCE(application_name, $11)"
+		appNameClause = " AND " + nameFilterSQL("application_name", 11)
 		args = append(args, s.appName)
 	}
 	// Cap the new delay at the debounce deadline, if any (CASE not LEAST, for Postgres/SQLite portability).
@@ -6444,7 +6539,9 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 		    END,
 		    serialization = $2, updated_at = %s`+appNameSet+`
 		WHERE name = $3 AND queue_name = $4 AND deduplication_id = $5
-		  AND status = $6 AND is_debounced = TRUE`+appNameClause+`
+		  AND status = $6 AND is_debounced = TRUE
+		  AND COALESCE(queue_partition_key, '') = $7 AND COALESCE(config_name, '') = $8
+		  AND COALESCE(object_name, '') = $9 AND COALESCE(object_id, '') = $10`+appNameClause+`
 		RETURNING workflow_uuid`, s.dialect.SchemaPrefix(s.schema), s.dialect.NowMsSQL())
 
 	var bouncedWorkflowID string
@@ -6466,14 +6563,16 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 	// 1. A workflow exists but is_debounced is false: the user is using the same dedup key than the debouncer on the queue. We report the conflict.
 	// 2. A workflow exists, is_debounced is true: this can be a deduplication key collision, maybe due a name + key collision or some other rare situation.
 	// The query is not scoped to a specific application, so a holder that blocked the update above is reportable.
-	holderQuery := s.RenderSQL(`SELECT workflow_uuid, is_debounced, name, application_name
+	holderQuery := s.RenderSQL(`SELECT workflow_uuid, is_debounced, name, application_name,
+		COALESCE(queue_partition_key, ''), COALESCE(config_name, ''), COALESCE(object_name, ''), COALESCE(object_id, '')
 		FROM %sworkflow_status
 		WHERE queue_name = $1 AND deduplication_id = $2`, s.dialect.SchemaPrefix(s.schema))
 
-	var holderWorkflowID, holderWorkflowName string
+	var holderWorkflowID, holderWorkflowName, holderPartitionKey, holderConfigName, holderObjectName, holderObjectID string
 	var holderIsDebounced bool
 	var holderApplicationName *string
-	err = tx.QueryRow(ctx, holderQuery, input.QueueName, input.DeduplicationID).Scan(&holderWorkflowID, &holderIsDebounced, &holderWorkflowName, &holderApplicationName)
+	err = tx.QueryRow(ctx, holderQuery, input.QueueName, input.DeduplicationID).Scan(&holderWorkflowID, &holderIsDebounced, &holderWorkflowName, &holderApplicationName,
+		&holderPartitionKey, &holderConfigName, &holderObjectName, &holderObjectID)
 	// No result means we should create a new debounced workflow.
 	if errors.Is(err, ErrNoRows) {
 		return &DebounceResult{}, nil
@@ -6486,6 +6585,8 @@ func (s *SysDB) debounceDelayedWorkflowInternal(ctx context.Context, tx Tx, inpu
 		HolderIsDebounced:     holderIsDebounced,
 		HolderWorkflowName:    holderWorkflowName,
 		HolderApplicationName: holderApplicationName,
+		HolderIdentityMatches: new(holderPartitionKey == input.QueuePartitionKey && holderConfigName == input.ConfigName &&
+			holderObjectName == input.ObjectName && holderObjectID == input.ObjectID),
 	}, nil
 }
 
@@ -7420,6 +7521,9 @@ type UpsertScheduleDBInput struct {
 	QueueName         string
 	ApplicationName   *string
 	ShardKey          string
+	ObjectName        string // The durable object type the scheduled method runs on
+	ObjectID          string
+	QueuePartitionKey string
 	Tx                Tx // optional: run inside an existing transaction
 }
 
@@ -7428,17 +7532,36 @@ func (s *SysDB) scheduleOwner(ctx context.Context, q Querier, scheduleName strin
 }
 
 // scheduleShardKey validates the shard key a schedule's workflows run under: required
-// when sharded, refused when not.
-func (s *SysDB) scheduleShardKey(scheduleName, key string) error {
+// when sharded, refused when not. A sharded database refuses a schedule on a durable object.
+func (s *SysDB) scheduleShardKey(scheduleName, key, objectName string) error {
 	if !s.sharded {
 		if key != "" {
 			return models.NewInvalidOptionError("Scheduling under a shard key requires a sharded system database")
 		}
 		return nil
 	}
+	if objectName != "" {
+		return unsupportedWhenSharded("A schedule on a durable object")
+	}
 	if key == "" {
 		return models.NewInvalidOptionError(fmt.Sprintf(
 			"Schedule '%s' has no shard key. On a sharded system database, every schedule names the shard key its workflows run under", scheduleName))
+	}
+	return nil
+}
+
+// checkSchedulePartition refuses a schedule onto a partitioned queue without a partition key.
+func (s *SysDB) checkSchedulePartition(ctx context.Context, q Querier, scheduleName, queueName, key string) error {
+	if key != "" || queueName == "" {
+		return nil
+	}
+	queue, err := s.getQueueRow(ctx, q, queueName)
+	if err != nil {
+		return err
+	}
+	if queue != nil && queue.IsPartitioned() {
+		return models.NewInvalidOptionError(fmt.Sprintf(
+			"Schedule '%s' runs on partitioned queue '%s', so it needs a queue partition key", scheduleName, queueName))
 	}
 	return nil
 }
@@ -7454,12 +7577,15 @@ func (s *SysDB) scheduleKeyColumns(workflowKey string, args *[]any) (columns, va
 }
 
 func (s *SysDB) UpsertSchedule(ctx context.Context, input UpsertScheduleDBInput) error {
-	if err := s.scheduleShardKey(input.ScheduleName, input.ShardKey); err != nil {
+	if err := s.scheduleShardKey(input.ScheduleName, input.ShardKey, input.ObjectName); err != nil {
 		return err
 	}
 	do := func(tx Tx) error {
 		owner, err := s.scheduleOwner(ctx, tx, input.ScheduleName, input.ApplicationName)
 		if err != nil {
+			return err
+		}
+		if err := s.checkSchedulePartition(ctx, tx, input.ScheduleName, input.QueueName, input.QueuePartitionKey); err != nil {
 			return err
 		}
 
@@ -7485,6 +7611,9 @@ func (s *SysDB) UpsertSchedule(ctx context.Context, input UpsertScheduleDBInput)
 			input.CronTimezone,
 			queueNameVal,
 			owner,
+			nonEmpty(input.ObjectName),
+			nonEmpty(input.ObjectID),
+			nonEmpty(input.QueuePartitionKey),
 		}
 		keyColumns, keyValues := s.scheduleKeyColumns(input.ShardKey, &args)
 		keyUpdate := ""
@@ -7496,8 +7625,9 @@ func (s *SysDB) UpsertSchedule(ctx context.Context, input UpsertScheduleDBInput)
 		query := s.RenderSQL(`
 			INSERT INTO %sworkflow_schedules (
 				schedule_id, schedule_name, workflow_name, workflow_class_name,
-				schedule, context, status, automatic_backfill, cron_timezone, queue_name, application_name`+keyColumns+`
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11`+keyValues+`)
+				schedule, context, status, automatic_backfill, cron_timezone, queue_name, application_name,
+				object_name, object_id, queue_partition_key`+keyColumns+`
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14`+keyValues+`)
 			ON CONFLICT (`+s.keyedColumns("schedule_name")+`) DO UPDATE SET`+keyUpdate+`
 				workflow_name = EXCLUDED.workflow_name,
 				workflow_class_name = EXCLUDED.workflow_class_name,
@@ -7506,6 +7636,9 @@ func (s *SysDB) UpsertSchedule(ctx context.Context, input UpsertScheduleDBInput)
 				cron_timezone = EXCLUDED.cron_timezone,
 				queue_name = EXCLUDED.queue_name,
 				automatic_backfill = EXCLUDED.automatic_backfill,
+				object_name = EXCLUDED.object_name,
+				object_id = EXCLUDED.object_id,
+				queue_partition_key = EXCLUDED.queue_partition_key,
 				application_name = COALESCE(workflow_schedules.application_name, EXCLUDED.application_name)
 		`, s.dialect.SchemaPrefix(s.schema))
 
@@ -7546,16 +7679,22 @@ type CreateScheduleDBInput struct {
 	QueueName         string
 	ApplicationName   *string
 	ShardKey          string
+	ObjectName        string // The durable object type the scheduled method runs on
+	ObjectID          string
+	QueuePartitionKey string
 	Tx                Tx // optional: run inside an existing transaction
 }
 
 func (s *SysDB) CreateSchedule(ctx context.Context, input CreateScheduleDBInput) error {
-	if err := s.scheduleShardKey(input.ScheduleName, input.ShardKey); err != nil {
+	if err := s.scheduleShardKey(input.ScheduleName, input.ShardKey, input.ObjectName); err != nil {
 		return err
 	}
 	do := func(q Querier) error {
 		owner, err := s.scheduleOwner(ctx, q, input.ScheduleName, input.ApplicationName)
 		if err != nil {
+			return err
+		}
+		if err := s.checkSchedulePartition(ctx, q, input.ScheduleName, input.QueueName, input.QueuePartitionKey); err != nil {
 			return err
 		}
 
@@ -7581,13 +7720,17 @@ func (s *SysDB) CreateSchedule(ctx context.Context, input CreateScheduleDBInput)
 			input.CronTimezone,
 			queueNameVal,
 			owner,
+			nonEmpty(input.ObjectName),
+			nonEmpty(input.ObjectID),
+			nonEmpty(input.QueuePartitionKey),
 		}
 		keyColumns, keyValues := s.scheduleKeyColumns(input.ShardKey, &args)
 		query := s.RenderSQL(`
 			INSERT INTO %sworkflow_schedules (
 				schedule_id, schedule_name, workflow_name, workflow_class_name,
-				schedule, context, status, automatic_backfill, cron_timezone, queue_name, application_name`+keyColumns+`
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11`+keyValues+`)
+				schedule, context, status, automatic_backfill, cron_timezone, queue_name, application_name,
+				object_name, object_id, queue_partition_key`+keyColumns+`
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14`+keyValues+`)
 		`, s.dialect.SchemaPrefix(s.schema))
 
 		if _, err := q.Exec(ctx, query, args...); err != nil {
@@ -7619,7 +7762,7 @@ func (s *SysDB) selectSchedulesSQL() string {
 	return s.RenderSQL(`
 		SELECT schedule_id, schedule_name, workflow_name, workflow_class_name,
 		       schedule, status, context, last_fired_at, automatic_backfill,
-		       cron_timezone, queue_name, application_name`+keyColumn+`
+		       cron_timezone, queue_name, application_name, object_name, object_id, queue_partition_key`+keyColumn+`
 		FROM %sworkflow_schedules
 	`, s.dialect.SchemaPrefix(s.schema))
 }
@@ -7739,6 +7882,7 @@ func (s *SysDB) scanSchedules(rows Rows) ([]models.WorkflowSchedule, error) {
 		var queueName *string
 		var workflowClassName *string
 		var applicationName *string
+		var objectName, objectID, queuePartitionKey *string
 		var workflowShardKey *string
 		err := rows.Scan(
 			&schedule.ScheduleID,
@@ -7753,12 +7897,18 @@ func (s *SysDB) scanSchedules(rows Rows) ([]models.WorkflowSchedule, error) {
 			&schedule.CronTimezone,
 			&queueName,
 			&applicationName,
+			&objectName,
+			&objectID,
+			&queuePartitionKey,
 			&workflowShardKey,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan schedule: %w", err)
 		}
 		schedule.ShardKey = derefStr(workflowShardKey)
+		schedule.ObjectName = derefStr(objectName)
+		schedule.ObjectID = derefStr(objectID)
+		schedule.QueuePartitionKey = derefStr(queuePartitionKey)
 		if queueName != nil {
 			schedule.QueueName = *queueName
 		} else {
@@ -7941,7 +8091,7 @@ func (s *SysDB) triggerScheduleAs(ctx context.Context, scheduleName, workflowID 
 		queueName = models.InternalQueueName
 	}
 
-	encodedInput, serName, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, now, schedule.Context)
+	encodedInput, serName, err := s.encodeScheduledInput(ctx, schedule.WorkflowName, schedule.ObjectName, now, schedule.Context)
 	if err != nil {
 		return "", fmt.Errorf("failed to encode scheduled workflow input: %w", err)
 	}
@@ -7977,6 +8127,9 @@ func (s *SysDB) triggerScheduleAs(ctx context.Context, scheduleName, workflowID 
 		ScheduleName:       scheduleName,
 		ApplicationName:    scheduleOwner,
 		ShardKey:           schedule.ShardKey,
+		ObjectName:         schedule.ObjectName,
+		ObjectID:           schedule.ObjectID,
+		QueuePartitionKey:  schedule.QueuePartitionKey,
 	}
 
 	if _, err := s.InsertWorkflowStatus(ctx, InsertWorkflowStatusDBInput{Status: status, Tx: tx}); err != nil {
@@ -8181,11 +8334,12 @@ const DefaultRenameBatchSize = 10_000
 
 // ApplicationRowCounts reports the rows a rename moved, by table.
 type ApplicationRowCounts struct {
-	Queues    int64 `json:"queues"`
-	Schedules int64 `json:"schedules"`
-	Versions  int64 `json:"versions"`
-	Workflows int64 `json:"workflows"`
-	Steps     int64 `json:"steps"`
+	Queues      int64 `json:"queues"`
+	Schedules   int64 `json:"schedules"`
+	Versions    int64 `json:"versions"`
+	Workflows   int64 `json:"workflows"`
+	Steps       int64 `json:"steps"`
+	ObjectState int64 `json:"object_state"`
 }
 
 type RenameApplicationDBInput struct {
@@ -8336,6 +8490,18 @@ func (s *SysDB) RenameApplication(ctx context.Context, input RenameApplicationDB
 	inFlight, err := tag.RowsAffected()
 	if err != nil {
 		return counts, fmt.Errorf("failed to count re-owned in-flight workflow rows: %w", err)
+	}
+
+	// Object state is never unclaimed: every application that writes it has a name.
+	if input.OldName != "" {
+		query := s.RenderSQL(`UPDATE %sdurable_object_state SET application_name = $1 WHERE application_name = $2`, schemaPrefix)
+		tag, err := tx.Exec(ctx, query, input.NewName, input.OldName)
+		if err != nil {
+			return counts, fmt.Errorf("failed to re-own object state rows: %w", err)
+		}
+		if counts.ObjectState, err = tag.RowsAffected(); err != nil {
+			return counts, fmt.Errorf("failed to count re-owned object state rows: %w", err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {

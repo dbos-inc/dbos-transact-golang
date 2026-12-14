@@ -83,6 +83,7 @@ func newConductorClient(ctx context.Context, config ClientConfig) (Client, error
 		workflowsWg:             &sync.WaitGroup{},
 		workflowRegistry:        &sync.Map{},
 		workflowCustomNametoFQN: &sync.Map{},
+		durableObjects:          newDurableObjectRegistry(),
 		activeExecutions:        &sync.Map{},
 		dataSources:             &dataSourceRegistry{},
 		config: &Config{
@@ -155,12 +156,13 @@ func (c *dbosContext) enqueueThroughConductor(queueName, workflowName string, in
 		return nil, models.NewInvalidOptionError("queue name is required")
 	case len(workflowName) == 0:
 		return nil, models.NewInvalidOptionError("workflow name is required")
-	case len(params.QueuePartitionKey) > 0 && len(params.DeduplicationID) > 0:
-		return nil, models.NewInvalidOptionError("partition key and deduplication ID cannot be used together")
 	case params.DeduplicationPolicy != DeduplicationPolicyReject && len(params.DeduplicationID) == 0:
 		return nil, models.NewInvalidOptionError("a deduplication policy requires a deduplication ID")
 	case params.Priority > uint(math.MaxInt):
 		return nil, models.NewInvalidOptionError(fmt.Sprintf("priority %d exceeds maximum allowed value %d", params.Priority, math.MaxInt))
+	}
+	if err := validateEnqueueObject("WithEnqueueObject", params.Object, params.ClassName != "" || params.ConfigName != nil); err != nil {
+		return nil, err
 	}
 	var shardKey string
 	if params.ShardKey != nil {
@@ -175,11 +177,14 @@ func (c *dbosContext) enqueueThroughConductor(queueName, workflowName string, in
 		encodedInput, serialization = params.Serialized.Input, params.Serialized.Serialization
 	} else {
 		_, isPortableArgs := input.(PortableWorkflowArgs)
-		var configName string
+		var configName, objectName string
 		if params.ConfigName != nil {
 			configName = *params.ConfigName
 		}
-		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(workflowName, configName)
+		if params.Object != nil {
+			objectName = params.Object.Name
+		}
+		portable := params.IsPortableWorkflow || isPortableArgs || c.isRegisteredPortable(workflowName, configName, objectName)
 		var err error
 		if encodedInput, serialization, err = encodeWorkflowInput(c, input, portable); err != nil {
 			return nil, err

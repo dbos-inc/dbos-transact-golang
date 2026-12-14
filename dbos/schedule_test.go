@@ -602,6 +602,9 @@ func TestCalculateScheduleSignature(t *testing.T) {
 		{WorkflowName: base.WorkflowName, Schedule: base.Schedule, Context: base.Context, CronTimezone: "America/Los_Angeles"},
 		{WorkflowName: base.WorkflowName, Schedule: base.Schedule, Context: base.Context, QueueName: "q"},
 		{WorkflowName: base.WorkflowName, Schedule: base.Schedule, Context: base.Context, ShardKey: "tenant-a"},
+		{WorkflowName: base.WorkflowName, Schedule: base.Schedule, Context: base.Context, ObjectName: "Agent"},
+		{WorkflowName: base.WorkflowName, Schedule: base.Schedule, Context: base.Context, ObjectID: "agent-1"},
+		{WorkflowName: base.WorkflowName, Schedule: base.Schedule, Context: base.Context, QueuePartitionKey: "agent-1"},
 	}
 	for i, s := range changed {
 		got := c.calculateSignature(s)

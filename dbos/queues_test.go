@@ -1939,34 +1939,114 @@ func TestPartitionedQueues(t *testing.T) {
 		assert.Contains(t, dbosErr.Message, "priority provided but queue name is missing")
 	})
 
-	t.Run("PartitionKeyWithDeduplicationID", func(t *testing.T) {
+	t.Run("PartitionedQueueDeduplication", func(t *testing.T) {
 		dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
 
-		// Register a simple workflow
-		simpleWorkflow := func(ctx Context, input string) (string, error) {
+		// A deduplication ID spans every partition of its queue; per-partition dedup means prefixing the partition key.
+		holderStarted, holderRelease := NewEvent(), NewEvent()
+		reusedStarted, reusedRelease := NewEvent(), NewEvent()
+		holderWorkflow := func(ctx Context, _ string) (string, error) {
+			holderStarted.Set()
+			holderRelease.Wait()
+			return GetWorkflowID(ctx)
+		}
+		reusedWorkflow := func(ctx Context, _ string) (string, error) {
+			reusedStarted.Set()
+			reusedRelease.Wait()
+			return GetWorkflowID(ctx)
+		}
+		normalWorkflow := func(ctx Context, _ string) (string, error) {
+			return GetWorkflowID(ctx)
+		}
+		RegisterWorkflow(dbosCtx, holderWorkflow)
+		RegisterWorkflow(dbosCtx, reusedWorkflow)
+		RegisterWorkflow(dbosCtx, normalWorkflow, WithWorkflowName("partition-dedup-normal"))
+		require.NoError(t, Launch(dbosCtx))
+
+		client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: backendDatabaseURL(t)})
+		require.NoError(t, err)
+		t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+
+		queue, err := registerWFQ(dbosCtx, "partition-dedup-queue", WithPartitionConcurrency(1))
+		require.NoError(t, err)
+		dedupID := "partition-dedup-key"
+
+		// The holder of the key starts on partition A and blocks there.
+		holder, err := RunWorkflow(dbosCtx, holderWorkflow, "holder", WithQueue(queue), WithQueuePartitionKey("dedup-a"), WithDeduplicationID(dedupID))
+		require.NoError(t, err)
+		holderStarted.Wait()
+		status, err := holder.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, WorkflowStatusPending, status.Status)
+		assert.Equal(t, "dedup-a", status.QueuePartitionKey)
+		assert.Equal(t, dedupID, status.DeduplicationID)
+
+		// The same key on a different partition collides, through every enqueue path.
+		_, err = RunWorkflow(dbosCtx, normalWorkflow, "x", WithQueue(queue), WithQueuePartitionKey("dedup-b"), WithDeduplicationID(dedupID))
+		require.ErrorIs(t, err, ErrQueueDeduplicated)
+		_, err = Enqueue[string](dbosCtx, queue.GetName(), "partition-dedup-normal", "x",
+			WithEnqueueQueuePartitionKey("dedup-b"), WithEnqueueDeduplicationID(dedupID))
+		require.ErrorIs(t, err, ErrQueueDeduplicated)
+		_, err = Enqueue[string](client, queue.GetName(), "partition-dedup-normal", "x",
+			WithEnqueueQueuePartitionKey("dedup-b"), WithEnqueueDeduplicationID(dedupID))
+		require.ErrorIs(t, err, ErrQueueDeduplicated)
+
+		// Under return-existing, a caller on partition B is handed the partition-A holder.
+		existing, err := RunWorkflow(dbosCtx, normalWorkflow, "x", WithQueue(queue), WithQueuePartitionKey("dedup-b"),
+			WithDeduplicationID(dedupID), WithDeduplicationPolicy(DeduplicationPolicyReturnExisting))
+		require.NoError(t, err)
+		assert.Equal(t, holder.GetWorkflowID(), existing.GetWorkflowID())
+		existingStatus, err := existing.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, "dedup-a", existingStatus.QueuePartitionKey)
+
+		// A different key on partition B is unaffected by the held key and runs to completion.
+		other, err := RunWorkflow(dbosCtx, normalWorkflow, "x", WithQueue(queue), WithQueuePartitionKey("dedup-b"), WithDeduplicationID(dedupID+"-other"))
+		require.NoError(t, err)
+		otherResult, err := other.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, other.GetWorkflowID(), otherResult)
+
+		// Once the holder reaches a terminal state, the key is released for any partition.
+		holderRelease.Set()
+		holderResult, err := holder.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, holder.GetWorkflowID(), holderResult)
+		reused, err := RunWorkflow(dbosCtx, reusedWorkflow, "reused", WithQueue(queue), WithQueuePartitionKey("dedup-b"), WithDeduplicationID(dedupID))
+		require.NoError(t, err)
+		reusedStarted.Wait()
+		assert.NotEqual(t, holder.GetWorkflowID(), reused.GetWorkflowID())
+		status, err = reused.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, "dedup-b", status.QueuePartitionKey)
+		assert.Equal(t, dedupID, status.DeduplicationID)
+		reusedRelease.Set()
+		reusedResult, err := reused.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, reused.GetWorkflowID(), reusedResult)
+		require.True(t, queueEntriesAreCleanedUp(dbosCtx), "expected queue entries to be cleaned up")
+	})
+
+	t.Run("EnqueueByNameCarriesPartitionKeyAndDeduplicationID", func(t *testing.T) {
+		dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+		target := func(ctx Context, input int) (int, error) {
 			return input, nil
 		}
-		RegisterWorkflow(dbosCtx, simpleWorkflow)
-
-		err := Launch(dbosCtx)
-		require.NoError(t, err, "failed to launch DBOS instance")
-
-		// Create a partitioned database-backed queue
-		partitionedQueue, err := registerWFQ(dbosCtx, "partitioned-queue-test", WithPartitionQueue())
+		RegisterWorkflow(dbosCtx, target, WithWorkflowName("partitioned-dedup-target"))
+		require.NoError(t, Launch(dbosCtx))
+		queue, err := registerWFQ(dbosCtx, "partitioned-dedup-by-name-queue", WithPartitionConcurrency(1))
 		require.NoError(t, err)
 
-		// Attempt to enqueue with both partition key and deduplication ID
-		// This should return an error
-		_, err = RunWorkflow(dbosCtx, simpleWorkflow, "test-input", WithQueue(partitionedQueue), WithQueuePartitionKey("partition-1"), WithDeduplicationID("dedup-id"))
-		require.Error(t, err, "expected error when enqueueing with both partition key and deduplication ID")
-
-		// Check that it's the correct error type
-		var dbosErr *Error
-		require.ErrorAs(t, err, &dbosErr, "expected error to be of type *Error, got %T", err)
-
-		// Verify the error carries the InvalidOption code
-		assert.True(t, errors.Is(err, ErrInvalidOption), "expected error to be ErrorCodeInvalidOption")
-		assert.Contains(t, dbosErr.Message, "partition key and deduplication ID cannot be used together")
+		// A partition key reaches the row alongside a deduplication ID.
+		handle, err := Enqueue[int](dbosCtx, queue.GetName(), "partitioned-dedup-target", 4,
+			WithEnqueueQueuePartitionKey("tenant-1"), WithEnqueueDeduplicationID("partitioned-dedup"), WithEnqueueDelay(time.Hour))
+		require.NoError(t, err)
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, WorkflowStatusDelayed, status.Status)
+		assert.Equal(t, "tenant-1", status.QueuePartitionKey)
+		assert.Equal(t, "partitioned-dedup", status.DeduplicationID)
+		require.NoError(t, CancelWorkflow(dbosCtx, handle.GetWorkflowID()))
 	})
 
 	t.Run("PartitionLimitRequiresKey", func(t *testing.T) {

@@ -56,6 +56,8 @@ type WorkflowStatus struct {
 	DebounceDeadline   time.Time          `json:"debounce_deadline,omitzero"`    // Absolute cap beyond which debounce calls may not extend the delay (zero = no cap)
 	IsDebounced        bool               `json:"is_debounced,omitempty"`        // Whether the deduplication ID is a debounce key to clear on the DELAYED->ENQUEUED transition
 	ApplicationName    string             `json:"application_name,omitempty"`    // Owning application; empty if unclaimed (any application may run it)
+	ObjectName         string             `json:"object_name,omitempty"`         // Durable object type the workflow method runs on; empty for other workflows
+	ObjectID           string             `json:"object_id,omitempty"`           // ID of the durable object the workflow method runs on; empty for other workflows
 	ShardKey           string             `json:"shard_key,omitempty"`           // Shard key the workflow lives under; empty on an unsharded system database
 	ParentShardKey     string             `json:"parent_shard_key,omitempty"`    // Shard key of the parent workflow, if any; empty on an unsharded system database
 }
