@@ -976,15 +976,21 @@ func TestWaitFirstSuspend(t *testing.T) {
 	t.Cleanup(func() { Shutdown(ctx, 10*time.Second) })
 	pool := useWaitPool(ctx)
 	var ids []string
-	errs := make(chan error, 10)
-	waiting := func(ctx Context, timeoutMs int) (string, error) {
-		if timeoutMs > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+	parked := make(chan error, 1)
+	waiting := func(ctx Context, derived string) (string, error) {
+		var cancel context.CancelFunc
+		switch derived {
+		case "deadline":
+			ctx, cancel = WithTimeout(ctx, 10*time.Hour)
+			defer cancel()
+		case "cancel":
+			ctx, cancel = WithCancel(ctx)
 			defer cancel()
 		}
 		winner, err := WaitFirst(ctx, handlesTo(ctx, ids...), WithWaitSuspend())
-		errs <- err
+		if errors.Is(err, ErrWorkflowSuspended) {
+			parked <- err
+		}
 		if err != nil {
 			return "", err
 		}
@@ -997,17 +1003,26 @@ func TestWaitFirstSuspend(t *testing.T) {
 	RegisterWorkflow(ctx, waitingAll)
 	require.NoError(t, ctx.Launch())
 
+	ids = []string{insertWorkflowIn(t, ctx, WorkflowStatusPending), insertWorkflowIn(t, ctx, WorkflowStatusPending)}
+	awaitPark := func(t *testing.T) error {
+		t.Helper()
+		select {
+		case err := <-parked:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("WaitFirst did not suspend")
+			return nil
+		}
+	}
+
 	t.Run("ItParksRecordingNothingAndTheReplayRecordsTheWinner", func(t *testing.T) {
-		ids = []string{insertWorkflowIn(t, ctx, WorkflowStatusPending), insertWorkflowIn(t, ctx, WorkflowStatusPending)}
 		backend.set(true, nil)
 		before := pool.count()
-		handle, err := RunWorkflow(ctx, waiting, 0)
+		handle, err := RunWorkflow(ctx, waiting, "")
 		require.NoError(t, err)
 		workflowID := handle.GetWorkflowID()
-		parked := <-errs
-		require.ErrorIs(t, parked, ErrWorkflowSuspended)
 		var dbosErr *Error
-		require.ErrorAs(t, parked, &dbosErr)
+		require.ErrorAs(t, awaitPark(t), &dbosErr)
 		assert.Equal(t, ids, dbosErr.AwaitedWorkflowIDs)
 		asked := backend.asked()
 		require.Len(t, asked, 1)
@@ -1036,35 +1051,37 @@ func TestWaitFirstSuspend(t *testing.T) {
 		assert.Equal(t, before, pool.count())
 	})
 
-	t.Run("ACallWithItsOwnDeadlineWaitsInMemory", func(t *testing.T) {
-		ids = []string{insertWorkflowIn(t, ctx, WorkflowStatusPending)}
-		backend.set(true, nil)
-		handle, err := RunWorkflow(ctx, waiting, 100)
-		require.NoError(t, err)
-		_, err = handle.GetResult()
-		assert.ErrorIs(t, err, context.DeadlineExceeded)
-		assert.Empty(t, backend.asked())
-		steps, err := GetWorkflowSteps(ctx, handle.GetWorkflowID())
-		require.NoError(t, err)
-		assert.Equal(t, []string{"DBOS.waitFirst"}, stepNames(steps))
-	})
+	ids = ids[:1] // The first workflow is still pending.
+	for _, derived := range []string{"deadline", "cancel"} {
+		t.Run("DerivedContextParks/"+derived, func(t *testing.T) {
+			backend.set(true, nil)
+			handle, err := RunWorkflow(ctx, waiting, derived)
+			require.NoError(t, err)
+			defer CancelWorkflow(ctx, handle.GetWorkflowID())
+			awaitPark(t)
+			require.Len(t, backend.asked(), 1)
+			assert.True(t, backend.asked()[0].WakeAt.IsZero(), "a local deadline does not schedule a wake-up")
+			steps, err := GetWorkflowSteps(ctx, handle.GetWorkflowID())
+			require.NoError(t, err)
+			assert.Empty(t, steps)
+		})
+	}
 
 	t.Run("TheWorkflowsOwnDeadlineDoesNotKeepItInMemory", func(t *testing.T) {
 		backend.set(true, nil)
 		timed, cancel := WithTimeout(ctx, time.Hour)
 		defer cancel()
-		handle, err := RunWorkflow(timed, waiting, 0)
+		handle, err := RunWorkflow(timed, waiting, "")
 		require.NoError(t, err)
-		for len(errs) > 0 && !errors.Is(<-errs, ErrWorkflowSuspended) {
-		}
-		require.Eventually(t, func() bool { return len(backend.asked()) == 1 }, 5*time.Second, time.Millisecond)
+		awaitPark(t)
+		require.Len(t, backend.asked(), 1)
 		assert.True(t, backend.asked()[0].WakeAt.IsZero(), "the system database times the workflow out")
 		require.NoError(t, CancelWorkflow(ctx, handle.GetWorkflowID()))
 	})
 
 	t.Run("AFailureToParkIsRecorded", func(t *testing.T) {
 		backend.set(false, errors.New("cannot park"))
-		handle, err := RunWorkflow(ctx, waiting, 0)
+		handle, err := RunWorkflow(ctx, waiting, "")
 		require.NoError(t, err)
 		_, err = handle.GetResult()
 		assert.ErrorContains(t, err, "cannot park")

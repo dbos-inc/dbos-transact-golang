@@ -45,14 +45,18 @@ func WithWaitPollingInterval(interval time.Duration) WaitOption {
 	}
 }
 
-// WithWaitSuspend makes a WaitFirst or WaitFirstByID that has to wait park the calling workflow in
-// the system database instead of holding it in memory: the call returns an error matching
-// ErrWorkflowSuspended, which the workflow function must return, and the first awaited workflow to
-// complete re-enqueues the workflow. Requires Config.SuspendMode, a Transact Enterprise feature.
+// WithWaitSuspend lets WaitFirst and WaitFirstByID park the calling workflow in the system
+// database while it waits. If the workflow parks, the call returns an error matching
+// ErrWorkflowSuspended, which the workflow function must return. The first awaited workflow
+// to complete re-enqueues the caller.
 //
-// A call with its own cancellation signal or deadline waits in memory.
-// It is refused by WaitAll and WaitAllByID, on a Client, outside a workflow, on a sharded system
-// database, and on CockroachDB.
+// Once the workflow is parked, WithWaitSuspend ignores context cancellation and deadlines
+// on the context passed to the wait. The workflow's own deadline still applies.
+// Use CancelWorkflow to cancel a parked workflow.
+//
+// WithWaitSuspend requires Config.SuspendMode, a Transact Enterprise feature.
+// It is refused by WaitAll and WaitAllByID, on a standalone Client, outside a workflow,
+// on a sharded system database, and on CockroachDB.
 func WithWaitSuspend() WaitOption {
 	return func(o *waitOptions) {
 		o.suspend = true
@@ -234,10 +238,9 @@ func (c *dbosContext) reachesWorkflowsOf(host *dbosContext) bool {
 	}
 }
 
-// A parked workflow cannot observe cancellation of a context derived by the caller.
-// Keep that wait in memory. A replay must also skip parking when the winner is already recorded.
+// Skip parking if the call is already cancelled or replay can use a recorded outcome.
 func (c *dbosContext) shouldParkOnFirst(wfState *workflowState, stepID int, stepName string) (bool, error) {
-	if c.Err() != nil || c.Done() != wfState.workflowCtx.Done() {
+	if c.Err() != nil {
 		return false, nil
 	}
 	recorded, err := sysdb.RetryWithResult(c, func() (*sysdb.RecordedResult, error) {
@@ -409,9 +412,10 @@ func isNilHandle(handle any) bool {
 // WaitFirst only observes: it reads no result, so a workflow that failed is returned like any other
 // and its error comes from the handle's GetResult, and the other workflows keep running.
 //
-// It polls until ctx is cancelled or its deadline passes, and then returns an error matching
-// context.Canceled or context.DeadlineExceeded. Configure it with WithWaitPollingInterval and
-// WithWaitSuspend.
+// While polling, cancellation or a deadline on ctx returns an error matching context.Canceled
+// or context.DeadlineExceeded. Use WithWaitPollingInterval to change the polling interval.
+// WithWaitSuspend allows the workflow to park even when ctx has its own cancellation signal
+// or deadline. Neither wakes a parked workflow.
 //
 // Within a workflow, WaitFirst is a durable step named DBOS.waitFirst, which records the ID of the
 // workflow it returns: a replay returns the same one without waiting. It cannot be called from a step.
