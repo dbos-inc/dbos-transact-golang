@@ -225,16 +225,30 @@ func (c *dbosContext) reachesWorkflowsOf(host *dbosContext) bool {
 	if c.conductorClient != nil {
 		return c.config.AppName == host.config.AppName
 	}
-	if c.config.DatabaseSchema != host.config.DatabaseSchema {
+	return c.sameWaitTarget(host)
+}
+
+// Derived contexts, including bound clients, share their original configuration.
+// An application name alone cannot identify a Conductor connection.
+func (c *dbosContext) sameWaitTarget(other *dbosContext) bool {
+	if c.config == other.config {
+		return true
+	}
+	if c.conductorClient != nil || other.conductorClient != nil {
+		return false
+	}
+	if c.config.DatabaseSchema != other.config.DatabaseSchema {
 		return false
 	}
 	switch {
-	case c.config.SystemDBPool != nil:
-		return c.config.SystemDBPool == host.config.SystemDBPool
-	case c.config.SQLiteSystemDB != nil:
-		return c.config.SQLiteSystemDB == host.config.SQLiteSystemDB
+	case c.config.SystemDBPool != nil || other.config.SystemDBPool != nil:
+		return c.config.SystemDBPool == other.config.SystemDBPool
+	case c.config.SQLiteSystemDB != nil || other.config.SQLiteSystemDB != nil:
+		return c.config.SQLiteSystemDB == other.config.SQLiteSystemDB
 	default:
-		return c.config.DatabaseURL == host.config.DatabaseURL
+		// Compare URLs as configured. Identical URLs can still refer to separate
+		// databases, as with independent SQLite :memory: connections.
+		return c.config.DatabaseURL == other.config.DatabaseURL
 	}
 }
 
@@ -379,11 +393,17 @@ func bindWaitHandles[R any](ctx Client, operation string, handles []WorkflowHand
 	workflowIDs := make([]string, len(handles))
 	keys := make(map[string]string, len(handles))
 	sharded := false
+	target, _ := ctx.(*dbosContext)
 	for i, handle := range handles {
 		if isNilHandle(handle) {
 			return nil, nil, models.NewInvalidOptionError(fmt.Sprintf("%s was given a nil handle at index %d", operation, i))
 		}
-		id, key := handle.GetWorkflowID(), handleShardKey(handle)
+		source, key := handleSource(handle)
+		if target != nil && source != nil && !target.sameWaitTarget(source) {
+			return nil, nil, models.NewInvalidOptionError(fmt.Sprintf(
+				"%s: handle at index %d belongs to a different system database or Conductor client. Pass the context or client that created the handle", operation, i))
+		}
+		id := handle.GetWorkflowID()
 		if other, ok := keys[id]; ok && other != key {
 			return nil, nil, models.NewInvalidOptionError(fmt.Sprintf("%s was given workflow %s under two shard keys, %q and %q: wait for each in its own call", operation, id, other, key))
 		}
@@ -421,6 +441,8 @@ func isNilHandle(handle any) bool {
 // workflow it returns: a replay returns the same one without waiting. It cannot be called from a step.
 //
 // No handles, a nil handle, two handles to one workflow, and the calling workflow's own handle are errors.
+// All handles must use the same system database and schema or the same Conductor client as ctx.
+// For handles from a bound client, pass that client as ctx.
 //
 // Example:
 //
@@ -467,6 +489,8 @@ func WaitFirst[R any](ctx Client, handles []WorkflowHandle[R], opts ...WaitOptio
 // without waiting. It cannot be called from a step. With no handles it returns at once and records nothing.
 //
 // Several handles to one workflow count once. A nil handle and the calling workflow's own handle are errors.
+// All handles must use the same system database and schema or the same Conductor client as ctx.
+// For handles from a bound client, pass that client as ctx.
 //
 // Example:
 //

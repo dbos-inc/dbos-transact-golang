@@ -316,6 +316,12 @@ func TestWaitWorkflowValidation(t *testing.T) {
 		refused(WaitAll(dbosCtx, handles), "nil handle at index 1")
 	}
 
+	t.Run("DistinctSchemas", func(t *testing.T) {
+		other := &dbosContext{config: &Config{DatabaseURL: dbosCtx.(*dbosContext).config.DatabaseURL, DatabaseSchema: "other"}}
+		_, _, err := bindWaitHandles(dbosCtx, "WaitAll", handlesTo(other, "a"))
+		refused(err, "different system database")
+	})
+
 	keyed := func(id, key string) WorkflowHandle[string] {
 		return newWorkflowPollingHandle[string](dbosCtx, id, key)
 	}
@@ -562,11 +568,61 @@ func TestWaitWorkflowClient(t *testing.T) {
 		winner, err := WaitFirst(client, []WorkflowHandle[string]{handle})
 		require.NoError(t, err)
 		assert.Same(t, handle, winner)
+		require.NoError(t, WaitAll(serverCtx, []WorkflowHandle[string]{handle}), "same system database")
 		require.NoError(t, WaitAllByID(client, []string{done, failed}))
 		_, err = WaitFirstByID(client, []string{done}, WithWaitSuspend())
 		assert.ErrorIs(t, err, ErrInvalidOption)
 		assert.ErrorContains(t, err, "a Client cannot suspend")
 		assert.ErrorIs(t, WaitAllByID(client, []string{done}, WithWaitSuspend()), ErrInvalidOption)
+	})
+
+	t.Run("RemoteHandleRequiresTheRemoteDatabase", func(t *testing.T) {
+		body = func(ctx Context) (string, error) {
+			remote := BindWorkflowContext(elsewhere, ctx)
+			// The same ID is already complete on the host. A wait there would silently
+			// report success for the wrong workflow.
+			h, err := Enqueue[string](remote, "queue", "RemoteWorkflow", "input", WithEnqueueWorkflowID(done))
+			if err != nil {
+				return "", err
+			}
+			handles := []WorkflowHandle[string]{h}
+			_, first := WaitFirst(ctx, handles)
+			all := WaitAll(ctx, handles)
+			if !errors.Is(first, ErrInvalidOption) || !errors.Is(all, ErrInvalidOption) {
+				return "", fmt.Errorf("expected both waits to reject the remote handle, got %v and %v", first, all)
+			}
+			if err := CancelWorkflow(remote, done); err != nil {
+				return "", err
+			}
+			winner, err := WaitFirst(remote, handles)
+			if err != nil {
+				return "", err
+			}
+			return winner.GetWorkflowID(), WaitAll(remote, handles)
+		}
+		result, steps, _ := run(t)
+		assert.Equal(t, done, result)
+		assert.Equal(t, []string{"DBOSClient.enqueue", "DBOSClient.cancelWorkflow", "DBOSClient.waitFirst", "DBOSClient.waitAll"}, stepNames(steps))
+	})
+
+	t.Run("ForeignHandlesFailBeforePolling", func(t *testing.T) {
+		remote := elsewhere.(Context)
+		local := shortly(t, client.(Context))
+		conductor := newFakeConductorClient(t, &conductorStandIn{})
+		for _, h := range []WorkflowHandle[string]{
+			newWorkflowHandle[string](remote, "missing", "", nil),
+			newWorkflowPollingHandle[string](remote, "missing", ""),
+			typedHandle[string](&waitMock{}, newWorkflowPollingHandle[any](remote, "missing", "")),
+			newWorkflowPollingHandle[string](conductor.(Context), "missing", ""),
+		} {
+			before := pool.count()
+			handles := append(handlesTo(local, done), h)
+			_, err := WaitFirst(local, handles)
+			require.ErrorIs(t, err, ErrInvalidOption)
+			assert.ErrorContains(t, err, "index 1")
+			assert.ErrorIs(t, WaitAll(local, handles), ErrInvalidOption)
+			assert.Equal(t, before, pool.count())
+		}
 	})
 
 	t.Run("BoundEachCallIsOneStepOfTheWorkflow", func(t *testing.T) {
@@ -879,6 +935,17 @@ func TestWaitWorkflowConductor(t *testing.T) {
 		}
 		return requests
 	}
+
+	t.Run("DifferentConductorClientsAreRefusedEvenForTheSameApp", func(t *testing.T) {
+		other := newFakeConductorClient(t, &conductorStandIn{})
+		set(map[string]WorkflowStatusType{"a": WorkflowStatusSuccess})
+		before := fake.callCount()
+		handles := handlesTo(other.(Context), "a")
+		_, err := WaitFirst(client, handles)
+		assert.ErrorIs(t, err, ErrInvalidOption)
+		assert.ErrorIs(t, WaitAll(client, handles), ErrInvalidOption)
+		assert.Equal(t, before, fake.callCount())
+	})
 
 	t.Run("ItListsTheCompletedWithoutPayloads", func(t *testing.T) {
 		set(map[string]WorkflowStatusType{"a": WorkflowStatusPending, "b": WorkflowStatusCancelled, "c": "A_LATER_STATUS"})

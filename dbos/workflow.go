@@ -89,19 +89,24 @@ type baseWorkflowHandle struct {
 	dbosContext Context // The handle's context, with the workflow's shard key bound
 }
 
-// keyedHandle is a handle that knows its workflow's shard key.
-type keyedHandle interface {
-	handleShardKey() string
+func (h *baseWorkflowHandle) handleSource() (*dbosContext, string) {
+	c, _ := h.dbosContext.(*dbosContext)
+	return c, h.shardKey
 }
 
-func (h *baseWorkflowHandle) handleShardKey() string { return h.shardKey }
+// handleSource returns the context and shard key carried by SDK handles.
+// User implementations of WorkflowHandle need not expose either.
+func handleSource(handle any) (*dbosContext, string) {
+	if h, ok := handle.(interface{ handleSource() (*dbosContext, string) }); ok {
+		return h.handleSource()
+	}
+	return nil, ""
+}
 
 // handleShardKey is the shard key a handle carries, or "" for one that carries none.
 func handleShardKey(handle any) string {
-	if keyed, ok := handle.(keyedHandle); ok {
-		return keyed.handleShardKey()
-	}
-	return ""
+	_, key := handleSource(handle)
+	return key
 }
 
 // bindShardKey returns ctx with workflowID bound to key, for a handle or an operation
@@ -744,7 +749,9 @@ func (h *workflowHandleProxy[R]) GetWorkflowID() string {
 	return h.wrappedHandle.GetWorkflowID()
 }
 
-func (h *workflowHandleProxy[R]) handleShardKey() string { return handleShardKey(h.wrappedHandle) }
+func (h *workflowHandleProxy[R]) handleSource() (*dbosContext, string) {
+	return handleSource(h.wrappedHandle)
+}
 
 // typedHandle adapts an untyped handle returned by a Client interface method
 // into a WorkflowHandle[R]. Real DBOS contexts get a typed polling handle that
