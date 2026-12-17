@@ -89,19 +89,24 @@ type baseWorkflowHandle struct {
 	dbosContext Context // The handle's context, with the workflow's shard key bound
 }
 
-// keyedHandle is a handle that knows its workflow's shard key.
-type keyedHandle interface {
-	handleShardKey() string
+func (h *baseWorkflowHandle) handleSource() (*dbosContext, string) {
+	c, _ := h.dbosContext.(*dbosContext)
+	return c, h.shardKey
 }
 
-func (h *baseWorkflowHandle) handleShardKey() string { return h.shardKey }
+// handleSource returns the context and shard key carried by SDK handles.
+// User implementations of WorkflowHandle need not expose either.
+func handleSource(handle any) (*dbosContext, string) {
+	if h, ok := handle.(interface{ handleSource() (*dbosContext, string) }); ok {
+		return h.handleSource()
+	}
+	return nil, ""
+}
 
 // handleShardKey is the shard key a handle carries, or "" for one that carries none.
 func handleShardKey(handle any) string {
-	if keyed, ok := handle.(keyedHandle); ok {
-		return keyed.handleShardKey()
-	}
-	return ""
+	_, key := handleSource(handle)
+	return key
 }
 
 // bindShardKey returns ctx with workflowID bound to key, for a handle or an operation
@@ -170,21 +175,26 @@ func (c *dbosContext) refuseResultSuspend() error {
 	if c.config.isClient {
 		return models.NewInvalidOptionError("A Client handle cannot suspend")
 	}
+	return c.refuseAwaitSuspend("GetResult", "DBOS.getResult")
+}
+
+// refuseAwaitSuspend is why operation, recorded as stepName, cannot park the calling workflow on others, or nil.
+func (c *dbosContext) refuseAwaitSuspend(operation, stepName string) error {
 	wfState, ok := c.Value(workflowStateKey).(*workflowState)
 	if !ok || wfState == nil {
-		return models.NewInvalidOptionError("GetResult with suspend must be called from within a workflow")
+		return models.NewInvalidOptionError(operation + " with suspend must be called from within a workflow")
 	}
 	if wfState.isWithinStep {
-		return models.NewStepExecutionError(wfState.workflowID, "DBOS.getResult", fmt.Errorf("cannot call GetResult within a step"))
+		return models.NewStepExecutionError(wfState.workflowID, stepName, fmt.Errorf("cannot call %s within a step", operation))
 	}
 	if c.suspend == nil {
-		return suspendModeOffError("GetResult")
+		return suspendModeOffError(operation)
 	}
 	if c.systemDB.Sharded() {
-		return models.NewInvalidOptionError("GetResult with suspend is not supported on a sharded system database")
+		return models.NewInvalidOptionError(operation + " with suspend is not supported on a sharded system database")
 	}
 	if c.systemDB.Dialect().Name() == DialectCockroach {
-		return models.NewInvalidOptionError("GetResult with suspend is not supported on CockroachDB")
+		return models.NewInvalidOptionError(operation + " with suspend is not supported on CockroachDB")
 	}
 	return nil
 }
@@ -201,11 +211,16 @@ func (c *dbosContext) recordResultDeadline(timeout time.Duration) (time.Time, er
 
 // parkOnResult parks the calling workflow on awaitedID's result, or returns the time left to its deadline, if any.
 func (c *dbosContext) parkOnResult(awaitedID string, deadline time.Time) (time.Duration, error) {
+	return c.parkOnResults([]string{awaitedID}, deadline)
+}
+
+// parkOnResults is parkOnResult for the first of several workflows to complete.
+func (c *dbosContext) parkOnResults(awaitedIDs []string, deadline time.Time) (time.Duration, error) {
 	wfState := c.Value(workflowStateKey).(*workflowState)
 	parked, remaining, err := c.suspend.ParkResult(c, SuspendResultInput{
 		WorkflowID:  wfState.workflowID,
 		OwnerXID:    wfState.ownerXID,
-		AwaitedIDs:  []string{awaitedID},
+		AwaitedIDs:  awaitedIDs,
 		WakeAt:      deadline,
 		MinDuration: minSuspendDuration,
 	})
@@ -213,7 +228,7 @@ func (c *dbosContext) parkOnResult(awaitedID string, deadline time.Time) (time.D
 		return 0, err
 	}
 	if parked {
-		return 0, models.NewWorkflowSuspendedError(wfState.workflowID, nil, awaitedID)
+		return 0, models.NewWorkflowSuspendedError(wfState.workflowID, nil, awaitedIDs...)
 	}
 	return remaining, nil
 }
@@ -732,6 +747,10 @@ func (h *workflowHandleProxy[R]) GetStatus() (WorkflowStatus, error) {
 
 func (h *workflowHandleProxy[R]) GetWorkflowID() string {
 	return h.wrappedHandle.GetWorkflowID()
+}
+
+func (h *workflowHandleProxy[R]) handleSource() (*dbosContext, string) {
+	return handleSource(h.wrappedHandle)
 }
 
 // typedHandle adapts an untyped handle returned by a Client interface method

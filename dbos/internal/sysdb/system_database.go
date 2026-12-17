@@ -64,6 +64,8 @@ type SystemDatabase interface {
 	SetWorkflowAttributes(ctx context.Context, input SetWorkflowAttributesDBInput) error
 	AwaitWorkflowResult(ctx context.Context, workflowID string, pollInterval time.Duration, failIfMissing bool) (*AwaitWorkflowResultOutput, error)
 	CheckWorkflowResult(ctx context.Context, workflowID string) (out *AwaitWorkflowResultOutput, complete bool, err error) // AwaitWorkflowResult's read, once
+	CheckFirstWorkflowID(ctx context.Context, input CheckCompletedDBInput) (workflowID string, found bool, err error)      // Any one of the workflows that is complete, read once
+	CheckCompletedWorkflowIDs(ctx context.Context, input CheckCompletedDBInput) ([]string, error)                          // Those of the workflows that are complete, read once
 	CancelWorkflows(ctx context.Context, input CancelWorkflowsDBInput) ([]string, error)
 	DeleteWorkflows(ctx context.Context, input DeleteWorkflowsDBInput) error
 	ResumeWorkflows(ctx context.Context, input ResumeWorkflowsDBInput) ([]string, error)
@@ -4097,9 +4099,9 @@ type AwaitWorkflowResultOutput struct {
 	ErrStr        *string
 }
 
-// contextInterruptionError restates a context interruption as a DBOS *Error that
+// ContextInterruptionError restates a context interruption as a DBOS *Error that
 // carries a cause (ctx.Err() and context.Cause(ctx) in the message if it exists).
-func contextInterruptionError(ctx context.Context, workflowID, message string) error {
+func ContextInterruptionError(ctx context.Context, workflowID, message string) error {
 	ctxErr := ctx.Err()
 	if ctxErr == nil {
 		return nil
@@ -4134,7 +4136,7 @@ func (s *SysDB) AwaitWorkflowResult(ctx context.Context, workflowID string, poll
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, contextInterruptionError(ctx, workflowID, "timed out awaiting workflow result")
+			return nil, ContextInterruptionError(ctx, workflowID, "timed out awaiting workflow result")
 		default:
 		}
 
@@ -4153,7 +4155,7 @@ func (s *SysDB) AwaitWorkflowResult(ctx context.Context, workflowID string, poll
 				continue
 			}
 			if ctx.Err() != nil {
-				return nil, contextInterruptionError(ctx, workflowID, "timed out awaiting workflow result")
+				return nil, ContextInterruptionError(ctx, workflowID, "timed out awaiting workflow result")
 			}
 			return nil, fmt.Errorf("failed to query workflow status: %w", err)
 		}
@@ -4219,6 +4221,90 @@ func (s *SysDB) CheckWorkflowResult(ctx context.Context, workflowID string) (*Aw
 	default:
 		return nil, false, nil
 	}
+}
+
+// CompletedStatuses are the statuses of a workflow that is complete. A status not listed, one this
+// version does not know included, is of a workflow that is not.
+var CompletedStatuses = []models.WorkflowStatusType{
+	models.WorkflowStatusSuccess,
+	models.WorkflowStatusError,
+	models.WorkflowStatusCancelled,
+	models.WorkflowStatusMaxRecoveryAttemptsExceeded,
+}
+
+type CheckCompletedDBInput struct {
+	WorkflowIDs []string
+	ShardKey    string // The key every workflow lives under; required on a sharded system database, an error otherwise
+}
+
+// CheckFirstWorkflowID returns any one of the workflows that is complete, if one is. A missing workflow is not.
+func (s *SysDB) CheckFirstWorkflowID(ctx context.Context, input CheckCompletedDBInput) (string, bool, error) {
+	if len(input.WorkflowIDs) == 0 {
+		return "", false, nil
+	}
+	query, args, err := s.completedWorkflowsQuery(input)
+	if err != nil {
+		return "", false, err
+	}
+	var workflowID string
+	if err := s.pool.QueryRow(ctx, query+" LIMIT 1", args...).Scan(&workflowID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("failed to query the first completed workflow: %w", err)
+	}
+	return workflowID, true, nil
+}
+
+// CheckCompletedWorkflowIDs returns those of the workflows that are complete. A missing workflow is not.
+func (s *SysDB) CheckCompletedWorkflowIDs(ctx context.Context, input CheckCompletedDBInput) ([]string, error) {
+	if len(input.WorkflowIDs) == 0 {
+		return nil, nil
+	}
+	query, args, err := s.completedWorkflowsQuery(input)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query completed workflows: %w", err)
+	}
+	defer rows.Close()
+	var completed []string
+	for rows.Next() {
+		var workflowID string
+		if err := rows.Scan(&workflowID); err != nil {
+			return nil, fmt.Errorf("failed to scan a completed workflow: %w", err)
+		}
+		completed = append(completed, workflowID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("error iterating completed workflows: %w", err)
+	}
+	return completed, nil
+}
+
+// completedWorkflowsQuery selects the IDs of the workflows that are complete, under one shard key so a router can route it.
+func (s *SysDB) completedWorkflowsQuery(input CheckCompletedDBInput) (string, []any, error) {
+	if s.sharded && input.ShardKey == "" {
+		return "", nil, errNoShardKeyFor(input.WorkflowIDs[0])
+	}
+	if !s.sharded && input.ShardKey != "" {
+		return "", nil, errShardKeyUnsharded
+	}
+	ids, err := encodeArrayParam(s.dialect, input.WorkflowIDs)
+	if err != nil {
+		return "", nil, err
+	}
+	statuses, err := encodeArrayParam(s.dialect, toStrings(CompletedStatuses))
+	if err != nil {
+		return "", nil, err
+	}
+	args := []any{ids, statuses}
+	query := s.RenderSQL(`SELECT workflow_uuid FROM %sworkflow_status
+		WHERE `+dialectAnyClause(s.dialect, "workflow_uuid", 1)+` AND `+dialectAnyClause(s.dialect, "status", 2)+andKey(input.ShardKey, &args),
+		s.dialect.SchemaPrefix(s.schema))
+	return query, args, nil
 }
 
 // checkOwner fails with a conflicting-ID error unless ownerXID still owns the workflow.
@@ -8931,7 +9017,7 @@ func Retry(ctx context.Context, fn func() error, options ...RetryOption) error {
 			config.logger.Debug("Retry operation cancelled", "error", ctx.Err(), "cause", context.Cause(ctx))
 		}
 		// Coded error rather than a bare ctx.Err(), so we can store the cause and restore it after a DB roundtrip
-		return contextInterruptionError(ctx, "", "retried operation interrupted")
+		return ContextInterruptionError(ctx, "", "retried operation interrupted")
 	}
 
 	return RetryLoop(ctx, sched, fn, decide, onRetry, onCancel)

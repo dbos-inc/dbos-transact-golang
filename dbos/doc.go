@@ -124,7 +124,8 @@
 //	Workflow ID reused with a different function,        ErrUnexpectedWorkflow
 //	class name, config name or durable object
 //	Workflow ID already exists, under the reject policy  ErrWorkflowIDInUse
-//	Step ID recorded twice with different results        ErrStepNondeterminism
+//	Step ID recorded twice with different results,       ErrStepNondeterminism
+//	or WaitFirst replayed without its recorded winner
 //	Step exhausted its retries                           ErrMaxStepRetriesExceeded
 //	Workflow not found                                   ErrNonExistentWorkflow
 //	Queue not found                                      ErrQueueNotFound

@@ -42,11 +42,11 @@ var (
 	// ErrInvalidOption matches errors from invalid or inconsistent options passed to a DBOS API.
 	ErrInvalidOption = &Error{Code: ErrorCodeInvalidOption}
 	ErrWorkflowPanic = &Error{Code: ErrorCodeWorkflowPanic}
-	// ErrStepNondeterminism matches errors from an execution recording a step ID it had already recorded differently.
+	// ErrStepNondeterminism matches errors from an execution recording a step ID it had already recorded differently, or replaying a WaitFirst that no longer waits for its recorded winner.
 	ErrStepNondeterminism = &Error{Code: ErrorCodeStepNondeterminism}
 	// ErrWorkflowIDInUse matches errors from starting a workflow under WorkflowIDReusePolicyReject with an ID that already exists.
 	ErrWorkflowIDInUse = &Error{Code: ErrorCodeWorkflowIDInUse}
-	// ErrWorkflowSuspended matches the error a suspending Recv or Sleep returns once the workflow is parked. The workflow function must return it.
+	// ErrWorkflowSuspended matches the error a suspending Recv, Sleep, GetResult or WaitFirst returns once the workflow is parked. The workflow function must return it.
 	ErrWorkflowSuspended = &Error{Code: ErrorCodeWorkflowSuspended}
 	// ErrExternalStoreNotConfigured matches errors from external objects used with no store configured, or naming a store that is not.
 	ErrExternalStoreNotConfigured = &Error{Code: ErrorCodeExternalStoreNotConfigured}

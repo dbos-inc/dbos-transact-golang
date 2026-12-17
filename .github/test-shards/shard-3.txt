@@ -67,6 +67,8 @@ TestTheSDKsGobRegistrations
 TestTimeHostileSerializer
 TestVersionlessDequeueRequiresLatestVersion
 TestWorkerConcurrency
+TestWaitWorkflowClient
+TestWaitWorkflowConductor
 TestWorkflowAtVersion
 TestWorkflowCancel
 TestWorkflowIDReusePolicy

@@ -341,6 +341,11 @@ func TestConductorClientEveryMethod(t *testing.T) {
 		}},
 		"DeleteWorkflow":  {sends, func(c Client) error { return c.DeleteWorkflow(c, "wf") }},
 		"DeleteWorkflows": {sends, func(c Client) error { return c.DeleteWorkflows(c, []string{"wf"}) }},
+		"WaitFirstByID": {sends, func(c Client) error {
+			_, err := c.WaitFirstByID(c, []string{"wf"})
+			return err
+		}},
+		"WaitAllByID": {sends, func(c Client) error { return c.WaitAllByID(c, []string{"wf"}) }},
 		"BindShardKeys": {local, func(c Client) error {
 			c.BindShardKeys(c, map[string]string{"wf": "key"})
 			return nil
@@ -994,6 +999,8 @@ func conductorClientFromWorkflow(t *testing.T, serializer Serializer[any]) {
 		"cancelWorkflows": func(r Client) error { return CancelWorkflows(r, []string{"remote"}) },
 		"deleteWorkflow":  func(r Client) error { return DeleteWorkflow(r, "remote") },
 		"deleteWorkflows": func(r Client) error { return DeleteWorkflows(r, []string{"remote"}) },
+		"waitFirst":       func(r Client) error { _, err := WaitFirstByID(r, []string{"remote"}); return err },
+		"waitAll":         func(r Client) error { return WaitAllByID(r, []string{"remote"}) },
 		"resumeWorkflow":  func(r Client) error { _, err := ResumeWorkflow[string](r, "remote"); return err },
 		"resumeWorkflows": func(r Client) error { _, err := ResumeWorkflows[string](r, []string{"remote"}); return err },
 		"rewindWorkflow":  func(r Client) error { _, err := RewindWorkflow[string](r, "remote"); return err },

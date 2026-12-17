@@ -16,7 +16,7 @@ import (
 // unchanged outside a workflow body or when client was not created with NewClient.
 // A client rebuilt with dbos.From is a plain client again.
 // ReadStreamAsync is not recorded; BackfillSchedule, TriggerSchedule, WithEnqueueTransaction,
-// WithSendTransaction, and WithHandleSuspend are refused.
+// WithSendTransaction, WithHandleSuspend, and WithWaitSuspend are refused.
 //
 //	remote := dbos.BindWorkflowContext(client, ctx)
 //	handle, err := dbos.Enqueue[string](remote, "queue", "RemoteWorkflow", input)

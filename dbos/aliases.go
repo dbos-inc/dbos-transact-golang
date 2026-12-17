@@ -118,9 +118,9 @@ const (
 	ErrorCodeScheduleNotFound           = models.ErrorCodeScheduleNotFound           // Referenced schedule does not exist
 	ErrorCodeInvalidOption              = models.ErrorCodeInvalidOption              // Invalid or inconsistent options passed to a DBOS API
 	ErrorCodeWorkflowPanic              = models.ErrorCodeWorkflowPanic              // Workflow function panicked; the panic was recovered and recorded as the workflow's error
-	ErrorCodeStepNondeterminism         = models.ErrorCodeStepNondeterminism         // The execution recorded a step ID it had already recorded differently (non-deterministic workflow)
+	ErrorCodeStepNondeterminism         = models.ErrorCodeStepNondeterminism         // The execution recorded a step ID it had already recorded differently, or replayed a WaitFirst without its recorded winner (non-deterministic workflow)
 	ErrorCodeWorkflowIDInUse            = models.ErrorCodeWorkflowIDInUse            // Workflow ID already exists and the reuse policy rejects it
-	ErrorCodeWorkflowSuspended          = models.ErrorCodeWorkflowSuspended          // A suspending Recv or Sleep parked the workflow in the database; the workflow function must return this error
+	ErrorCodeWorkflowSuspended          = models.ErrorCodeWorkflowSuspended          // A suspending Recv, Sleep, GetResult or WaitFirst parked the workflow in the database; the workflow function must return this error
 	ErrorCodeExternalStoreNotConfigured = models.ErrorCodeExternalStoreNotConfigured // No external store is configured, or a ref or option names a store that is not
 	ErrorCodeExternalObjectMissing      = models.ErrorCodeExternalObjectMissing      // An external object's ref is valid but its object no longer exists
 	ErrorCodeExternalObjectIntegrity    = models.ErrorCodeExternalObjectIntegrity    // An external object's stored bytes do not match its ref
