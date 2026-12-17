@@ -318,6 +318,17 @@ func NewStepNondeterminismError(workflowID string, stepID int) *Error {
 	}
 }
 
+// NewWaitFirstNondeterminismError reports a step that recorded a winner the replayed call does not wait for.
+func NewWaitFirstNondeterminismError(workflowID string, stepID int, stepName, winnerID string) *Error {
+	return &Error{
+		Message:    fmt.Sprintf("Step %d of workflow %s, %s, recorded that workflow %s completed first, but the call does not wait for it. Check that your workflow is deterministic.", stepID, workflowID, stepName, winnerID),
+		Code:       ErrorCodeStepNondeterminism,
+		WorkflowID: workflowID,
+		StepID:     stepID,
+		StepName:   stepName,
+	}
+}
+
 func NewAwaitedWorkflowCancelledError(workflowID string) *Error {
 	return &Error{
 		Message:    fmt.Sprintf("Awaited workflow %s was cancelled", workflowID),
