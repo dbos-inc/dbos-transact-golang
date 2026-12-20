@@ -15,10 +15,16 @@ import (
 	"github.com/spf13/viper"
 )
 
-// maskPassword replaces the password in a database URL with asterisks
+// maskPassword replaces the password in a database URL with asterisks.
+// Keep in sync with MaskPassword in dbos/internal/sysdb/system_database.go.
 func maskPassword(dbURL string) (string, error) {
 	parsedURL, err := url.Parse(dbURL)
-	if err == nil && parsedURL.Scheme != "" {
+	// Restrict the net/url fast path to non-opaque URLs (plus sqlite: opaque file
+	// paths) so scheme-less credentials like "user:pass@host/db" — which net/url
+	// parses as Scheme="user", Opaque="pass@host/db", User=nil — fall through to
+	// maskPasswordInRawURI instead of returning unmasked.
+	if err == nil && parsedURL.Scheme != "" &&
+		(parsedURL.Opaque == "" || strings.EqualFold(parsedURL.Scheme, "sqlite") || strings.EqualFold(parsedURL.Scheme, "sqlite3")) {
 		parsedURL.RawQuery = maskPasswordInQuery(parsedURL.RawQuery)
 
 		// Check if there is user info with a password
@@ -41,8 +47,178 @@ func maskPassword(dbURL string) (string, error) {
 		return parsedURL.String(), nil
 	}
 
-	// If URL parsing failed or no scheme, try key-value format (libpq connection string)
+	// If URL parsing failed (e.g., PostgreSQL multi-host URIs such as
+	// postgres://user:pass@host1:5432,host2/db or unescaped characters in the
+	// password), still mask URI userinfo and query password parameters before
+	// falling back to key-value format (libpq connection string).
+	if masked, ok := maskPasswordInRawURI(dbURL); ok {
+		return masked, nil
+	}
 	return maskPasswordInKeyValueFormat(dbURL), nil
+}
+
+// isValidURIScheme checks RFC 3986 scheme syntax: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+func isValidURIScheme(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z':
+		case i > 0 && ('0' <= c && c <= '9' || c == '+' || c == '-' || c == '.'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// looksLikeHostList reports whether s looks like a comma-separated list of
+// host[:numeric-port] or [ipv6][:numeric-port] entries (i.e., not user:password).
+func looksLikeHostList(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, entry := range strings.Split(s, ",") {
+		if entry == "" {
+			return false
+		}
+		if strings.HasPrefix(entry, "[") {
+			closeIdx := strings.IndexByte(entry, ']')
+			if closeIdx <= 1 {
+				return false
+			}
+			after := entry[closeIdx+1:]
+			if after == "" {
+				continue
+			}
+			if !strings.HasPrefix(after, ":") || len(after) == 1 || !isASCIIAllDigits(after[1:]) {
+				return false
+			}
+			continue
+		}
+		if colonIdx := strings.IndexByte(entry, ':'); colonIdx >= 0 {
+			if colonIdx == 0 || colonIdx == len(entry)-1 || !isASCIIAllDigits(entry[colonIdx+1:]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isASCIIAllDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// maskPasswordInRawURI masks credentials in URI-like strings that net/url.Parse
+// cannot parse (such as PostgreSQL multi-host URIs with mixed ports or passwords
+// containing unescaped #, ?, /, or %) as well as protocol-relative and
+// scheme-less user:pass@host strings.
+func maskPasswordInRawURI(raw string) (string, bool) {
+	trimmedLeft := strings.TrimLeft(raw, " \t\r\n")
+	leadingWS := raw[:len(raw)-len(trimmedLeft)]
+	trimmed := strings.TrimRight(trimmedLeft, " \t\r\n")
+	trailingWS := trimmedLeft[len(trimmed):]
+	if trimmed == "" {
+		return "", false
+	}
+
+	var prefix, rest string
+	if idx := strings.Index(trimmed, "://"); idx > 0 && isValidURIScheme(trimmed[:idx]) {
+		prefix = trimmed[:idx+3]
+		rest = trimmed[idx+3:]
+	} else if strings.HasPrefix(trimmed, "//") {
+		prefix = "//"
+		rest = trimmed[2:]
+	} else {
+		// Detect scheme-less user:password@host without misclassifying libpq key=value DSNs.
+		if strings.ContainsAny(trimmed, " \t\r\n") {
+			return "", false
+		}
+		atIdx := strings.LastIndexByte(trimmed, '@')
+		if atIdx <= 0 {
+			return "", false
+		}
+		authorityEnd := strings.IndexAny(trimmed, "/?#")
+		authority := trimmed
+		if authorityEnd >= 0 {
+			authority = trimmed[:authorityEnd]
+		}
+		colonIdx := strings.IndexByte(authority, ':')
+		if colonIdx < 0 || colonIdx > atIdx || strings.Contains(authority[:colonIdx], "=") {
+			return "", false
+		}
+		if authorityEnd >= 0 && atIdx > authorityEnd && looksLikeHostList(authority) {
+			return "", false
+		}
+		rest = trimmed
+	}
+
+	authorityEnd := strings.IndexAny(rest, "/?#")
+	authority := rest
+	if authorityEnd >= 0 {
+		authority = rest[:authorityEnd]
+	}
+
+	var maskedRest string
+	if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+		beforeFrag, frag, hasFrag := strings.Cut(rest, "#")
+		beforeQuery, rawQuery, hasQuery := strings.Cut(beforeFrag, "?")
+		auth, pathPart, hasPath := strings.Cut(beforeQuery, "/")
+		if authAt := strings.LastIndexByte(auth, '@'); authAt >= 0 {
+			userinfo := auth[:authAt]
+			if colonIdx := strings.IndexByte(userinfo, ':'); colonIdx >= 0 {
+				auth = userinfo[:colonIdx] + ":***" + auth[authAt:]
+			}
+		}
+		maskedRest = rebuildURIParts(auth, pathPart, hasPath, rawQuery, hasQuery, frag, hasFrag)
+	} else if colonIdx := strings.IndexByte(authority, ':'); colonIdx >= 0 && !looksLikeHostList(authority) {
+		// Password contained unescaped #, ?, or / so '@' landed after authorityEnd.
+		if atIdx := strings.LastIndexByte(rest, '@'); atIdx > colonIdx {
+			afterAt := rest[atIdx+1:]
+			beforeFrag, frag, hasFrag := strings.Cut(afterAt, "#")
+			beforeQuery, rawQuery, hasQuery := strings.Cut(beforeFrag, "?")
+			hostPart, pathPart, hasPath := strings.Cut(beforeQuery, "/")
+			auth := rest[:colonIdx] + ":***@" + hostPart
+			maskedRest = rebuildURIParts(auth, pathPart, hasPath, rawQuery, hasQuery, frag, hasFrag)
+		} else {
+			beforeFrag, frag, hasFrag := strings.Cut(rest, "#")
+			beforeQuery, rawQuery, hasQuery := strings.Cut(beforeFrag, "?")
+			auth, pathPart, hasPath := strings.Cut(beforeQuery, "/")
+			maskedRest = rebuildURIParts(auth, pathPart, hasPath, rawQuery, hasQuery, frag, hasFrag)
+		}
+	} else {
+		beforeFrag, frag, hasFrag := strings.Cut(rest, "#")
+		beforeQuery, rawQuery, hasQuery := strings.Cut(beforeFrag, "?")
+		auth, pathPart, hasPath := strings.Cut(beforeQuery, "/")
+		maskedRest = rebuildURIParts(auth, pathPart, hasPath, rawQuery, hasQuery, frag, hasFrag)
+	}
+
+	return leadingWS + prefix + maskedRest + trailingWS, true
+}
+
+func rebuildURIParts(auth, pathPart string, hasPath bool, rawQuery string, hasQuery bool, frag string, hasFrag bool) string {
+	var b strings.Builder
+	b.WriteString(auth)
+	if hasPath {
+		b.WriteByte('/')
+		b.WriteString(pathPart)
+	}
+	if hasQuery {
+		b.WriteByte('?')
+		b.WriteString(maskPasswordInQuery(rawQuery))
+	}
+	if hasFrag {
+		b.WriteByte('#')
+		b.WriteString(frag)
+	}
+	return b.String()
 }
 
 // maskPasswordInQuery masks the password and sslpassword URL query parameters,
@@ -59,6 +235,8 @@ func maskPasswordInQuery(rawQuery string) string {
 	return strings.Join(params, "&")
 }
 
+var kvPasswordRegex = regexp.MustCompile(`(?is)password\s*=\s*(?:'(?:[^'\\]|\\.)*'?|(?:[^\s\\]|\\.?)+)`)
+
 // maskPasswordInKeyValueFormat masks password in libpq-style key-value connection strings
 // Format: "user=foo password=bar database=db host=localhost"
 // Supports all spacing variations: password=value, password =value, password= value, password = value
@@ -67,8 +245,7 @@ func maskPasswordInKeyValueFormat(connStr string) string {
 	// Pattern matches: password (case insensitive), optional spaces, =, optional spaces, then the value:
 	// either single-quoted (may contain spaces) or unquoted up to the next space.
 	// A backslash escapes the following character in both forms, a newline included.
-	re := regexp.MustCompile(`(?is)password\s*=\s*(?:'(?:[^'\\]|\\.)*'?|(?:[^\s\\]|\\.?)+)`)
-	return re.ReplaceAllString(connStr, "password=***")
+	return kvPasswordRegex.ReplaceAllString(connStr, "password=***")
 }
 
 // getDBURL resolves the database URL from flag, config, or environment variable

@@ -176,7 +176,10 @@ func DetectDialect(rawURL string) (DialectName, error) {
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return "", fmt.Errorf("invalid database URL: %v", err)
+		// Do not wrap url.Parse's error directly: both *url.Error.URL and its
+		// inner parseHost error ("invalid port %q after host") can contain
+		// plaintext passwords when credentials include unescaped #, ?, or /.
+		return "", fmt.Errorf("invalid database URL: unable to parse connection string")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "sqlite", "sqlite3":
@@ -184,7 +187,8 @@ func DetectDialect(rawURL string) (DialectName, error) {
 	case "postgres", "postgresql":
 		return DialectPostgres, nil
 	case "":
-		return "", fmt.Errorf("database URL has no scheme: %q", rawURL)
+		masked, _ := MaskPassword(rawURL)
+		return "", fmt.Errorf("database URL has no scheme: %q", masked)
 	default:
 		return "", fmt.Errorf("unsupported database scheme %q (want sqlite: or postgres:)", u.Scheme)
 	}
