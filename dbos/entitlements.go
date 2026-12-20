@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -67,22 +68,59 @@ func defaultConductorURL() string {
 	return fmt.Sprintf("wss://%s/conductor/v1alpha1", domain)
 }
 
-func entitlementURL(conductorURL string) (string, error) {
+func parseEntitlementURL(conductorURL string) (*url.URL, error) {
 	parsed, err := url.Parse(conductorURL)
 	if err != nil {
-		return "", err
+		// Never return *url.Error or its inner parseHost error verbatim:
+		// both can embed plaintext credentials from conductorURL.
+		return nil, fmt.Errorf("unable to parse URL")
 	}
-	scheme := parsed.Scheme
+	scheme := strings.ToLower(parsed.Scheme)
 	switch scheme {
 	case "wss":
 		scheme = "https"
 	case "ws":
 		scheme = "http"
+	case "https", "http":
+	default:
+		return nil, fmt.Errorf("unsupported scheme (expected wss, https, ws, or http)")
+	}
+	hostname := parsed.Hostname()
+	if parsed.Opaque != "" || parsed.Host == "" || hostname == "" {
+		return nil, fmt.Errorf("URL has no host")
+	}
+	// Go's url.Parse only rejects colons in non-IP-literal hosts for http/https,
+	// not ws/wss. Reject them here so malformed credential URLs such as
+	// "wss://user:secret:1234#x@host" never leak into route or http.NewRequest errors.
+	if !strings.HasPrefix(parsed.Host, "[") && strings.Contains(hostname, ":") {
+		return nil, fmt.Errorf("unable to parse URL")
 	}
 	// Trim the API version from the hosted websocket URL
 	path := strings.TrimSuffix(strings.TrimRight(parsed.Path, "/"), "/v1alpha1")
-	route := url.URL{Scheme: scheme, Host: parsed.Host, Path: path + _ENTITLEMENTS_PATH}
+	route := &url.URL{Scheme: scheme, Host: parsed.Host, Path: path + _ENTITLEMENTS_PATH}
+	if _, err := url.Parse(route.String()); err != nil {
+		return nil, fmt.Errorf("unable to parse URL")
+	}
+	return route, nil
+}
+
+func entitlementURL(conductorURL string) (string, error) {
+	route, err := parseEntitlementURL(conductorURL)
+	if err != nil {
+		return "", err
+	}
 	return route.String(), nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
 }
 
 func parseEntitlements(body []byte) (map[string]bool, error) {
@@ -142,13 +180,19 @@ func requireEnterprise(features []enterpriseFeature, enterpriseKey, conductorKey
 	if key == "" && (conductorURL == "" || target == _HOSTED_CONDUCTOR_URL) {
 		return models.NewInitializationError(fmt.Sprintf("%s requires a DBOS key. %s", names, _KEY_HINT))
 	}
-	route, err := entitlementURL(target)
+	routeURL, err := parseEntitlementURL(target)
 	if err != nil {
 		return models.NewInitializationError(fmt.Sprintf("%s requires an entitled DBOS key, but the Conductor URL is invalid: %v", names, err))
 	}
+	route := routeURL.String()
+	if key != "" && routeURL.Scheme != "https" && !isLoopbackHost(routeURL.Hostname()) {
+		return models.NewInitializationError(fmt.Sprintf(
+			"%s requires TLS (wss:// or https://) when sending a DBOS key to a non-loopback Conductor URL (%s).",
+			names, route))
+	}
 	req, err := http.NewRequest(http.MethodGet, route, nil)
 	if err != nil {
-		return models.NewInitializationError(fmt.Sprintf("%s requires an entitled DBOS key, but the Conductor URL is invalid: %v", names, err))
+		return models.NewInitializationError(fmt.Sprintf("%s requires an entitled DBOS key, but the Conductor URL is invalid: unable to construct request", names))
 	}
 	req.Header.Set("User-Agent", "dbos-transact-golang/"+getDBOSVersion())
 	req.Header.Set("Accept", "application/json")

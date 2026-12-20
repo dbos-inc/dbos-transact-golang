@@ -120,11 +120,33 @@ func TestEntitlementURL(t *testing.T) {
 		"ws://user:secret@[::1]:8090":                                     "http://[::1]:8090/v2/entitlements",
 		// A self-hosted Conductor serves its routes from the root.
 		"ws://localhost:8090":            "http://localhost:8090/v2/entitlements",
+		"WSS://conductor.example.com/":   "https://conductor.example.com/v2/entitlements",
 		"https://conductor.example.com/": "https://conductor.example.com/v2/entitlements",
 	} {
 		got, err := entitlementURL(conductorURL)
 		require.NoError(t, err, conductorURL)
 		assert.Equal(t, want, got, conductorURL)
+	}
+
+	// Invalid URLs fail without leaking embedded credentials.
+	for _, invalidURL := range []string{
+		"wss://user:secret%2G@conductor.example.com/v1alpha1",
+		"wss://user:secret#123@conductor.example.com/v1alpha1",
+		"wss://user:secret?foo@conductor.example.com/v1alpha1",
+		"wss://user:secret/bar@conductor.example.com/v1alpha1",
+		"wss://user:secret:1234/x@conductor.example.com/v1alpha1",
+		"wss://user:secret:1234#x@conductor.example.com/v1alpha1",
+		"wss://user:secret:/x@conductor.example.com/v1alpha1",
+		"ws://user:secret:1234#x@conductor.example.com/v1alpha1",
+		"user:secret@conductor.example.com/v1alpha1",
+		"ftp://user:secret@conductor.example.com/v1alpha1",
+		"wss://",
+		"http:conductor.example.com/v1alpha1",
+	} {
+		_, err := entitlementURL(invalidURL)
+		require.Error(t, err, invalidURL)
+		assert.NotContains(t, err.Error(), "secret", invalidURL)
+		assert.NotContains(t, err.Error(), "user", invalidURL)
 	}
 }
 
@@ -236,6 +258,59 @@ func TestEntitlements(t *testing.T) {
 		assert.Contains(t, message, "rejected the key (HTTP 401)")
 		assert.NotContains(t, message, "secret")
 		assert.NotContains(t, message, "user")
+
+		// Malformed URLs with embedded credentials must not leak them via url.Parse errors either.
+		for _, badURL := range []string{
+			"wss://user:secret%2G@conductor.example.com/v1alpha1",
+			"wss://user:secret#123@conductor.example.com/v1alpha1",
+			"wss://user:secret?x@conductor.example.com/v1alpha1",
+			"wss://user:secret/x@conductor.example.com/v1alpha1",
+			"wss://user:secret:1234/x@conductor.example.com/v1alpha1",
+			"wss://user:secret:1234#x@conductor.example.com/v1alpha1",
+			"wss://user:secret:/x@conductor.example.com/v1alpha1",
+			"ws://user:secret:1234#x@conductor.example.com/v1alpha1",
+			"user:secret@conductor.example.com/v1alpha1",
+		} {
+			msg := initializationError(t, requireEnterprise([]enterpriseFeature{someFeature}, "enterprise-key", "", badURL))
+			assert.Contains(t, msg, "Conductor URL is invalid", badURL)
+			assert.NotContains(t, msg, "secret", badURL)
+			assert.NotContains(t, msg, "user", badURL)
+			assert.NotContains(t, msg, "enterprise-key", badURL)
+		}
+	})
+
+	t.Run("NonLoopbackCleartextRefusesToSendKey", func(t *testing.T) {
+		for _, insecureURL := range []string{
+			"ws://conductor.example.com/conductor/v1alpha1",
+			"http://conductor.example.com/conductor/v1alpha1",
+			"WS://conductor.example.com:8090",
+			"ws://user:secret@conductor.example.com:8090",
+			"ws://localhost.evil.com:8090",
+			"ws://0.0.0.0:8090",
+			"ws://[::]:8090",
+			"http://10.0.0.5:8090",
+		} {
+			msg := initializationError(t, requireEnterprise([]enterpriseFeature{someFeature}, "enterprise-key", "", insecureURL))
+			assert.Contains(t, msg, "requires TLS", insecureURL)
+			assert.NotContains(t, msg, "enterprise-key", insecureURL)
+			assert.NotContains(t, msg, "secret", insecureURL)
+			assert.NotContains(t, msg, "user", insecureURL)
+
+			msg = initializationError(t, requireEnterprise([]enterpriseFeature{someFeature}, "", "conductor-key", insecureURL))
+			assert.Contains(t, msg, "requires TLS", insecureURL)
+			assert.NotContains(t, msg, "conductor-key", insecureURL)
+			assert.NotContains(t, msg, "secret", insecureURL)
+			assert.NotContains(t, msg, "user", insecureURL)
+		}
+	})
+
+	t.Run("LoopbackHostsAllowCleartextInDevelopment", func(t *testing.T) {
+		for _, host := range []string{"localhost", "LOCALHOST", "localhost.", "127.0.0.1", "127.0.0.2", "::1", "::1%lo0", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", "::ffff:7f00:1"} {
+			assert.True(t, isLoopbackHost(host), host)
+		}
+		for _, host := range []string{"conductor.example.com", "localhost.evil.com", "sub.localhost", "localhost..", "127.1", "[::1]", "0.0.0.0", "::", "10.0.0.1", ""} {
+			assert.False(t, isLoopbackHost(host), host)
+		}
 	})
 
 	t.Run("ARejectedKeyIsRefused", func(t *testing.T) {
