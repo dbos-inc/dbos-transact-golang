@@ -634,16 +634,85 @@ func concurrentlyKw(isCockroach bool) string {
 	return "CONCURRENTLY"
 }
 
+// quoteSQLLiteral returns a PostgreSQL string literal for s, stripping NUL bytes
+// (matching pgx.Identifier.Sanitize) and escaping single quotes. When s contains
+// backslashes, it uses PostgreSQL escape string syntax (E'...') so the literal is
+// safe regardless of standard_conforming_strings.
+func quoteSQLLiteral(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	escaped := strings.ReplaceAll(s, "'", "''")
+	if strings.Contains(escaped, `\`) {
+		escaped = strings.ReplaceAll(escaped, `\`, `\\`)
+		return "E'" + escaped + "'"
+	}
+	return "'" + escaped + "'"
+}
+
+// dollarQuoteDelimiter returns a PostgreSQL dollar-quote delimiter ("$$" by default)
+// that does not appear in tmpl or any interpolated value. When an interpolated value
+// contains "$$" (e.g., a double-quoted schema identifier such as "a$$b"), a
+// collision-free tagged delimiter (e.g., "$dbos$") is chosen so PL/pgSQL blocks
+// cannot be terminated early.
+func dollarQuoteDelimiter(tmpl string, interpolated ...string) string {
+	needsTag := false
+	for _, s := range interpolated {
+		if strings.Contains(s, "$$") {
+			needsTag = true
+			break
+		}
+	}
+	if !needsTag {
+		return "$$"
+	}
+	lowerTmpl := strings.ToLower(tmpl)
+	for i := 0; ; i++ {
+		tag := "$dbos$"
+		if i > 0 {
+			tag = fmt.Sprintf("$dbos_%d$", i)
+		}
+		if strings.Contains(lowerTmpl, tag) {
+			continue
+		}
+		collision := false
+		for _, s := range interpolated {
+			if strings.Contains(strings.ToLower(s), tag) {
+				collision = true
+				break
+			}
+		}
+		if !collision {
+			return tag
+		}
+	}
+}
+
+// formatDollarQuotedMigration replaces bare "$$" PL/pgSQL delimiters in tmpl with
+// a collision-free dollar-quote tag before formatting string arguments into tmpl.
+// Callers must pass pre-quoted SQL identifiers or literals in args (so interpolated
+// values begin and end with quotes and cannot form "$$" across a boundary).
+func formatDollarQuotedMigration(tmpl string, args ...string) string {
+	delim := dollarQuoteDelimiter(tmpl, args...)
+	if delim != "$$" {
+		tmpl = strings.ReplaceAll(tmpl, "$$", delim)
+	}
+	anyArgs := make([]any, len(args))
+	for i, a := range args {
+		anyArgs[i] = a
+	}
+	return fmt.Sprintf(tmpl, anyArgs...)
+}
+
 // BuildMigrations renders the full list of migrations against the target schema.
 func BuildMigrations(schema string, isCockroach bool) []MigrationFile {
 	sanitizedSchema := pgx.Identifier{schema}.Sanitize()
+	quotedSchema := quoteSQLLiteral(schema)
 
 	migration1SQLProcessed := fmt.Sprintf(migration1SQL,
 		sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema,
 		sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema,
 		sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema)
 	if !isCockroach {
-		migration1ListenNotifySQLProcessed := fmt.Sprintf(migration1ListenNotifySQL,
+		migration1ListenNotifySQLProcessed := formatDollarQuotedMigration(migration1ListenNotifySQL,
 			sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema)
 		migration1SQLProcessed = migration1SQLProcessed + "\n" + migration1ListenNotifySQLProcessed
 	}
@@ -671,7 +740,7 @@ func BuildMigrations(schema string, isCockroach bool) []MigrationFile {
 	// authenticated_user, authenticated_roles, and delay_until_epoch_ms. The
 	// DROP/CREATE base runs everywhere; the trailing search_path hardening is
 	// Postgres-only (CockroachDB rejects ALTER FUNCTION ... SET).
-	migration38SQLProcessed := fmt.Sprintf(migration38SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)
+	migration38SQLProcessed := formatDollarQuotedMigration(migration38SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)
 	if !isCockroach {
 		migration38SQLProcessed = migration38SQLProcessed + "\n" + fmt.Sprintf(migration38SearchPathSQL, sanitizedSchema)
 	}
@@ -681,7 +750,7 @@ func BuildMigrations(schema string, isCockroach bool) []MigrationFile {
 	// it is a no-op (the version row still advances).
 	migration39SQLProcessed := ""
 	if !isCockroach {
-		migration39SQLProcessed = fmt.Sprintf(migration39SQL,
+		migration39SQLProcessed = formatDollarQuotedMigration(migration39SQL,
 			sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema)
 	}
 
@@ -698,28 +767,28 @@ func BuildMigrations(schema string, isCockroach bool) []MigrationFile {
 	// Migration 105 replaces enqueue_workflow with a signature adding a
 	// trailing application_name. Like migration 38, the DROP/CREATE base runs
 	// everywhere and the search_path hardening is Postgres-only.
-	migration105SQLProcessed := fmt.Sprintf(migration105SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)
+	migration105SQLProcessed := formatDollarQuotedMigration(migration105SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)
 	if !isCockroach {
 		migration105SQLProcessed = migration105SQLProcessed + "\n" + fmt.Sprintf(migration105SearchPathSQL, sanitizedSchema)
 	}
 
-	migration113SQLProcessed := fmt.Sprintf(migration113SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)
+	migration113SQLProcessed := formatDollarQuotedMigration(migration113SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)
 	if !isCockroach {
 		migration113SQLProcessed = migration113SQLProcessed + "\n" + fmt.Sprintf(migration113SearchPathSQL, sanitizedSchema)
 	}
 
-	migration130SQLProcessed := fmt.Sprintf(migration130SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)
+	migration130SQLProcessed := formatDollarQuotedMigration(migration130SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)
 	if !isCockroach {
 		migration130SQLProcessed = migration130SQLProcessed + "\n" + fmt.Sprintf(migration130SearchPathSQL, sanitizedSchema)
 	}
 
-	migration132SQLProcessed := fmt.Sprintf(migration132SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)
+	migration132SQLProcessed := formatDollarQuotedMigration(migration132SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)
 	if !isCockroach {
 		migration132SQLProcessed = migration132SQLProcessed + "\n" + fmt.Sprintf(migration132SearchPathSQL, sanitizedSchema)
 	}
 	migration132SQLProcessed = migration132SQLProcessed + "\n" + fmt.Sprintf(migration132TimestampDefaultsSQL, sanitizedSchema)
 
-	migration141SQLProcessed := fmt.Sprintf(migration141SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema)
+	migration141SQLProcessed := formatDollarQuotedMigration(migration141SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema)
 	if !isCockroach {
 		migration141SQLProcessed = migration141SQLProcessed + "\n" + fmt.Sprintf(migration141SearchPathSQL, sanitizedSchema)
 	}
@@ -734,11 +803,11 @@ func BuildMigrations(schema string, isCockroach bool) []MigrationFile {
 		{Version: 7, SQL: fmt.Sprintf(migration7SQL, sanitizedSchema)},
 		{Version: 8, SQL: fmt.Sprintf(migration8SQL, sanitizedSchema, sanitizedSchema)},
 		{Version: 9, SQL: fmt.Sprintf(migration9SQL, sanitizedSchema)},
-		{Version: 10, SQL: fmt.Sprintf(migration10SQL, schema, sanitizedSchema)},
+		{Version: 10, SQL: formatDollarQuotedMigration(migration10SQL, quotedSchema, sanitizedSchema)},
 		{Version: 11, SQL: fmt.Sprintf(migration11SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema)},
 		{Version: 12, SQL: fmt.Sprintf(migration12SQL, sanitizedSchema, sanitizedSchema)},
 		{Version: 13, SQL: fmt.Sprintf(migration13SQL, sanitizedSchema)},
-		{Version: 14, SQL: fmt.Sprintf(migration14SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema)},
+		{Version: 14, SQL: formatDollarQuotedMigration(migration14SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema, sanitizedSchema)},
 		{Version: 15, SQL: fmt.Sprintf(migration15SQL, sanitizedSchema, sanitizedSchema, sanitizedSchema)},
 		{Version: 16, SQL: fmt.Sprintf(migration16SQL, sanitizedSchema, sanitizedSchema)},
 		{Version: 17, SQL: fmt.Sprintf(migration17SQL, sanitizedSchema)},
