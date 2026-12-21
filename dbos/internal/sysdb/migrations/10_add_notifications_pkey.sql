@@ -9,7 +9,7 @@ BEGIN
         SELECT 1 FROM pg_constraint c
         JOIN pg_class cl ON c.conrelid = cl.oid
         JOIN pg_namespace n ON cl.relnamespace = n.oid
-        WHERE n.nspname = '%s'
+        WHERE n.nspname = %s
           AND cl.relname = 'notifications'
           AND c.contype = 'p'
     ) THEN
