@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"text/template"
 
 	"github.com/spf13/cobra"
@@ -18,6 +19,17 @@ var initCmd = &cobra.Command{
 
 type templateData struct {
 	ProjectName string
+}
+
+// moduleName turns the directory argument of init into the name written to
+// go.mod and the app config: "./app" and "app/" become "app", and a directory
+// given from outside the working directory is named after its last element.
+func moduleName(dir string) string {
+	name := filepath.ToSlash(filepath.Clean(dir))
+	if filepath.IsAbs(dir) || strings.HasPrefix(name, "../") {
+		return filepath.Base(dir)
+	}
+	return name
 }
 
 func runInit(cmd *cobra.Command, args []string) error {
@@ -40,7 +52,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 
 	// Template data
 	data := templateData{
-		ProjectName: projectName,
+		ProjectName: moduleName(projectName),
 	}
 
 	// Process and write each template file
