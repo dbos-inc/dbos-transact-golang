@@ -5547,6 +5547,11 @@ func (s *SysDB) notificationListenerLoop(ctx context.Context) {
 		s.logger.Error("Failed to acquire listener connection", "error", err)
 		return
 	}
+	// Workflows can start waiting before the first LISTEN commits. Wake them so they
+	// re-poll the database for a value whose notification was sent before then.
+	s.RecvNotifier.notifyAll()
+	s.EventNotifier.notifyAll()
+
 	// Close the connection rather than hand it back subscribed.
 	// A custom pool that outlives shutdown would carry it over.
 	defer func() {
