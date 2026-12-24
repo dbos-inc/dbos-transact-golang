@@ -11537,6 +11537,97 @@ func TestNotificationsReachOtherProcesses(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// blockingLogHandler blocks the goroutine that logs message until release is closed.
+type blockingLogHandler struct {
+	slog.Handler
+	message string
+	release <-chan struct{}
+}
+
+func (h blockingLogHandler) Handle(ctx context.Context, record slog.Record) error {
+	if record.Message == h.message {
+		<-h.release
+	}
+	return h.Handler.Handle(ctx, record)
+}
+
+func (h blockingLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	h.Handler = h.Handler.WithAttrs(attrs)
+	return h
+}
+
+func (h blockingLogHandler) WithGroup(name string) slog.Handler {
+	h.Handler = h.Handler.WithGroup(name)
+	return h
+}
+
+// Launch does not wait for the listener's first LISTEN, so another process can
+// write, and notify, while a workflow here is already waiting but nothing listens.
+func TestWaitersSeeWritesMadeBeforeFirstListen(t *testing.T) {
+	skipIfSqlite(t, "requires LISTEN/NOTIFY; sqlite waiters poll")
+	skipIfCockroach(t, "requires LISTEN/NOTIFY; CockroachDB waiters poll")
+
+	const waitTimeout = 30 * time.Second
+	recvWorkflow := func(ctx Context, _ string) (string, error) {
+		return Recv[string](ctx, "topic", waitTimeout)
+	}
+	getEventWorkflow := func(ctx Context, targetID string) (string, error) {
+		return GetEvent[string](ctx, targetID, "key", waitTimeout)
+	}
+	setEventWorkflow := func(ctx Context, value string) (string, error) {
+		return "", SetEvent(ctx, "key", value)
+	}
+
+	writer := setupDBOS(t, setupDBOSOptions{dropDB: true})
+	RegisterWorkflow(writer, setEventWorkflow, WithWorkflowName("SetEventWorkflow"))
+	require.NoError(t, Launch(writer))
+
+	// Hold the waiting process's listener back before its first LISTEN.
+	startListening := make(chan struct{})
+	release := sync.OnceFunc(func() { close(startListening) })
+	waiter := setupDBOS(t, setupDBOSOptions{logger: slog.New(blockingLogHandler{
+		Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
+		message: "DBOS: Starting notification listener loop",
+		release: startListening,
+	})})
+	t.Cleanup(release) // runs before the shutdown registered by setupDBOS
+	RegisterWorkflow(waiter, recvWorkflow, WithWorkflowName("RecvWorkflow"))
+	RegisterWorkflow(waiter, getEventWorkflow, WithWorkflowName("GetEventWorkflow"))
+	require.NoError(t, Launch(waiter))
+
+	targetID := uuid.NewString()
+	recvHandle, err := RunWorkflow(waiter, recvWorkflow, "")
+	require.NoError(t, err)
+	eventHandle, err := RunWorkflow(waiter, getEventWorkflow, targetID)
+	require.NoError(t, err)
+
+	// Both checkpoint their deadline once they have looked for the value and found nothing.
+	for _, id := range []string{recvHandle.GetWorkflowID(), eventHandle.GetWorkflowID()} {
+		require.Eventually(t, func() bool {
+			steps, err := GetWorkflowSteps(writer, id)
+			return err == nil && slices.ContainsFunc(steps, func(s StepInfo) bool { return s.StepName == "DBOS.sleep" })
+		}, 10*time.Second, 10*time.Millisecond, "workflow should be waiting")
+	}
+
+	require.NoError(t, Send(writer, recvHandle.GetWorkflowID(), "message", "topic"))
+	setHandle, err := RunWorkflow(writer, setEventWorkflow, "event", WithWorkflowID(targetID))
+	require.NoError(t, err)
+	_, err = setHandle.GetResult()
+	require.NoError(t, err)
+	time.Sleep(notifyTestSettle) // let the coalesced event notification go out
+
+	start := time.Now()
+	release()
+
+	message, err := recvHandle.GetResult()
+	require.NoError(t, err)
+	require.Equal(t, "message", message)
+	event, err := eventHandle.GetResult()
+	require.NoError(t, err)
+	require.Equal(t, "event", event)
+	require.Less(t, time.Since(start), waitTimeout/3, "waiters should be woken by the first LISTEN, not by their timeout")
+}
+
 // Waiters in the writing process are woken directly, without waiting for the
 // coalescing flush or a round trip through the database. The interval below is
 // set far out so that any wakeup arriving in time can only be the local one.
