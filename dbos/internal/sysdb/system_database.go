@@ -4151,7 +4151,7 @@ func (s *SysDB) AwaitWorkflowResult(ctx context.Context, workflowID string, poll
 				if failIfMissing {
 					return nil, models.NewNonExistentWorkflowError(workflowID)
 				}
-				time.Sleep(pollInterval)
+				WaitForRetry(ctx, pollInterval) // Interrupted, the loop returns at its top
 				continue
 			}
 			if ctx.Err() != nil {
@@ -4177,7 +4177,7 @@ func (s *SysDB) AwaitWorkflowResult(ctx context.Context, workflowID string, poll
 		case models.WorkflowStatusMaxRecoveryAttemptsExceeded:
 			return result, models.NewDeadLetterQueueError(workflowID, attempts-2)
 		default:
-			time.Sleep(pollInterval)
+			WaitForRetry(ctx, pollInterval) // Interrupted, the loop returns at its top
 		}
 	}
 }
