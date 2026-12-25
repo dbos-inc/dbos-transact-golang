@@ -3186,6 +3186,8 @@ func TestSetWorkflowPriority(t *testing.T) {
 	t.Run("MaximumValue", func(t *testing.T) {
 		handle := delayed(t)
 
+		require.Error(t, SetWorkflowPriority(nil, handle.GetWorkflowID(), 1))
+
 		err := SetWorkflowPriority(dbosCtx, handle.GetWorkflowID(), uint(math.MaxInt32)+1)
 		require.ErrorIs(t, err, ErrInvalidOption)
 		assert.Equal(t, 5, priorityOf(t, handle))
