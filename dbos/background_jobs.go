@@ -45,7 +45,7 @@ func (c *dbosContext) runBackgroundJobs() {
 		jobs = append(jobs, backgroundJob{name: "suspended_workflows", run: c.transitionSuspendedWorkflows})
 	}
 	// One holder per application version, so the latest code always runs them; they tolerate overlap.
-	lockName := "background_jobs." + c.applicationVersion
+	lockName := "background_jobs." + c.GetApplicationVersion()
 	runBackgroundJobLoop(c, c.systemDB, c.logger, lockName, _BACKGROUND_JOBS_INTERVAL, _BACKGROUND_JOBS_HOLD, jobs, &c.backgroundLease)
 }
 

@@ -13800,7 +13800,7 @@ func TestRewind(t *testing.T) {
 		require.NoError(t, err)
 		workflowID := handle.GetWorkflowID()
 
-		runningVersion := dbosCtx.(*dbosContext).applicationVersion
+		runningVersion := dbosCtx.(*dbosContext).GetApplicationVersion()
 		require.NotEmpty(t, runningVersion)
 
 		// Strand the workflow on a version no executor is running. Without a restamp a

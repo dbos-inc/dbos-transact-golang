@@ -74,3 +74,4 @@ TestWorkflowIdentity
 TestWorkflowOutcomeIsOwnedByThePendingRow
 TestWorkflowPortableRegistration
 TestWorkflowPortableScheduled
+TestClientHashesItsProgramAtTheFirstUse

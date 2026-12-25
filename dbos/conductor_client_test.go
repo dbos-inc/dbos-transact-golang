@@ -213,6 +213,7 @@ func TestConductorClientConfig(t *testing.T) {
 		assert.Equal(t, ConductorClientOptions{AppName: "app", URL: "wss://staging.dbos.dev/conductor/v1alpha1", APIKey: "key", Logger: options.Logger}, options)
 		name, _ := fake.last()
 		assert.Equal(t, "CheckConnection", name, "NewClient checks the connection")
+		assert.Empty(t, client.(Context).GetApplicationVersion(), "a Conductor client has no application version")
 	})
 
 	t.Run("a given URL is used", func(t *testing.T) {

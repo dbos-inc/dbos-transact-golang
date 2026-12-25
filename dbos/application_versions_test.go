@@ -33,8 +33,8 @@ func TestApplicationVersions(t *testing.T) {
 
 		c := dbosCtx.(*dbosContext)
 		// Re-registering the same version must not create a duplicate row.
-		require.NoError(t, c.systemDB.CreateApplicationVersion(c, c.applicationVersion, c.requestedOwner("")))
-		require.NoError(t, c.systemDB.CreateApplicationVersion(c, c.applicationVersion, c.requestedOwner("")))
+		require.NoError(t, c.systemDB.CreateApplicationVersion(c, c.GetApplicationVersion(), c.requestedOwner("")))
+		require.NoError(t, c.systemDB.CreateApplicationVersion(c, c.GetApplicationVersion(), c.requestedOwner("")))
 
 		versions, err := ListApplicationVersions(dbosCtx)
 		require.NoError(t, err)
