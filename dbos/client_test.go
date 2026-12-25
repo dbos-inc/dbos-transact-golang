@@ -2384,6 +2384,20 @@ func TestClientEnqueueDelay(t *testing.T) {
 		assert.Less(t, time.Since(tBefore), 60*time.Second, "resume should bypass the delay")
 	})
 
+	t.Run("ClientSetWorkflowPriority", func(t *testing.T) {
+		handle, err := client.Enqueue(client, queue.GetName(), "DelayWorkflow", "",
+			WithEnqueueDelay(600*time.Second),
+			WithEnqueuePriority(5),
+			WithEnqueueApplicationVersion(serverCtx.GetApplicationVersion()))
+		require.NoError(t, err)
+
+		require.NoError(t, client.SetWorkflowPriority(client, handle.GetWorkflowID(), 2))
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, 2, status.Priority)
+		require.NoError(t, client.CancelWorkflow(client, handle.GetWorkflowID()))
+	})
+
 	t.Run("ClientSetWorkflowDelayDuration", func(t *testing.T) {
 		handle, err := client.Enqueue(client, queue.GetName(), "DelayWorkflow", "",
 			WithEnqueueDelay(600*time.Second),

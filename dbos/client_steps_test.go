@@ -538,6 +538,12 @@ func TestClientSteps(t *testing.T) {
 				return none(SetWorkflowDelay(remote, t.WorkflowID, WithDelayDuration(time.Second)))
 			},
 		},
+		"setWorkflowPriority": {
+			steps: []string{"DBOSClient.setWorkflowPriority"},
+			call: func(remote Client, t clientStepTargets) (string, error) {
+				return none(SetWorkflowPriority(remote, t.WorkflowID, 1))
+			},
+		},
 		"listWorkflows": {
 			steps: []string{"DBOSClient.listWorkflows"},
 			call: func(remote Client, t clientStepTargets) (string, error) {

@@ -3086,6 +3086,136 @@ func TestDelayedExecution(t *testing.T) {
 	})
 }
 
+func TestSetWorkflowPriority(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+
+	started := NewEvent()
+	release := NewEvent()
+	var order []int
+	var mu sync.Mutex
+
+	blocker := func(ctx Context, _ string) (string, error) {
+		started.Set()
+		release.Wait()
+		return "", nil
+	}
+	tracked := func(ctx Context, id int) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		order = append(order, id)
+		return id, nil
+	}
+	prioritize := func(ctx Context, target string) (string, error) {
+		return "", SetWorkflowPriority(ctx, target, 7)
+	}
+	RegisterWorkflow(dbosCtx, blocker)
+	RegisterWorkflow(dbosCtx, tracked)
+	RegisterWorkflow(dbosCtx, prioritize)
+
+	queue, err := RegisterQueue(dbosCtx, "set-priority-queue", WithGlobalConcurrency(1))
+	require.NoError(t, err)
+	require.NoError(t, Launch(dbosCtx))
+
+	priorityOf := func(t *testing.T, handle WorkflowHandle[int]) int {
+		t.Helper()
+		status, err := handle.GetStatus()
+		require.NoError(t, err)
+		return status.Priority
+	}
+	delayed := func(t *testing.T) WorkflowHandle[int] {
+		t.Helper()
+		handle, err := RunWorkflow(dbosCtx, tracked, 0, WithQueue(queue), WithPriority(5), WithDelay(time.Hour))
+		require.NoError(t, err)
+		return handle
+	}
+
+	t.Run("ChangesTheOrderOfStarts", func(t *testing.T) {
+		blockerHandle, err := RunWorkflow(dbosCtx, blocker, "", WithQueue(queue), WithPriority(3))
+		require.NoError(t, err)
+		started.Wait()
+
+		var handles []WorkflowHandle[int]
+		for i, priority := range []uint{5, 4, 3} {
+			handle, err := RunWorkflow(dbosCtx, tracked, i+1, WithQueue(queue), WithPriority(priority))
+			require.NoError(t, err)
+			handles = append(handles, handle)
+		}
+		require.NoError(t, SetWorkflowPriority(dbosCtx, handles[0].GetWorkflowID(), 1))
+		assert.Equal(t, 1, priorityOf(t, handles[0]))
+
+		// The blocker runs: it keeps its priority.
+		require.NoError(t, SetWorkflowPriority(dbosCtx, blockerHandle.GetWorkflowID(), 1))
+		status, err := blockerHandle.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, WorkflowStatusPending, status.Status)
+		assert.Equal(t, 3, status.Priority)
+
+		release.Set()
+		_, err = blockerHandle.GetResult()
+		require.NoError(t, err)
+		for _, handle := range handles {
+			_, err := handle.GetResult()
+			require.NoError(t, err)
+		}
+		mu.Lock()
+		assert.Equal(t, []int{1, 3, 2}, order)
+		mu.Unlock()
+
+		// A finished workflow keeps its priority.
+		require.NoError(t, SetWorkflowPriority(dbosCtx, handles[1].GetWorkflowID(), 1))
+		assert.Equal(t, 4, priorityOf(t, handles[1]))
+
+		require.NoError(t, SetWorkflowPriority(dbosCtx, "no-such-workflow", 1))
+	})
+
+	t.Run("DelayedWorkflow", func(t *testing.T) {
+		handle := delayed(t)
+		before, err := handle.GetStatus()
+		require.NoError(t, err)
+		time.Sleep(5 * time.Millisecond)
+
+		require.NoError(t, SetWorkflowPriority(dbosCtx, handle.GetWorkflowID(), 0))
+		after, err := handle.GetStatus()
+		require.NoError(t, err)
+		assert.Equal(t, WorkflowStatusDelayed, after.Status)
+		assert.Equal(t, 0, after.Priority)
+		assert.True(t, after.UpdatedAt.After(before.UpdatedAt), "updated_at %v did not move from %v", after.UpdatedAt, before.UpdatedAt)
+		require.NoError(t, CancelWorkflow(dbosCtx, handle.GetWorkflowID()))
+	})
+
+	t.Run("MaximumValue", func(t *testing.T) {
+		handle := delayed(t)
+
+		err := SetWorkflowPriority(dbosCtx, handle.GetWorkflowID(), uint(math.MaxInt32)+1)
+		require.ErrorIs(t, err, ErrInvalidOption)
+		assert.Equal(t, 5, priorityOf(t, handle))
+
+		require.NoError(t, SetWorkflowPriority(dbosCtx, handle.GetWorkflowID(), math.MaxInt32))
+		assert.Equal(t, math.MaxInt32, priorityOf(t, handle))
+		require.NoError(t, CancelWorkflow(dbosCtx, handle.GetWorkflowID()))
+	})
+
+	t.Run("RecordedStepInAWorkflow", func(t *testing.T) {
+		target := delayed(t)
+
+		handle, err := RunWorkflow(dbosCtx, prioritize, target.GetWorkflowID())
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		assert.Equal(t, 7, priorityOf(t, target))
+
+		steps, err := GetWorkflowSteps(dbosCtx, handle.GetWorkflowID())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"DBOS.setWorkflowPriority"}, stepNames(steps))
+
+		// A replay does not set the priority again.
+		require.NoError(t, SetWorkflowPriority(dbosCtx, target.GetWorkflowID(), 9))
+		rerunInPlace[string](t, dbosCtx, handle.GetWorkflowID())
+		assert.Equal(t, 9, priorityOf(t, target))
+		require.NoError(t, CancelWorkflow(dbosCtx, target.GetWorkflowID()))
+	})
+}
+
 func TestDatabaseBackedQueues(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
 

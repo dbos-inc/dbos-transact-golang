@@ -39,6 +39,10 @@ func TestShardKeysRejectedUnsharded(t *testing.T) {
 	err = Send(dbosCtx, "plain", "m", "t", WithSendShardKey("k"))
 	require.Error(t, err)
 
+	err = SetWorkflowPriority(BindShardKey(dbosCtx, "plain", "k"), "plain", 1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not sharded")
+
 	// An empty binding binds nothing.
 	_, err = GetWorkflowSteps(BindShardKey(dbosCtx, "plain", ""), "plain")
 	require.NoError(t, err)
