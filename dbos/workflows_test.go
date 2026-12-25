@@ -14249,10 +14249,12 @@ func TestRewindWorkflows(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, fmt.Sprintf("msg-%d", i), got)
 		}
-		// The full rewind's replay recorded its step. The other message was left as it was.
-		recorded := `SELECT COUNT(*) FROM %snotifications WHERE destination_uuid = $1 AND consumed_by_function_id = 1`
-		assert.Equal(t, 1, rawQueryInt(t, dbosCtx, recorded, ids[0]))
-		assert.Equal(t, 0, rawQueryInt(t, dbosCtx, recorded, ids[1]))
+		// The full rewind's replay received the message again and recorded its step. The
+		// other message was left as it was.
+		assert.Equal(t, 1, rawQueryInt(t, dbosCtx,
+			`SELECT COUNT(*) FROM %snotifications WHERE destination_uuid = $1 AND consumed_by_function_id = 1`, ids[0]))
+		assert.Equal(t, 1, rawQueryInt(t, dbosCtx,
+			`SELECT COUNT(*) FROM %snotifications WHERE destination_uuid = $1 AND consumed = true AND consumed_by_function_id IS NULL`, ids[1]))
 	})
 
 	t.Run("RefusesAnUnfinishedWorkflow", func(t *testing.T) {
