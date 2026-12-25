@@ -1782,7 +1782,7 @@ func TestPortableInterop(t *testing.T) {
 		now := time.Now().UnixMilli()
 		_, err := sysDB.Pool().Exec(context.Background(), insertQuery,
 			workflowID, status, "interop_workflow", goldenInputsJSON, PortableSerializerName, queueName,
-			now, now, 0, "local", 0, c.applicationVersion, "", "", "", "[]")
+			now, now, 0, "local", 0, c.GetApplicationVersion(), "", "", "", "[]")
 		require.NoError(t, err)
 	}
 
@@ -1912,7 +1912,7 @@ func TestPortableInterop(t *testing.T) {
 		now := time.Now().UnixMilli()
 		_, err := sysDB.Pool().Exec(context.Background(), insertQuery,
 			workflowID, string(WorkflowStatusEnqueued), "interop_workflow", badInputsJSON, PortableSerializerName, &queueName,
-			now, now, 0, "local", 0, c.applicationVersion, "", "", "", "[]")
+			now, now, 0, "local", 0, c.GetApplicationVersion(), "", "", "", "[]")
 		require.NoError(t, err)
 
 		retrievedHandle, err := RetrieveWorkflow[InteropResult](executor, workflowID)

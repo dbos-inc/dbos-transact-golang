@@ -587,7 +587,7 @@ func (c *dbosContext) upsertQueueRow(ctx context.Context, tx Tx, q workflowQueue
 			c.logger.Error("failed to look up latest application version", "queue_name", q.Name, "error", err)
 			return queueCheckpoint{}, false, fmt.Errorf("failed to look up latest application version for queue %s: %w", q.Name, err)
 		default:
-			updateExisting = latest.Name == c.applicationVersion
+			updateExisting = latest.Name == c.GetApplicationVersion()
 		}
 	}
 
@@ -1012,7 +1012,7 @@ func (qr *queueRunner) runQueue(ctx *dbosContext, queue workflowQueue) {
 			}, sysdb.WithRetrierLogger(queueLogger))
 			switch {
 			case err == nil:
-				isLatest := latest.Name == ctx.applicationVersion
+				isLatest := latest.Name == ctx.GetApplicationVersion()
 				isLatestVersion = &isLatest
 			case errors.Is(err, &models.Error{Code: models.ErrorCodeNoApplicationVersions}):
 				// No versions registered yet: treat this worker as the latest.
@@ -1246,7 +1246,7 @@ func (qr *queueRunner) dequeueWorkflows(ctx *dbosContext, queue workflowQueue, p
 		return ctx.systemDB.DequeueWorkflows(ctx, sysdb.DequeueWorkflowsInput{
 			Queue:                      queue.toConfig(),
 			ExecutorID:                 ctx.executorID,
-			ApplicationVersion:         ctx.applicationVersion,
+			ApplicationVersion:         ctx.GetApplicationVersion(),
 			QueuePartitionKey:          partitionKey,
 			LocalRunningCount:          localRunning,
 			PartitionLocalRunningCount: partitionRunning,

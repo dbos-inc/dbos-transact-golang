@@ -379,7 +379,7 @@ func TestDebouncer(t *testing.T) {
 		// recovers to completion like any queued workflow.
 		setWorkflowStatusPending(t, dbosCtx, handle1.GetWorkflowID())
 
-		reenqueued, err := dbosCtxInstance.systemDB.ReenqueueForRecovery(context.Background(), []string{dbosCtxInstance.executorID}, dbosCtxInstance.applicationVersion, models.InternalQueueName)
+		reenqueued, err := dbosCtxInstance.systemDB.ReenqueueForRecovery(context.Background(), []string{dbosCtxInstance.executorID}, dbosCtxInstance.GetApplicationVersion(), models.InternalQueueName)
 		require.NoError(t, err, "failed to re-enqueue workflow for recovery")
 		require.Contains(t, reenqueued, sysdb.RecoveredWorkflow{ID: handle1.GetWorkflowID(), ExecutorID: dbosCtxInstance.executorID}, "should have re-enqueued workflow")
 

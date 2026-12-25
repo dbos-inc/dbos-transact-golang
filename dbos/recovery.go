@@ -9,7 +9,7 @@ import (
 
 // recoverPendingWorkflows re-enqueues pending workflows owned by the specified executors on this application version and returns handles to them.
 func recoverPendingWorkflows(ctx *dbosContext, executorIDs []string) ([]WorkflowHandle[any], error) {
-	recovered, err := recoverExecutorWorkflows(ctx, executorIDs, ctx.applicationVersion)
+	recovered, err := recoverExecutorWorkflows(ctx, executorIDs, ctx.GetApplicationVersion())
 	if err != nil {
 		return nil, err
 	}

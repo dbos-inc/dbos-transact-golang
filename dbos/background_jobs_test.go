@@ -210,7 +210,7 @@ func TestBackgroundJobsLockIsPerApplicationVersion(t *testing.T) {
 		contexts = append(contexts, ctx.(*dbosContext))
 	}
 	for _, c := range contexts {
-		require.Eventually(t, c.backgroundLease.held, 5*time.Second, 50*time.Millisecond, "version %s", c.applicationVersion)
+		require.Eventually(t, c.backgroundLease.held, 5*time.Second, 50*time.Millisecond, "version %s", c.GetApplicationVersion())
 	}
 	db := contexts[0].systemDB.(*sysdb.SysDB)
 	if db.Dialect().Name() != sysdb.DialectPostgres {

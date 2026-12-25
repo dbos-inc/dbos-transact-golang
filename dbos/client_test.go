@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2594,6 +2595,104 @@ func TestClientSchedules(t *testing.T) {
 			require.ErrorIs(t, err, ErrScheduleNotFound, "schedule %s should not have been created", name)
 			require.Zero(t, s)
 		}
+	})
+}
+
+// countBinaryHashes counts the reads of the program file from here to the end of the test.
+func countBinaryHashes(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	var reads atomic.Int32
+	hash := binaryHash
+	binaryHash = func() (string, error) {
+		reads.Add(1)
+		return hash()
+	}
+	t.Cleanup(func() { binaryHash = hash })
+	return &reads
+}
+
+func TestClientHashesItsProgramAtTheFirstUse(t *testing.T) {
+	t.Setenv("DBOS__APPVERSION", "")
+
+	// openClient opens a client of the application that setupDBOS runs.
+	openClient := func(t *testing.T) Context {
+		t.Helper()
+		c, err := NewClient(context.Background(), ClientConfig{DatabaseURL: backendDatabaseURL(t), AppName: "test-app"})
+		require.NoError(t, err)
+		t.Cleanup(func() { c.Shutdown(c, 30*time.Second) })
+		return c.(Context)
+	}
+
+	t.Run("OpeningAndUsingAClientReadsNoProgram", func(t *testing.T) {
+		setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+		reads := countBinaryHashes(t)
+
+		c := openClient(t)
+		_, err := c.Enqueue(c, "no-hash-queue", "RemoteWorkflow", "input")
+		require.NoError(t, err)
+		_, err = c.ListWorkflows(c)
+		require.NoError(t, err)
+		require.Zero(t, reads.Load())
+	})
+
+	t.Run("CopiesGetTheApplicationsVersionFromOneRead", func(t *testing.T) {
+		app := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+		reads := countBinaryHashes(t)
+
+		c := openClient(t)
+		contexts := []Context{c, WithValue(c, "key", "value"), From(c, context.Background())}
+		require.Zero(t, reads.Load())
+
+		versions := make([]string, 4*len(contexts))
+		var wg sync.WaitGroup
+		for i := range versions {
+			wg.Go(func() { versions[i] = contexts[i%len(contexts)].GetApplicationVersion() })
+		}
+		wg.Wait()
+
+		require.NotEmpty(t, app.GetApplicationVersion())
+		for _, version := range versions {
+			require.Equal(t, app.GetApplicationVersion(), version)
+		}
+		require.Equal(t, int32(1), reads.Load())
+	})
+
+	t.Run("QueueRegistrationComparesTheVersion", func(t *testing.T) {
+		app := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+		require.NoError(t, Launch(app))
+		reads := countBinaryHashes(t)
+
+		c := openClient(t)
+		register := func(concurrency int) int {
+			t.Helper()
+			queue, err := RegisterQueue(c, "client-version-queue", WithGlobalConcurrency(concurrency))
+			require.NoError(t, err)
+			return *queue.GetGlobalConcurrency()
+		}
+		require.Zero(t, reads.Load())
+		require.Equal(t, 1, register(1))
+		require.Equal(t, 2, register(2), "the client has the latest version, so it updates the queue")
+
+		require.NoError(t, app.(*dbosContext).systemDB.CreateApplicationVersion(app, "newer-version", app.(*dbosContext).requestedOwner("")))
+		require.NoError(t, c.SetLatestApplicationVersion(c, "newer-version"))
+		require.Equal(t, 2, register(3), "the client no longer has the latest version, so it keeps the queue")
+		require.Equal(t, int32(1), reads.Load())
+	})
+
+	t.Run("TheEnvironmentVersionNeedsNoRead", func(t *testing.T) {
+		t.Setenv("DBOS__APPVERSION", "from-environment")
+		setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+		reads := countBinaryHashes(t)
+
+		c := openClient(t)
+		require.Equal(t, "from-environment", c.GetApplicationVersion())
+		require.Zero(t, reads.Load())
+	})
+
+	t.Run("AnApplicationReadsItsProgramAtTheStart", func(t *testing.T) {
+		reads := countBinaryHashes(t)
+		setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+		require.Equal(t, int32(1), reads.Load())
 	})
 }
 

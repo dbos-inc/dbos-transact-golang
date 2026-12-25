@@ -86,7 +86,7 @@ func trackArmed(ctx Context) func(name string) (cron.Schedule, bool) {
 func registerVersion(t *testing.T, ctx Context) {
 	t.Helper()
 	c := ctx.(*dbosContext)
-	require.NoError(t, c.systemDB.CreateApplicationVersion(c, c.applicationVersion, c.requestedOwner("")))
+	require.NoError(t, c.systemDB.CreateApplicationVersion(c, c.GetApplicationVersion(), c.requestedOwner("")))
 }
 
 func stampLastFired(t *testing.T, ctx Context, name string, at time.Time) {
@@ -550,7 +550,7 @@ func TestScheduledEnqueueStampsOnlyTheRunsItInserted(t *testing.T) {
 	assert.Equal(t, WorkflowStatusEnqueued, wfs[0].Status)
 	assert.Equal(t, "stamp-b", wfs[0].ScheduleName)
 	assert.Equal(t, models.InternalQueueName, wfs[0].QueueName)
-	assert.Equal(t, c.applicationVersion, wfs[0].ApplicationVersion)
+	assert.Equal(t, c.GetApplicationVersion(), wfs[0].ApplicationVersion)
 }
 
 // slowTxPool reads the database's clock in each transaction it begins, well after the

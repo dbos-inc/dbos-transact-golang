@@ -199,7 +199,7 @@ func processConfig(inputConfig *Config) (*Config, error) {
 	}
 
 	// Apply defaults for empty values
-	if dbosConfig.ApplicationVersion == "" {
+	if dbosConfig.ApplicationVersion == "" && !dbosConfig.isClient { // a client's waits for applicationVersionOf
 		dbosConfig.ApplicationVersion = computeApplicationVersion(dbosConfig.AppName)
 	}
 	if dbosConfig.ExecutorID == "" {
@@ -396,7 +396,7 @@ type dbosContext struct {
 	externalStorage ExternalStorage
 
 	// Application metadata
-	applicationVersion string
+	applicationVersion func() string // shared by copies; read it with GetApplicationVersion
 	applicationID      string
 	executorID         string
 
@@ -641,7 +641,10 @@ func WithDeadlineCause(ctx Context, deadline time.Time, cause error) (Context, c
 }
 
 func (c *dbosContext) GetApplicationVersion() string {
-	return c.applicationVersion
+	if c.applicationVersion == nil {
+		return "" // a Conductor client has none
+	}
+	return c.applicationVersion()
 }
 
 func (c *dbosContext) GetExecutorID() string {
@@ -739,7 +742,7 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 	initExecutor.logger.Info("Initializing DBOS context", "app_name", config.AppName, "dbos_version", getDBOSVersion())
 
 	// Initialize global variables from processed config (already handles env vars and defaults)
-	initExecutor.applicationVersion = config.ApplicationVersion
+	initExecutor.applicationVersion = applicationVersionOf(config)
 	initExecutor.executorID = config.ExecutorID
 
 	initExecutor.applicationID = os.Getenv("DBOS__APPID")
@@ -1041,16 +1044,16 @@ func (c *dbosContext) Launch() error {
 
 	// Register the current application version and warn if it is not the latest.
 	if err := sysdb.Retry(c, func() error {
-		return c.systemDB.CreateApplicationVersion(c, c.applicationVersion, c.requestedOwner(""))
+		return c.systemDB.CreateApplicationVersion(c, c.GetApplicationVersion(), c.requestedOwner(""))
 	}, sysdb.WithRetrierLogger(c.logger)); err != nil {
-		c.logger.Warn("Failed to register application version", "version", c.applicationVersion, "error", err)
+		c.logger.Warn("Failed to register application version", "version", c.GetApplicationVersion(), "error", err)
 	} else if latest, err := sysdb.RetryWithResult(c, func() (*VersionInfo, error) {
 		return c.systemDB.GetLatestApplicationVersion(c, nil, "")
 	}, sysdb.WithRetrierLogger(c.logger)); err != nil {
 		c.logger.Warn("Failed to fetch latest application version", "error", err)
-	} else if latest.Name != c.applicationVersion {
+	} else if latest.Name != c.GetApplicationVersion() {
 		c.logger.Warn("Current application version is not the latest",
-			"current", c.applicationVersion, "latest", latest.Name)
+			"current", c.GetApplicationVersion(), "latest", latest.Name)
 	}
 
 	// Start the Kafka consumers, if any is registered, before recovery and the queue runner.
@@ -1110,7 +1113,7 @@ func (c *dbosContext) Launch() error {
 		c.logger.Debug("Conductor started")
 	}
 
-	c.logger.Info("DBOS launched", "app_version", c.applicationVersion, "executor_id", c.executorID)
+	c.logger.Info("DBOS launched", "app_version", c.GetApplicationVersion(), "executor_id", c.executorID)
 	c.launched.Store(true)
 	launchCompleted = true
 	return nil
@@ -1293,8 +1296,21 @@ func getBinaryHash() (string, error) {
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
+// binaryHash is getBinaryHash; tests replace it to count the reads of the program file.
+var binaryHash = getBinaryHash
+
+// applicationVersionOf returns the source of the application version of a processed config. A client
+// runs no workflows and rarely needs one, so it hashes its program at the first use, not when it opens.
+func applicationVersionOf(config *Config) func() string {
+	version, appName := config.ApplicationVersion, config.AppName
+	if version == "" && config.isClient {
+		return sync.OnceValue(func() string { return computeApplicationVersion(appName) })
+	}
+	return func() string { return version }
+}
+
 func computeApplicationVersion(appName string) string {
-	hash, err := getBinaryHash()
+	hash, err := binaryHash()
 	if err != nil {
 		fmt.Printf("DBOS: Failed to compute binary hash: %v\n", err)
 		return ""
