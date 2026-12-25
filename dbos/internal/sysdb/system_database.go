@@ -3759,7 +3759,8 @@ type RewindWorkflowsDBInput struct {
 //     are discarded.
 //   - Messages the discarded run consumed at or past the cut are deleted, and so is
 //     every unconsumed message, whenever it was sent. With KeepMessages, the first
-//     kind become unconsumed again and the second kind stay as they are.
+//     kind become unconsumed again and the second kind stay as they are. A message
+//     consumed with no recorded step counts as consumed at step 0.
 //   - Stream entries are untouched.
 //
 // A replayed Send still duplicates into its destination's mailbox; that side effect
@@ -3973,20 +3974,22 @@ func (s *SysDB) rewindWorkflowTx(ctx context.Context, tx Tx, key, workflowID str
 		}
 	}
 
+	// A message consumed before migration 121 has no step ID. COALESCE counts it as
+	// taken at step 0, so only a full rewind drops the step that took it.
 	if batch.KeepMessages {
 		// Mark messages taken at or after the rewind point as unread again. Unread
 		// messages and created_at_epoch_ms stay, so the replay takes them oldest first
 		// by millisecond. Messages created in the same millisecond have no defined order.
 		unreadQuery := s.RenderSQL(`UPDATE %snotifications
 			SET consumed = false, consumed_by_function_id = NULL
-			WHERE destination_uuid = $1 AND consumed_by_function_id >= $2`+eventsKey, schemaPrefix)
+			WHERE destination_uuid = $1 AND COALESCE(consumed_by_function_id, 0) >= $2`+eventsKey, schemaPrefix)
 		if _, err := tx.Exec(ctx, unreadQuery, stepArgs...); err != nil {
 			return fmt.Errorf("failed to restore consumed notifications for workflow %s: %w", workflowID, err)
 		}
 	} else {
 		// Delete messages consumed or received after the rewind point
 		consumedQuery := s.RenderSQL(`DELETE FROM %snotifications
-			WHERE destination_uuid = $1 AND (consumed_by_function_id >= $2 OR consumed = false)`+eventsKey, schemaPrefix)
+			WHERE destination_uuid = $1 AND (COALESCE(consumed_by_function_id, 0) >= $2 OR consumed = false)`+eventsKey, schemaPrefix)
 		if _, err := tx.Exec(ctx, consumedQuery, stepArgs...); err != nil {
 			return fmt.Errorf("failed to delete consumed notifications for workflow %s: %w", workflowID, err)
 		}

@@ -6277,7 +6277,8 @@ func WithRewindStartStep(startStep uint) RewindWorkflowOption {
 // dropped step took becomes unread again, and a message that was unread stays unread, so
 // the replay receives each of them once, oldest first by the millisecond they were sent.
 // Messages sent in the same millisecond have no defined order. A message taken below the
-// cut stays taken. Without this option the rewind deletes both kinds.
+// cut stays taken. Without this option the rewind deletes both kinds. A message taken by a
+// DBOS version that did not record the step stays taken unless the rewind starts at step 0.
 func WithRewindKeepMessages() RewindWorkflowOption {
 	return func(o *models.RewindWorkflowInput) {
 		o.KeepMessages = true

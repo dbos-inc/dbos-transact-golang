@@ -13792,6 +13792,100 @@ func TestRewind(t *testing.T) {
 		return consumed, unread
 	}
 
+	// forgetRecvStep makes the received message look like one received before migration
+	// 121, which recorded no step ID.
+	forgetRecvStep := func(t *testing.T, workflowID string) {
+		t.Helper()
+		rawExec(t, dbosCtx,
+			`UPDATE %snotifications SET consumed_by_function_id = NULL WHERE destination_uuid = $1 AND consumed = true`, workflowID)
+	}
+
+	// runKeepOnce runs keepOnceWorkflow to success on the message "old", which it then
+	// makes look like one received before migration 121. It returns the workflow ID.
+	runKeepOnce := func(t *testing.T, opts ...SendOption) string {
+		t.Helper()
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, keepOnceWorkflow, "", WithWorkflowID(workflowID))
+		require.NoError(t, err)
+		require.NoError(t, Send(dbosCtx, workflowID, "old", "inbox", opts...))
+		got, err := handle.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "old", got)
+		forgetRecvStep(t, workflowID)
+		return workflowID
+	}
+
+	// replayResult returns what the rewound workflow's replay returned.
+	replayResult := func(t *testing.T, workflowID string) string {
+		t.Helper()
+		replayed, err := RetrieveWorkflow[string](dbosCtx, workflowID)
+		require.NoError(t, err)
+		result, err := replayed.GetResult()
+		require.NoError(t, err)
+		return result
+	}
+
+	t.Run("KeepMessagesOnAFullRewindRestoresAMessageWithNoRecordedStep", func(t *testing.T) {
+		workflowID := runKeepWorkflow(t)
+		forgetRecvStep(t, workflowID)
+
+		_, err := RewindWorkflow[string](dbosCtx, workflowID, WithRewindKeepMessages())
+		require.NoError(t, err)
+
+		assert.Equal(t, "a,b", replayResult(t, workflowID), "the replay received both messages in the order they were sent")
+	})
+
+	t.Run("KeepMessagesOnAPartialRewindLeavesAMessageWithNoRecordedStep", func(t *testing.T) {
+		workflowID := runKeepWorkflow(t)
+		forgetRecvStep(t, workflowID)
+
+		// The cut is past the recv, so the replay reads "a" from the recorded step.
+		_, err := RewindWorkflow[string](dbosCtx, workflowID, WithRewindStartStep(1), WithRewindKeepMessages())
+		require.NoError(t, err)
+
+		assert.Equal(t, "a,b", replayResult(t, workflowID), "the message the recorded step received is not delivered again")
+	})
+
+	t.Run("PartialRewindLeavesAMessageWithNoRecordedStep", func(t *testing.T) {
+		workflowID := runKeepWorkflow(t)
+		forgetRecvStep(t, workflowID)
+
+		_, err := RewindWorkflow[string](dbosCtx, workflowID, WithRewindStartStep(1))
+		require.NoError(t, err)
+		consumed, _ := notificationCounts(t, workflowID)
+		assert.Equal(t, 1, consumed, "the step that received it is not known to be dropped")
+
+		require.NoError(t, Send(dbosCtx, workflowID, "c", "inbox"))
+		assert.Equal(t, "a,c", replayResult(t, workflowID))
+	})
+
+	t.Run("FullRewindDeletesAMessageWithNoRecordedStep", func(t *testing.T) {
+		workflowID := runKeepOnce(t)
+
+		_, err := RewindWorkflow[string](dbosCtx, workflowID)
+		require.NoError(t, err)
+		consumed, unread := notificationCounts(t, workflowID)
+		assert.Equal(t, 0, consumed)
+		assert.Equal(t, 0, unread)
+
+		require.NoError(t, Send(dbosCtx, workflowID, "new", "inbox"))
+		require.Equal(t, "new", replayResult(t, workflowID))
+
+		_, err = RewindWorkflow[string](dbosCtx, workflowID, WithRewindKeepMessages())
+		require.NoError(t, err)
+		assert.Equal(t, "new", replayResult(t, workflowID), "the deleted message does not come back")
+	})
+
+	t.Run("FullRewindAcceptsTheIdempotencyKeyOfAMessageWithNoRecordedStep", func(t *testing.T) {
+		workflowID := runKeepOnce(t, WithIdempotencyKey("approval"))
+
+		_, err := RewindWorkflow[string](dbosCtx, workflowID)
+		require.NoError(t, err)
+		require.NoError(t, Send(dbosCtx, workflowID, "again", "inbox", WithIdempotencyKey("approval")))
+
+		assert.Equal(t, "again", replayResult(t, workflowID), "the send after the rewind is not dropped as a repeat")
+	})
+
 	t.Run("KeepMessagesRedeliversAMessageADiscardedStepReceived", func(t *testing.T) {
 		keepOnceRuns.Store(0)
 		workflowID := uuid.NewString()
@@ -14128,6 +14222,37 @@ func TestRewindWorkflows(t *testing.T) {
 			assert.Equal(t, 0, rawQueryInt(t, dbosCtx,
 				`SELECT COUNT(*) FROM %snotifications WHERE destination_uuid = $1 AND consumed = false`, id))
 		}
+	})
+
+	t.Run("KeepMessagesRestoresAMessageWithNoRecordedStepOnlyAtCutZero", func(t *testing.T) {
+		// The recv is step 1. One workflow is rewound in full, the other past the recv.
+		ids := []string{uuid.NewString(), uuid.NewString()}
+		for i, id := range ids {
+			handle, err := RunWorkflow(dbosCtx, stepThenRecv, "", WithWorkflowID(id))
+			require.NoError(t, err)
+			require.NoError(t, Send(dbosCtx, id, fmt.Sprintf("msg-%d", i), "inbox"))
+			_, err = handle.GetResult()
+			require.NoError(t, err)
+			// A message received before migration 121 has no step ID.
+			rawExec(t, dbosCtx,
+				`UPDATE %snotifications SET consumed_by_function_id = NULL WHERE destination_uuid = $1`, id)
+		}
+
+		require.NoError(t, dbosCtx.(*dbosContext).RewindWorkflows(sysdb.RewindWorkflowsDBInput{
+			WorkflowIDs: ids, StartSteps: []int{0, 2}, KeepMessages: true,
+		}))
+
+		for i, id := range ids {
+			handle, err := RetrieveWorkflow[string](dbosCtx, id)
+			require.NoError(t, err)
+			got, err := handle.GetResult()
+			require.NoError(t, err)
+			assert.Equal(t, fmt.Sprintf("msg-%d", i), got)
+		}
+		// The full rewind's replay recorded its step. The other message was left as it was.
+		recorded := `SELECT COUNT(*) FROM %snotifications WHERE destination_uuid = $1 AND consumed_by_function_id = 1`
+		assert.Equal(t, 1, rawQueryInt(t, dbosCtx, recorded, ids[0]))
+		assert.Equal(t, 0, rawQueryInt(t, dbosCtx, recorded, ids[1]))
 	})
 
 	t.Run("RefusesAnUnfinishedWorkflow", func(t *testing.T) {
