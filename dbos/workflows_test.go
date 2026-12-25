@@ -8442,6 +8442,37 @@ func TestSleep(t *testing.T) {
 	})
 }
 
+// A wait for a result ends at its timeout or cancellation, however long the polling interval.
+func TestGetResultEndsDuringThePollingInterval(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	blocked := func(ctx Context, _ string) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	RegisterWorkflow(dbosCtx, blocked)
+	require.NoError(t, Launch(dbosCtx))
+	running, err := RunWorkflow(dbosCtx, blocked, "")
+	require.NoError(t, err)
+
+	const interval = 5 * time.Second
+	for name, workflowID := range map[string]string{"RunningWorkflow": running.GetWorkflowID(), "MissingWorkflow": uuid.NewString()} {
+		t.Run(name, func(t *testing.T) {
+			start := time.Now()
+			_, err := newWorkflowPollingHandle[string](dbosCtx, workflowID, "").GetResult(WithHandleTimeout(100*time.Millisecond), WithHandlePollingInterval(interval))
+			require.ErrorIs(t, err, ErrTimeout)
+			assert.Less(t, time.Since(start), interval/2)
+
+			cancellable, cancel := WithCancel(dbosCtx)
+			time.AfterFunc(100*time.Millisecond, cancel)
+			start = time.Now()
+			_, err = newWorkflowPollingHandle[string](cancellable, workflowID, "").GetResult(WithHandlePollingInterval(interval))
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Less(t, time.Since(start), interval/2)
+		})
+	}
+	require.NoError(t, CancelWorkflow(dbosCtx, running.GetWorkflowID()))
+}
+
 func TestWorkflowTimeout(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
 
