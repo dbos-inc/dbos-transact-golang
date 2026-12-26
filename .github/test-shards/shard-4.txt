@@ -93,6 +93,7 @@ TestWaitWorkflowSharded
 TestWorkflowErrorSerializationRoundTrip
 TestWorkflowExecutionMismatch
 TestSetWorkflowPriority
+TestSetWorkflowPriorityRollsBackWithItsStep
 TestWorkflowQueues
 TestWorkflowsRegistration
 TestWrappedCauseSurvivesDBRoundTrip

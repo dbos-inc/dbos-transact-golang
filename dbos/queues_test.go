@@ -3179,8 +3179,54 @@ func TestSetWorkflowPriority(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, WorkflowStatusDelayed, after.Status)
 		assert.Equal(t, 0, after.Priority)
+		assert.False(t, after.DelayUntil.IsZero())
+		assert.True(t, after.DelayUntil.Equal(before.DelayUntil), "delay moved from %v to %v", before.DelayUntil, after.DelayUntil)
 		assert.True(t, after.UpdatedAt.After(before.UpdatedAt), "updated_at %v did not move from %v", after.UpdatedAt, before.UpdatedAt)
 		require.NoError(t, CancelWorkflow(dbosCtx, handle.GetWorkflowID()))
+
+		// A cancelled workflow keeps its priority.
+		require.NoError(t, SetWorkflowPriority(dbosCtx, handle.GetWorkflowID(), 3))
+		assert.Equal(t, 0, priorityOf(t, handle))
+	})
+
+	t.Run("DelayedWorkflowStartsByNewPriority", func(t *testing.T) {
+		started.Clear()
+		release.Clear()
+		blockerHandle, err := RunWorkflow(dbosCtx, blocker, "", WithQueue(queue))
+		require.NoError(t, err)
+		started.Wait()
+		defer release.Set()
+		mu.Lock()
+		order = nil
+		mu.Unlock()
+
+		var handles []WorkflowHandle[int]
+		for i, priority := range []uint{3, 5} {
+			handle, err := RunWorkflow(dbosCtx, tracked, i+1, WithQueue(queue), WithPriority(priority), WithDelay(3*time.Second))
+			require.NoError(t, err)
+			handles = append(handles, handle)
+		}
+		require.NoError(t, SetWorkflowPriority(dbosCtx, handles[1].GetWorkflowID(), 1))
+		status, err := handles[1].GetStatus()
+		require.NoError(t, err)
+		require.Equal(t, WorkflowStatusDelayed, status.Status)
+
+		for _, handle := range handles {
+			require.Eventually(t, func() bool {
+				status, err := handle.GetStatus()
+				return err == nil && status.Status == WorkflowStatusEnqueued
+			}, 30*time.Second, 50*time.Millisecond)
+		}
+		release.Set()
+		_, err = blockerHandle.GetResult()
+		require.NoError(t, err)
+		for _, handle := range handles {
+			_, err := handle.GetResult()
+			require.NoError(t, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, []int{2, 1}, order)
 	})
 
 	t.Run("MaximumValue", func(t *testing.T) {
@@ -3216,6 +3262,62 @@ func TestSetWorkflowPriority(t *testing.T) {
 		assert.Equal(t, 9, priorityOf(t, target))
 		require.NoError(t, CancelWorkflow(dbosCtx, target.GetWorkflowID()))
 	})
+}
+
+// stepRecordFailurePool fails the insert that records the step named step.
+type stepRecordFailurePool struct {
+	sysdb.Pool
+	step string
+}
+
+func (p *stepRecordFailurePool) BeginTx(ctx context.Context, opts sysdb.TxOptions) (sysdb.Tx, error) {
+	tx, err := p.Pool.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &stepRecordFailureTx{Tx: tx, step: p.step}, nil
+}
+
+type stepRecordFailureTx struct {
+	sysdb.Tx
+	step string
+}
+
+func (t *stepRecordFailureTx) Exec(ctx context.Context, query string, args ...any) (sysdb.Result, error) {
+	if strings.Contains(query, "operation_outputs") && slices.Contains(args, any(t.step)) {
+		return nil, errors.New("injected step record failure")
+	}
+	return t.Tx.Exec(ctx, query, args...)
+}
+
+// In a workflow, the new priority and the record of the step commit together.
+func TestSetWorkflowPriorityRollsBackWithItsStep(t *testing.T) {
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+	db := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	db.SetPool(&stepRecordFailurePool{Pool: db.Pool(), step: "DBOS.setWorkflowPriority"})
+
+	echo := func(ctx Context, in string) (string, error) { return in, nil }
+	prioritize := func(ctx Context, target string) (string, error) {
+		return "", SetWorkflowPriority(ctx, target, 7)
+	}
+	RegisterWorkflow(dbosCtx, echo)
+	RegisterWorkflow(dbosCtx, prioritize)
+	queue, err := RegisterQueue(dbosCtx, "set-priority-rollback-queue")
+	require.NoError(t, err)
+	require.NoError(t, Launch(dbosCtx))
+
+	target, err := RunWorkflow(dbosCtx, echo, "", WithQueue(queue), WithPriority(5), WithDelay(time.Hour))
+	require.NoError(t, err)
+
+	handle, err := RunWorkflow(dbosCtx, prioritize, target.GetWorkflowID())
+	require.NoError(t, err)
+	_, err = handle.GetResult()
+	require.ErrorContains(t, err, "injected step record failure")
+
+	status, err := target.GetStatus()
+	require.NoError(t, err)
+	assert.Equal(t, 5, status.Priority)
+	require.NoError(t, CancelWorkflow(dbosCtx, target.GetWorkflowID()))
 }
 
 func TestDatabaseBackedQueues(t *testing.T) {
