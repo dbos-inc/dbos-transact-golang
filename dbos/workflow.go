@@ -6077,6 +6077,51 @@ func SetWorkflowDelay(ctx Client, workflowID string, opts ...SetWorkflowDelayOpt
 	return ctx.SetWorkflowDelay(ctx, workflowID, opts...)
 }
 
+func (c *dbosContext) SetWorkflowPriority(_ Client, workflowID string, priority uint) error {
+	if host, client := c.boundWorkflow(); host != nil {
+		return clientStepErr(host, "setWorkflowPriority", func() error {
+			return client.SetWorkflowPriority(client, workflowID, priority)
+		})
+	}
+	if c.conductorClient != nil {
+		return conductorRefusal("SetWorkflowPriority")
+	}
+	// The priority column is a 32-bit integer on Postgres and CockroachDB.
+	if priority > math.MaxInt32 {
+		return models.NewInvalidOptionError(fmt.Sprintf("priority %d exceeds maximum allowed value %d", priority, math.MaxInt32))
+	}
+	input := sysdb.SetWorkflowPriorityDBInput{WorkflowID: workflowID, Priority: int(priority)}
+
+	workflowState, ok := c.Value(workflowStateKey).(*workflowState)
+	isWithinWorkflow := ok && workflowState != nil
+	if isWithinWorkflow {
+		_, err := runAsTxnOrStep(c, c.systemDB.Sharded(), func(ctx context.Context, tx Tx) (any, error) {
+			input.Tx = tx
+			return nil, c.systemDB.SetWorkflowPriority(ctx, input)
+		}, WithStepName("DBOS.setWorkflowPriority"))
+		return err
+	}
+	return sysdb.Retry(c, func() error {
+		return c.systemDB.SetWorkflowPriority(c, input)
+	}, sysdb.WithRetrierLogger(c.logger))
+}
+
+// SetWorkflowPriority changes the priority of a workflow that waits in a queue.
+// Lower values start first. A workflow enqueued without a priority has priority 0,
+// and the largest value is math.MaxInt32.
+// Only affects workflows in the ENQUEUED or DELAYED status. A workflow in another
+// status, or an ID with no workflow, is left as it is, with no error.
+//
+// Example:
+//
+//	err := dbos.SetWorkflowPriority(ctx, workflowID, 1)
+func SetWorkflowPriority(ctx Client, workflowID string, priority uint) error {
+	if ctx == nil {
+		return errors.New("ctx cannot be nil")
+	}
+	return ctx.SetWorkflowPriority(ctx, workflowID, priority)
+}
+
 func (c *dbosContext) DeleteWorkflow(_ Client, workflowID string, opts ...DeleteWorkflowOption) error {
 	return c.deleteWorkflows("deleteWorkflow", []string{workflowID}, opts)
 }

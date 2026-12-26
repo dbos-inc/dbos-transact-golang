@@ -303,6 +303,7 @@ func TestConductorClientEveryMethod(t *testing.T) {
 		"CancelWorkflows":       {sends, func(c Client) error { return c.CancelWorkflows(c, []string{"wf"}) }},
 		"SetWorkflowAttributes": {sends, func(c Client) error { return c.SetWorkflowAttributes(c, "wf", map[string]any{"a": 1}) }},
 		"SetWorkflowDelay":      {sends, func(c Client) error { return c.SetWorkflowDelay(c, "wf", WithDelayUntil(never)) }},
+		"SetWorkflowPriority":   {refuses, func(c Client) error { return c.SetWorkflowPriority(c, "wf", 1) }},
 		"ResumeWorkflow": {sends, func(c Client) error {
 			_, err := c.ResumeWorkflow(c, "wf")
 			return err

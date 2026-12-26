@@ -248,6 +248,7 @@ type Client interface {
 	CancelWorkflows(_ Client, workflowIDs []string, opts ...CancelWorkflowOption) error                                      // Cancel multiple workflows, and with WithCancelChildren their descendants
 	SetWorkflowAttributes(_ Client, workflowID string, attributes map[string]any, opts ...SetWorkflowAttributesOption) error // Replace attributes (nil clears them), or shallow-merge with WithMergeAttributes
 	SetWorkflowDelay(_ Client, workflowID string, opts ...SetWorkflowDelayOption) error                                      // Set or update the delay on a DELAYED workflow
+	SetWorkflowPriority(_ Client, workflowID string, priority uint) error                                                    // Change the priority of an ENQUEUED or DELAYED workflow
 	ResumeWorkflow(_ Client, workflowID string, opts ...ResumeWorkflowOption) (WorkflowHandle[any], error)                   // Resume a cancelled workflow
 	ResumeWorkflows(_ Client, workflowIDs []string, opts ...ResumeWorkflowOption) ([]WorkflowHandle[any], error)             // Resume multiple workflows in a single DB round-trip
 	RewindWorkflow(_ Client, workflowID string, opts ...RewindWorkflowOption) (WorkflowHandle[any], error)                   // Drop a workflow's history from a step onwards and re-run it under the same ID

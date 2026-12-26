@@ -121,6 +121,7 @@ type SystemDatabase interface {
 
 	// Queues
 	SetWorkflowDelay(ctx context.Context, input SetWorkflowDelayDBInput) error
+	SetWorkflowPriority(ctx context.Context, input SetWorkflowPriorityDBInput) error
 	TransitionDelayedWorkflows(ctx context.Context) error
 	CancelTimedOutWorkflows(ctx context.Context, input CancelTimedOutWorkflowsDBInput) ([]TimedOutWorkflow, error)
 	DebounceDelayedWorkflow(ctx context.Context, input DebounceDelayedWorkflowDBInput) (*DebounceResult, error)
@@ -6373,6 +6374,38 @@ func (s *SysDB) SetWorkflowDelay(ctx context.Context, input SetWorkflowDelayDBIn
 		_, err := s.pool.Exec(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("failed to set workflow delay: %w", err)
+		}
+	}
+	return nil
+}
+
+type SetWorkflowPriorityDBInput struct {
+	WorkflowID string
+	Priority   int
+	Tx         Tx
+}
+
+// SetWorkflowPriority updates the priority of an ENQUEUED or DELAYED workflow.
+func (s *SysDB) SetWorkflowPriority(ctx context.Context, input SetWorkflowPriorityDBInput) error {
+	key, err := s.keyOf(ctx, input.WorkflowID)
+	if err != nil {
+		return err
+	}
+	args := []any{input.Priority, input.WorkflowID, models.WorkflowStatusEnqueued, models.WorkflowStatusDelayed}
+	query := s.RenderSQL(`UPDATE %sworkflow_status
+		SET priority = $1, updated_at = %s
+		WHERE workflow_uuid = $2
+		  AND status IN ($3, $4)`+andKey(key, &args), s.dialect.SchemaPrefix(s.schema), s.dialect.NowMsSQL())
+
+	if input.Tx != nil {
+		_, err := input.Tx.Exec(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("failed to set workflow priority: %w", err)
+		}
+	} else {
+		_, err := s.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("failed to set workflow priority: %w", err)
 		}
 	}
 	return nil

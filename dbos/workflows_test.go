@@ -1235,6 +1235,8 @@ func TestSteps(t *testing.T) {
 				err = SetWorkflowAttributes(dbosStepCtx, input.TargetID, map[string]any{"k": "v"})
 			case "setWorkflowDelay":
 				err = SetWorkflowDelay(dbosStepCtx, input.TargetID, WithDelayDuration(time.Second))
+			case "setWorkflowPriority":
+				err = SetWorkflowPriority(dbosStepCtx, input.TargetID, 1)
 			case "deleteWorkflow":
 				err = DeleteWorkflow(dbosStepCtx, input.TargetID)
 			case "deleteWorkflows":
@@ -1718,6 +1720,7 @@ func TestSteps(t *testing.T) {
 			{"cancelWorkflows", "DBOS.cancelWorkflows"},
 			{"setWorkflowAttributes", "DBOS.updateWorkflowAttributes"},
 			{"setWorkflowDelay", "DBOS.setWorkflowDelay"},
+			{"setWorkflowPriority", "DBOS.setWorkflowPriority"},
 			{"deleteWorkflow", "DBOS.deleteWorkflow"},
 			{"deleteWorkflows", "DBOS.deleteWorkflows"},
 			{"resumeWorkflow", "DBOS.resumeWorkflow"},
