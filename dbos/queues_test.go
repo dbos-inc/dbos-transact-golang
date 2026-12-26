@@ -11,7 +11,6 @@ import (
 	"os"
 	"reflect"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3265,37 +3264,16 @@ func TestSetWorkflowPriority(t *testing.T) {
 	})
 }
 
-// stepRecordFailurePool fails the insert that records the step named step.
-type stepRecordFailurePool struct {
-	sysdb.Pool
-	step string
-}
-
-func (p *stepRecordFailurePool) BeginTx(ctx context.Context, opts sysdb.TxOptions) (sysdb.Tx, error) {
-	tx, err := p.Pool.BeginTx(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	return &stepRecordFailureTx{Tx: tx, step: p.step}, nil
-}
-
-type stepRecordFailureTx struct {
-	sysdb.Tx
-	step string
-}
-
-func (t *stepRecordFailureTx) Exec(ctx context.Context, query string, args ...any) (sysdb.Result, error) {
-	if strings.Contains(query, "operation_outputs") && slices.Contains(args, any(t.step)) {
-		return nil, errors.New("injected step record failure")
-	}
-	return t.Tx.Exec(ctx, query, args...)
-}
-
 // In a workflow, the new priority and the record of the step commit together.
 func TestSetWorkflowPriorityRollsBackWithItsStep(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
 	db := dbosCtx.(*dbosContext).systemDB.(*sysdb.SysDB)
-	db.SetPool(&stepRecordFailurePool{Pool: db.Pool(), step: "DBOS.setWorkflowPriority"})
+	pool := &completionInsertHookPool{
+		Pool:  db.Pool(),
+		table: db.Dialect().SchemaPrefix(db.Schema()) + "operation_outputs",
+		hook:  func() error { return errors.New("injected step record failure") },
+	}
+	db.SetPool(pool)
 
 	echo := func(ctx Context, in string) (string, error) { return in, nil }
 	prioritize := func(ctx Context, target string) (string, error) {
@@ -3314,6 +3292,7 @@ func TestSetWorkflowPriorityRollsBackWithItsStep(t *testing.T) {
 	require.NoError(t, err)
 	_, err = handle.GetResult()
 	require.ErrorContains(t, err, "injected step record failure")
+	require.True(t, pool.fired.Load())
 
 	status, err := target.GetStatus()
 	require.NoError(t, err)

@@ -6108,7 +6108,7 @@ func (c *dbosContext) SetWorkflowPriority(_ Client, workflowID string, priority 
 
 // SetWorkflowPriority changes the priority of a workflow that waits in a queue.
 // Lower values start first. A workflow enqueued without a priority has priority 0,
-// and the highest value is math.MaxInt32.
+// and the largest value is math.MaxInt32.
 // Only affects workflows in the ENQUEUED or DELAYED status. A workflow in another
 // status, or an ID with no workflow, is left as it is, with no error.
 //
