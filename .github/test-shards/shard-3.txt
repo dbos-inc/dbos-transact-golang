@@ -48,6 +48,7 @@ TestRecoverPendingWorkflowsAnyVersion
 TestRecoveryReturnsEachWorkflowsExecutor
 TestRecvStaleExecutionRefusesOwnerCheckpoint
 TestRewind
+TestRewindConcurrentUpdate
 TestRunAsTransactionSharedSystemDB
 TestScheduleCRUD
 TestScheduleCronTimezone

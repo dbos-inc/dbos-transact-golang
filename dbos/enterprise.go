@@ -343,7 +343,7 @@ func (c *dbosContext) RewindWorkflows(input sysdb.RewindWorkflowsDBInput) error 
 	uncancellableCtx := WithoutCancel(c)
 	return sysdb.Retry(c, func() error {
 		return c.rewindWorkflows(uncancellableCtx, input, c.registeredDataSources())
-	}, sysdb.WithRetrierLogger(c.logger))
+	}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction))
 }
 
 // EncodeWorkflowInput encodes a workflow input in the named serialization, as an

@@ -1857,6 +1857,54 @@ func TestRewindDropsDataSourceCheckpoints(t *testing.T) {
 		require.Equal(t, 1, ub.countRows(t, `SELECT count(*) FROM kv WHERE k = 'second-2'`))
 	})
 
+	t.Run("RetriesAfterAConcurrentUpdate", func(t *testing.T) {
+		skipIfSqlite(t, "sqlite locks the whole database for a write, so it has no row conflict")
+		ctx := setupDBOS(t, setupDBOSOptions{dropDB: true})
+		ub := openUserBackend(t)
+		ub.dropCompletionTable(t)
+		ds := ub.register(t, ctx, "app")
+
+		var runs atomic.Int32
+		wf := func(dctx Context, _ string) (string, error) {
+			return RunAsTransaction(dctx, ds, func(c context.Context, tx Tx) (string, error) {
+				n := runs.Add(1)
+				_, e := tx.Exec(c, ub.rw(`INSERT INTO kv (k, v) VALUES ($1, $2)`), fmt.Sprintf("run-%d", n), "v")
+				return fmt.Sprintf("run-%d", n), e
+			})
+		}
+		RegisterWorkflow(ctx, wf)
+		require.NoError(t, Launch(ctx))
+		ub.createAppTable(t)
+
+		wfID := uuid.NewString()
+		handle, err := RunWorkflow(ctx, wf, "", WithWorkflowID(wfID))
+		require.NoError(t, err)
+		_, err = handle.GetResult()
+		require.NoError(t, err)
+		countCheckpoints := fmt.Sprintf(`SELECT count(*) FROM %s WHERE workflow_id = $1`, ub.completionTable())
+
+		// The first try drops the checkpoint and then meets the conflict, so the
+		// second try finds none left to drop. CockroachDB blocks the status read, which
+		// comes before the drop.
+		errs := callsBlockedOnRow(t, ctx, updateToSuccess, wfID, func(cockroach bool) {
+			if !cockroach {
+				require.Equal(t, 0, ub.countRows(t, countCheckpoints, wfID))
+			}
+		}, func() error {
+			_, err := RewindWorkflow[string](ctx, wfID)
+			return err
+		})
+		require.NoError(t, errs[0])
+
+		rewound, err := RetrieveWorkflow[string](ctx, wfID)
+		require.NoError(t, err)
+		res, err := rewound.GetResult()
+		require.NoError(t, err)
+		require.Equal(t, "run-2", res)
+		require.Equal(t, int32(2), runs.Load())
+		require.Equal(t, 1, ub.countRows(t, countCheckpoints, wfID))
+	})
+
 	t.Run("RefusesActiveWorkflowBeforeDeleting", func(t *testing.T) {
 		ctx := setupDBOS(t, setupDBOSOptions{dropDB: true})
 		ub := openUserBackend(t)
