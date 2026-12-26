@@ -13901,6 +13901,225 @@ func TestRewind(t *testing.T) {
 	})
 }
 
+// callsBlockedOnRow runs lock on a workflow's row in an open transaction and starts
+// the calls. Once every call waits for that transaction, it runs whileBlocked, commits the
+// transaction, and returns the errors of the calls. lock names the table's schema as
+// %s and binds the workflow ID as $1.
+func callsBlockedOnRow(t *testing.T, ctx Context, lock, workflowID string, whileBlocked func(cockroach bool), calls ...func() error) []error {
+	t.Helper()
+	sdb := ctx.(*dbosContext).systemDB.(*sysdb.SysDB)
+	bg := context.Background()
+
+	cockroach := sdb.Dialect().Name() == sysdb.DialectCockroach
+
+	tx, err := sdb.Pool().BeginTx(bg, TxOptions{})
+	require.NoError(t, err)
+	defer tx.Rollback(bg)
+	_, err = tx.Exec(bg, fmt.Sprintf(lock, sdb.Dialect().SchemaPrefix(sdb.Schema())), workflowID)
+	require.NoError(t, err)
+
+	// Counts the sessions that wait for the transaction, directly or behind another waiter.
+	var blocked string
+	var args []any
+	if cockroach {
+		blocked = `SELECT count(DISTINCT txn_id) FROM crdb_internal.cluster_locks WHERE NOT granted AND database_name = current_database()`
+	} else {
+		var holder int
+		require.NoError(t, tx.QueryRow(bg, `SELECT pg_backend_pid()`).Scan(&holder))
+		blocked = `WITH RECURSIVE waiting(pid) AS (
+				SELECT pid FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid))
+				UNION
+				SELECT a.pid FROM pg_stat_activity a JOIN waiting w ON w.pid = ANY(pg_blocking_pids(a.pid))
+			) SELECT count(*) FROM waiting`
+		args = []any{holder}
+	}
+
+	done := make([]chan error, len(calls))
+	for i, call := range calls {
+		done[i] = make(chan error, 1)
+		go func() { done[i] <- call() }()
+	}
+
+	require.Eventually(t, func() bool {
+		var waiting int
+		if err := sdb.Pool().QueryRow(bg, blocked, args...).Scan(&waiting); err != nil {
+			t.Log(err)
+			return false
+		}
+		return waiting >= len(calls)
+	}, 10*time.Second, 10*time.Millisecond, "the calls never blocked")
+	if whileBlocked != nil {
+		whileBlocked(cockroach)
+	}
+	require.NoError(t, tx.Commit(bg))
+
+	errs := make([]error, len(calls))
+	for i := range done {
+		select {
+		case errs[i] = <-done[i]:
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "a call never returned")
+		}
+	}
+	return errs
+}
+
+// Locks for callsBlockedOnRow: one writes the row, as a concurrent change does, and one
+// only holds it.
+const (
+	updateToSuccess = `UPDATE %sworkflow_status SET status = 'SUCCESS', updated_at = updated_at + 1 WHERE workflow_uuid = $1`
+	updateToPending = `UPDATE %sworkflow_status SET status = 'PENDING', updated_at = updated_at + 1 WHERE workflow_uuid = $1`
+	holdRow         = `SELECT workflow_uuid FROM %sworkflow_status WHERE workflow_uuid = $1 FOR UPDATE`
+)
+
+func TestRewindConcurrentUpdate(t *testing.T) {
+	skipIfSqlite(t, "sqlite locks the whole database for a write, so it has no row conflict")
+	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
+
+	var runs atomic.Int32
+	counted := func(ctx Context, _ string) (int32, error) {
+		return RunAsStep(ctx, func(context.Context) (int32, error) {
+			return runs.Add(1), nil
+		})
+	}
+	RegisterWorkflow(dbosCtx, counted, WithWorkflowName("concurrentUpdateRewind"))
+
+	// Blocks on every run but its first, so a rewound run stays active.
+	var ran sync.Map
+	release := make(chan struct{})
+	held := func(ctx Context, _ string) (string, error) {
+		workflowID, err := GetWorkflowID(ctx)
+		if err != nil {
+			return "", err
+		}
+		if _, rerun := ran.LoadOrStore(workflowID, true); rerun {
+			<-release
+		}
+		return RunAsStep(ctx, func(context.Context) (string, error) { return "done", nil })
+	}
+	RegisterWorkflow(dbosCtx, held, WithWorkflowName("concurrentRewinds"))
+
+	client, err := NewClient(context.Background(), ClientConfig{DatabaseURL: getDatabaseURL(), AppName: "test-app"})
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(client, 30*time.Second) })
+	rewindsOnABoundClient := func(ctx Context, target string) (string, error) {
+		_, err := RewindWorkflow[int32](BindWorkflowContext(client, ctx), target)
+		return "", err
+	}
+	RegisterWorkflow(dbosCtx, rewindsOnABoundClient, WithWorkflowName("rewindsOnABoundClient"))
+
+	require.NoError(t, Launch(dbosCtx))
+	t.Cleanup(func() { close(release) })
+
+	// run starts a workflow, waits for it to succeed, and returns its ID and result.
+	run := func(t *testing.T) (string, int32) {
+		t.Helper()
+		workflowID := uuid.NewString()
+		handle, err := RunWorkflow(dbosCtx, counted, "", WithWorkflowID(workflowID))
+		require.NoError(t, err)
+		first, err := handle.GetResult()
+		require.NoError(t, err)
+		return workflowID, first
+	}
+	// rerunResult waits for a rewound workflow and returns its result.
+	rerunResult := func(t *testing.T, workflowID string) int32 {
+		t.Helper()
+		handle, err := RetrieveWorkflow[int32](dbosCtx, workflowID)
+		require.NoError(t, err)
+		result, err := handle.GetResult()
+		require.NoError(t, err)
+		return result
+	}
+
+	rewinds := map[string]func(workflowID string) error{
+		"RewindWorkflow": func(workflowID string) error {
+			_, err := RewindWorkflow[int32](dbosCtx, workflowID)
+			return err
+		},
+		"RewindWorkflows": func(workflowID string) error {
+			return dbosCtx.(*dbosContext).RewindWorkflows(sysdb.RewindWorkflowsDBInput{
+				WorkflowIDs: []string{workflowID},
+				StartSteps:  []int{0},
+			})
+		},
+	}
+	for name, rewind := range rewinds {
+		t.Run(name, func(t *testing.T) {
+			t.Run("Retries", func(t *testing.T) {
+				workflowID, first := run(t)
+				errs := callsBlockedOnRow(t, dbosCtx, updateToSuccess, workflowID, nil, func() error {
+					return rewind(workflowID)
+				})
+				require.NoError(t, errs[0])
+				assert.Equal(t, first+1, rerunResult(t, workflowID), "the rewound workflow runs its step again")
+			})
+
+			t.Run("RefusesAWorkflowTheUpdateMadeActive", func(t *testing.T) {
+				workflowID, first := run(t)
+				errs := callsBlockedOnRow(t, dbosCtx, updateToPending, workflowID, nil, func() error {
+					return rewind(workflowID)
+				})
+				require.ErrorContains(t, errs[0], "cannot rewind workflow "+workflowID)
+
+				steps, err := GetWorkflowSteps(dbosCtx, workflowID)
+				require.NoError(t, err)
+				assert.Len(t, steps, 1)
+				wfs, err := ListWorkflows(dbosCtx, WithFilterWorkflowIDs(workflowID))
+				require.NoError(t, err)
+				require.Len(t, wfs, 1)
+				assert.Equal(t, WorkflowStatusPending, wfs[0].Status)
+				assert.Equal(t, first, runs.Load())
+			})
+
+			t.Run("RefusesASecondRewindWhileTheRerunIsActive", func(t *testing.T) {
+				workflowID := uuid.NewString()
+				handle, err := RunWorkflow(dbosCtx, held, "", WithWorkflowID(workflowID))
+				require.NoError(t, err)
+				_, err = handle.GetResult()
+				require.NoError(t, err)
+
+				call := func() error { return rewind(workflowID) }
+				errs := callsBlockedOnRow(t, dbosCtx, holdRow, workflowID, nil, call, call)
+				if errs[0] != nil {
+					errs[0], errs[1] = errs[1], errs[0]
+				}
+				require.NoError(t, errs[0])
+				require.ErrorContains(t, errs[1], "cannot rewind workflow "+workflowID)
+			})
+		})
+	}
+
+	t.Run("RetriesABulkRewindOfTwoWorkflows", func(t *testing.T) {
+		firstID, first := run(t)
+		secondID, second := run(t)
+		errs := callsBlockedOnRow(t, dbosCtx, updateToSuccess, secondID, nil, func() error {
+			return dbosCtx.(*dbosContext).RewindWorkflows(sysdb.RewindWorkflowsDBInput{
+				WorkflowIDs: []string{firstID, secondID},
+				StartSteps:  []int{0, 0},
+			})
+		})
+		require.NoError(t, errs[0])
+
+		// The two reruns take the next two counts, in either order.
+		results := []int32{rerunResult(t, firstID), rerunResult(t, secondID)}
+		assert.ElementsMatch(t, []int32{second + 1, second + 2}, results, "both run again, after %d and %d", first, second)
+	})
+
+	t.Run("RetriesThroughAClientBoundToAWorkflow", func(t *testing.T) {
+		workflowID, first := run(t)
+		errs := callsBlockedOnRow(t, dbosCtx, updateToSuccess, workflowID, nil, func() error {
+			handle, err := RunWorkflow(dbosCtx, rewindsOnABoundClient, workflowID)
+			if err != nil {
+				return err
+			}
+			_, err = handle.GetResult()
+			return err
+		})
+		require.NoError(t, errs[0])
+		assert.Equal(t, first+1, rerunResult(t, workflowID))
+	})
+}
+
 func TestRewindWorkflows(t *testing.T) {
 	dbosCtx := setupDBOS(t, setupDBOSOptions{dropDB: true, checkLeaks: true})
 

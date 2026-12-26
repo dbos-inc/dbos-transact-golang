@@ -6428,7 +6428,7 @@ func (c *dbosContext) RewindWorkflow(_ Client, workflowID string, opts ...Rewind
 		uncancellableCtx := WithoutCancel(c)
 		err = sysdb.Retry(c, func() error {
 			return c.rewindWorkflows(uncancellableCtx, dbInput, dataSources)
-		}, sysdb.WithRetrierLogger(c.logger))
+		}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction))
 	}
 	if err != nil {
 		return nil, err
