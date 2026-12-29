@@ -3,9 +3,7 @@ package sysdb
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
-	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -159,15 +157,9 @@ func OpenSQLitePool(ctx context.Context, databaseURL string) (*sql.DB, error) {
 // owns its lifecycle and PRAGMA configuration); otherwise the function opens
 // a fresh pool from databaseURL and applies default PRAGMAs.
 // Either way it runs SQLite migrations, or verifies them under skipMigrations.
-func newSqliteSystemDatabase(encodeScheduledInput func(context.Context, string, string, time.Time, json.RawMessage) (*string, string, error),
-
-	ctx context.Context,
-	databaseURL, databaseSchema string,
-	customDB *sql.DB,
-	logger *slog.Logger,
-	appName string,
-	skipMigrations bool,
-) (SystemDatabase, error) {
+func newSqliteSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (SystemDatabase, error) {
+	customDB, databaseURL := inputs.CustomSqliteDB, inputs.DatabaseURL
+	logger, skipMigrations := inputs.Logger, inputs.SkipMigrations
 	// The driver is required even with a custom handle: error classification
 	// (retryable/contention/constraint) needs its ErrorCode extractor.
 	if _, err := registeredSQLiteDriver(); err != nil {
@@ -223,19 +215,7 @@ func newSqliteSystemDatabase(encodeScheduledInput func(context.Context, string, 
 		closeIfOwned()
 		return nil, fmt.Errorf("failed to ping sqlite database: %v", err)
 	}
-	return &SysDB{
-		pool:                 NewSQLPool(db),
-		dialect:              SqliteDialect{},
-		appName:              appName,
-		RecvNotifier:         newNotifyRegistry(_DBOS_NOTIFICATIONS_CHANNEL, false),
-		EventNotifier:        newNotifyRegistry(_DBOS_WORKFLOW_EVENTS_CHANNEL, false),
-		streamNotifier:       newNotifyRegistry(_DBOS_STREAMS_CHANNEL, false),
-		notificationLoopDone: make(chan struct{}),
-		logger:               logger.With("service", "system_database"),
-		schema:               databaseSchema,
-		encodeScheduledInput: encodeScheduledInput,
-		customPool:           customDB != nil,
-	}, nil
+	return newPollingSystemDatabase(inputs, NewSQLPool(db), SqliteDialect{}, customDB != nil), nil
 }
 
 func withSqliteTxlockImmediate(dsn string) string {

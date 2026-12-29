@@ -1087,7 +1087,27 @@ func applyCockroachMigration10(ctx context.Context, tx pgx.Tx, schema, sanitized
 	return nil
 }
 
+// SystemDatabaseBackend connects DBOS to a caller-owned SQL system database.
+// Pool and Dialect must be safe for concurrent use and refer to the same
+// database throughout the lifetime of the context. DBOS never closes the pool.
+// The dialect must support polling (SupportsListenNotify returns false).
+type SystemDatabaseBackend interface {
+	Pool() Pool
+	Dialect() Dialect
+	// Migrate brings schema up to date, including on concurrent launches.
+	Migrate(ctx context.Context, schema string) error
+	// VerifyMigrations checks schema without changing it. Clients and contexts
+	// with SkipMigrations set call this instead of Migrate.
+	VerifyMigrations(ctx context.Context, schema string) error
+}
+
+func nilBackendValue(v any) bool {
+	rv := reflect.ValueOf(v)
+	return v == nil || (rv.Kind() == reflect.Pointer && rv.IsNil())
+}
+
 type NewSystemDatabaseInput struct {
+	Backend                      SystemDatabaseBackend
 	DatabaseURL                  string
 	DatabaseSchema               string
 	CustomPool                   *pgxpool.Pool
@@ -1207,6 +1227,31 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 		return nil, fmt.Errorf("customPool and customSqliteDB are mutually exclusive")
 	}
 
+	if backend := inputs.Backend; backend != nil {
+		if customPool != nil || customSqliteDB != nil || databaseURL != "" || inputs.Sharding != nil {
+			return nil, errors.New("a custom system database backend requires an unsharded database and no other connection settings")
+		}
+		if nilBackendValue(backend) {
+			return nil, errors.New("system database backend cannot be nil")
+		}
+		pool, dialect := backend.Pool(), backend.Dialect()
+		if nilBackendValue(pool) || nilBackendValue(dialect) || dialect.Name() == "" || dialect.SupportsListenNotify() {
+			return nil, errors.New("a custom system database backend requires a pool and a named dialect with LISTEN/NOTIFY disabled")
+		}
+		migrate, phase := backend.Migrate, "running system database migrations"
+		if inputs.SkipMigrations {
+			migrate, phase = backend.VerifyMigrations, "verifying system database migrations"
+		}
+		ctx = WithRetryDialect(ctx, dialect)
+		if err := Retry(ctx, func() error { return migrate(ctx, databaseSchema) }, WithRetrierLogger(logger)); err != nil {
+			return nil, startupError(ctx, inputs.StartupTimeout, phase, nil, fmt.Errorf("%s: %w", phase, err))
+		}
+		if err := pool.Ping(ctx); err != nil {
+			return nil, startupError(ctx, inputs.StartupTimeout, "pinging the system database", nil, err)
+		}
+		return newPollingSystemDatabase(inputs, pool, dialect, true), nil
+	}
+
 	sharded := inputs.Sharding != nil
 	if sharded {
 		if customSqliteDB != nil {
@@ -1221,7 +1266,7 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 
 	// Dispatch sqlite first
 	if customSqliteDB != nil {
-		systemDB, err := newSqliteSystemDatabase(inputs.EncodeScheduledInput, ctx, databaseURL, databaseSchema, customSqliteDB, logger, inputs.AppName, inputs.SkipMigrations)
+		systemDB, err := newSqliteSystemDatabase(ctx, inputs)
 		if err != nil {
 			return nil, startupError(ctx, inputs.StartupTimeout, "initializing the SQLite system database", nil, err)
 		}
@@ -1233,7 +1278,7 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 			return nil, err
 		}
 		if dialectName == DialectSQLite {
-			systemDB, err := newSqliteSystemDatabase(inputs.EncodeScheduledInput, ctx, databaseURL, databaseSchema, nil, logger, inputs.AppName, inputs.SkipMigrations)
+			systemDB, err := newSqliteSystemDatabase(ctx, inputs)
 			if err != nil {
 				return nil, startupError(ctx, inputs.StartupTimeout, "initializing the SQLite system database", nil, err)
 			}
@@ -1441,6 +1486,23 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 		sharding:                     sharding,
 		customPool:                   customPool != nil,
 	}, nil
+}
+
+func newPollingSystemDatabase(inputs NewSystemDatabaseInput, pool Pool, dialect Dialect, custom bool) *SysDB {
+	return &SysDB{
+		pool:                 pool,
+		dialect:              dialect,
+		isCockroachDB:        dialect.Name() == DialectCockroach,
+		appName:              inputs.AppName,
+		RecvNotifier:         newNotifyRegistry(_DBOS_NOTIFICATIONS_CHANNEL, false),
+		EventNotifier:        newNotifyRegistry(_DBOS_WORKFLOW_EVENTS_CHANNEL, false),
+		streamNotifier:       newNotifyRegistry(_DBOS_STREAMS_CHANNEL, false),
+		notificationLoopDone: make(chan struct{}),
+		logger:               inputs.Logger.With("service", "system_database"),
+		schema:               inputs.DatabaseSchema,
+		encodeScheduledInput: inputs.EncodeScheduledInput,
+		customPool:           custom,
+	}
 }
 
 func (s *SysDB) ListenNotifyPool() *pgxpool.Pool {
@@ -6751,7 +6813,7 @@ func (s *SysDB) dequeueWorkflows(ctx context.Context, input DequeueWorkflowsInpu
 	schemaPrefix := s.dialect.SchemaPrefix(s.schema)
 
 	rateLimitRemaining := func(limiter *models.RateLimiter, partitionScoped bool) (int, error) {
-		query := s.RenderSQL(`
+		query := fmt.Sprintf(`
 		SELECT COUNT(*)
 		FROM %sworkflow_status
 		WHERE queue_name = $1
@@ -6778,7 +6840,7 @@ func (s *SysDB) dequeueWorkflows(ctx context.Context, input DequeueWorkflowsInpu
 	}
 
 	pendingCount := func(partitionScoped bool) (int, error) {
-		query := s.RenderSQL(`
+		query := fmt.Sprintf(`
 			SELECT COUNT(*)
 			FROM %sworkflow_status
 			WHERE queue_name = $1 AND status = $2`, schemaPrefix)
@@ -6888,7 +6950,7 @@ func (s *SysDB) dequeueWorkflows(ctx context.Context, input DequeueWorkflowsInpu
 	}
 
 	queryArgs := []any{input.Queue.Name, models.WorkflowStatusEnqueued, input.ApplicationVersion}
-	query := s.RenderSQL(`
+	query := fmt.Sprintf(`
 			SELECT workflow_uuid
 			FROM %sworkflow_status
 			WHERE queue_name = $1
@@ -7004,7 +7066,7 @@ func (s *SysDB) dequeueWorkflows(ctx context.Context, input DequeueWorkflowsInpu
 		WHERE `+dialectAnyClause(s.dialect, "workflow_uuid", 5)+` AND status = $6`+claimClause+`
 		RETURNING workflow_uuid`, schemaPrefix)
 
-	claimedRows, err := tx.Query(ctx, s.dialect.RewriteQuery(updateQuery), claimArgs...)
+	claimedRows, err := tx.Query(ctx, updateQuery, claimArgs...)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to update workflows during dequeue: %w", err)
 	}
@@ -8951,7 +9013,14 @@ func WithRetryCondition(fns ...func(error, *slog.Logger) bool) RetryOption {
 	}
 }
 
-// Retry executes a function with Retry logic using functional optionsr
+type retryDialectKey struct{}
+
+// WithRetryDialect scopes transient error classification to one system database.
+func WithRetryDialect(ctx context.Context, d Dialect) context.Context {
+	return context.WithValue(ctx, retryDialectKey{}, d)
+}
+
+// Retry retries transient errors and any conditions supplied by the caller.
 func Retry(ctx context.Context, fn func() error, options ...RetryOption) error {
 	config := &retryConfig{
 		maxRetries:    -1,
@@ -8964,6 +9033,10 @@ func Retry(ctx context.Context, fn func() error, options ...RetryOption) error {
 			PostgresDialect{}.IsRetryable,
 			SqliteDialect{}.IsRetryable,
 		},
+	}
+
+	if d, ok := ctx.Value(retryDialectKey{}).(Dialect); ok {
+		config.retryConditionChain = []func(error, *slog.Logger) bool{d.IsRetryable}
 	}
 
 	// Apply options

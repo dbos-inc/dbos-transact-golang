@@ -170,6 +170,18 @@ type (
 	// Dialect encapsulates per-backend SQL fragments and behaviours.
 	Dialect = sysdb.Dialect
 
+	// SystemDatabaseBackend supplies the SQL pool, dialect, and migrations for a
+	// system database. Pass it to Config or ClientConfig. DBOS uses polling
+	// and leaves the pool open after shutdown. Clients and contexts with
+	// SkipMigrations set call VerifyMigrations instead of Migrate.
+	SystemDatabaseBackend = sysdb.SystemDatabaseBackend
+
+	// SQLiteDialect implements Dialect for SQLite. Import dbos/driver/sqlite for error classification.
+	SQLiteDialect = sysdb.SqliteDialect
+
+	// DequeueBudget describes which queue consumers share a concurrency or rate limit.
+	DequeueBudget = sysdb.DequeueBudget
+
 	// DialectName identifies the database backend. Stable string suitable for
 	// logging.
 	DialectName = sysdb.DialectName
@@ -181,6 +193,10 @@ const (
 	IsoLevelRepeatableRead = sysdb.IsoLevelRepeatableRead
 	IsoLevelSerializable   = sysdb.IsoLevelSerializable
 
+	DequeueBudgetLocal          = sysdb.DequeueBudgetLocal          // No limit shared across workers
+	DequeueBudgetShared         = sysdb.DequeueBudgetShared         // A shared limit within one queue or partition
+	DequeueBudgetCrossPartition = sysdb.DequeueBudgetCrossPartition // A queue-wide limit across partitions
+
 	DialectPostgres  = sysdb.DialectPostgres
 	DialectCockroach = sysdb.DialectCockroach
 	DialectSQLite    = sysdb.DialectSQLite
@@ -188,6 +204,14 @@ const (
 
 // PgxPool unwraps a Pool backed by pgx, returning nil for other backends.
 func PgxPool(p Pool) *pgxpool.Pool { return sysdb.PgxPool(p) }
+
+// NewSQLPool wraps db as a Pool. Closing the Pool closes db.
+func NewSQLPool(db *sql.DB) Pool {
+	if db == nil {
+		return nil
+	}
+	return sysdb.NewSQLPool(db)
+}
 
 // SQLDB unwraps a Pool backed by database/sql, returning nil for other backends.
 func SQLDB(p Pool) *sql.DB { return sysdb.SQLDB(p) }

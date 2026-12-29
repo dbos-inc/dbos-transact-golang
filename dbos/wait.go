@@ -241,6 +241,9 @@ func (c *dbosContext) sameWaitTarget(other *dbosContext) bool {
 		return false
 	}
 	switch {
+	case c.config.SystemDatabaseBackend != nil || other.config.SystemDatabaseBackend != nil:
+		// Different configurations can point at unrelated stores even with the same dialect.
+		return false
 	case c.config.SystemDBPool != nil || other.config.SystemDBPool != nil:
 		return c.config.SystemDBPool == other.config.SystemDBPool
 	case c.config.SQLiteSystemDB != nil || other.config.SQLiteSystemDB != nil:

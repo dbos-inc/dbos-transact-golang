@@ -285,6 +285,8 @@ import _ "github.com/dbos-inc/dbos-transact-golang/dbos/driver/sqlite"
 
 See [Using SQLite](https://docs.dbos.dev/golang/reference/configuration#using-sqlite) for details.
 
+For other SQL databases, see [Implementing a system database backend](docs/system-database-backends.md).
+
 ## Documentation
 
 [https://docs.dbos.dev](https://docs.dbos.dev)
