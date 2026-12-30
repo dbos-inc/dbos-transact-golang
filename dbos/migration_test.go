@@ -1,6 +1,7 @@
 package dbos
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -682,7 +683,8 @@ func newTestDatabaseURL(t *testing.T, name string) string {
 func TestMigrateConcurrent(t *testing.T) {
 	skipIfSqlite(t, "sqlite is covered by TestMigrateSqliteConcurrent")
 	skipIfCockroach(t, "CockroachDB grants every advisory lock, so migrations run unserialized")
-	bg := context.Background()
+	bg, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	databaseURL := newTestDatabaseURL(t, "dbos_migrate_concurrent")
 
 	const openers = 6
@@ -712,18 +714,14 @@ func TestMigrateConcurrent(t *testing.T) {
 func TestMigrationLock(t *testing.T) {
 	skipIfSqlite(t, "sqlite migrations take the write lock of the file")
 	skipIfCockroach(t, "CockroachDB grants every advisory lock")
-	bg := context.Background()
+	bg, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	databaseURL := newTestDatabaseURL(t, "dbos_migration_lock")
 	require.NoError(t, Migrate(bg, databaseURL))
 
 	other, err := pgx.Connect(bg, databaseURL)
 	require.NoError(t, err)
 	defer other.Close(bg)
-	lock := func(t *testing.T) {
-		t.Helper()
-		_, err := other.Exec(bg, "SELECT pg_advisory_lock($1)", int64(sysdb.MigrationLockID))
-		require.NoError(t, err)
-	}
 	unlock := func(t *testing.T) {
 		t.Helper()
 		var released bool
@@ -744,12 +742,18 @@ func TestMigrationLock(t *testing.T) {
 		return count(t, `SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database
 			WHERE d.datname = current_database() AND l.locktype = 'advisory' AND l.granted AND l.classid = 0 AND l.objid = $1`, int64(sysdb.MigrationLockID))
 	}
-	awaitWaiter := func(t *testing.T) {
+	awaitWaiters := func(t *testing.T, waiters int) {
 		t.Helper()
 		require.Eventually(t, func() bool {
 			return count(t, `SELECT count(*) FROM pg_stat_activity
-				WHERE datname = current_database() AND state = 'idle' AND query LIKE 'SELECT pg_try_advisory_lock%'`) == 1
+				WHERE datname = current_database() AND state = 'idle' AND query LIKE 'SELECT pg_try_advisory_lock%'`) == waiters
 		}, 30*time.Second, 10*time.Millisecond)
+	}
+	lock := func(t *testing.T) {
+		t.Helper()
+		awaitWaiters(t, 0) // The closed connection of an earlier subtest can stay visible for a moment.
+		_, err := other.Exec(bg, "SELECT pg_advisory_lock($1)", int64(sysdb.MigrationLockID))
+		require.NoError(t, err)
 	}
 	schemas := func(t *testing.T, schema string) int {
 		t.Helper()
@@ -766,7 +770,7 @@ func TestMigrationLock(t *testing.T) {
 		lock(t)
 		done := make(chan error, 1)
 		go func() { done <- Migrate(bg, databaseURL, WithMigrateSchema("lock_wait")) }()
-		awaitWaiter(t)
+		awaitWaiters(t, 1)
 		assert.Zero(t, schemas(t, "lock_wait"), "the waiter must not migrate")
 		unlock(t)
 		require.NoError(t, <-done)
@@ -811,7 +815,7 @@ func TestMigrationLock(t *testing.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		go func() { done <- Migrate(ctx, databaseURL, WithMigrateSchema("lock_cancel")) }()
-		awaitWaiter(t)
+		awaitWaiters(t, 1)
 		cancel()
 		require.ErrorIs(t, <-done, context.Canceled)
 		assert.Zero(t, schemas(t, "lock_cancel"))
@@ -833,8 +837,12 @@ func TestMigrationLock(t *testing.T) {
 		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(bg)
 		defer cancel()
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logs, nil))
 		done := make(chan error, 1)
-		go func() { done <- Migrate(ctx, databaseURL, WithMigrateSchema("lock_cancel_held")) }()
+		go func() {
+			done <- Migrate(ctx, databaseURL, WithMigrateSchema("lock_cancel_held"), WithMigrateLogger(logger))
+		}()
 		require.Eventually(t, func() bool {
 			return lockHolders(t) == 1 && count(t, `SELECT count(*) FROM pg_stat_activity
 				WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'CREATE SCHEMA%'`) == 1
@@ -842,6 +850,7 @@ func TestMigrationLock(t *testing.T) {
 		cancel()
 		require.ErrorContains(t, <-done, "context canceled")
 		assert.Zero(t, lockHolders(t))
+		assert.NotContains(t, logs.String(), "Failed to release the migration lock")
 	})
 }
 
