@@ -656,6 +656,218 @@ func TestMigrateSqliteConcurrent(t *testing.T) {
 	require.NoError(t, Shutdown(ctx, 30*time.Second))
 }
 
+// newTestDatabaseURL returns the URL of a database that does not exist, and drops it at the end of the test.
+func newTestDatabaseURL(t *testing.T, name string) string {
+	t.Helper()
+	bg := context.Background()
+	parsedURL, err := url.Parse(getDatabaseURL())
+	require.NoError(t, err)
+	if parsedURL.Scheme == "" {
+		t.Skip("DBOS_SYSTEM_DATABASE_URL is not in URL form")
+	}
+	adminURL := *parsedURL
+	adminURL.Path = "/postgres"
+	admin, err := pgx.Connect(bg, adminURL.String())
+	require.NoError(t, err)
+	require.NoError(t, sysdb.DropDatabaseIfExists(bg, admin, name))
+	t.Cleanup(func() {
+		assert.NoError(t, sysdb.DropDatabaseIfExists(bg, admin, name))
+		admin.Close(bg)
+	})
+	parsedURL.Path = "/" + name
+	return parsedURL.String()
+}
+
+// TestMigrateConcurrent starts several migrations on one new database at once.
+func TestMigrateConcurrent(t *testing.T) {
+	skipIfSqlite(t, "sqlite is covered by TestMigrateSqliteConcurrent")
+	skipIfCockroach(t, "CockroachDB grants every advisory lock, so migrations run unserialized")
+	bg := context.Background()
+	databaseURL := newTestDatabaseURL(t, "dbos_migrate_concurrent")
+
+	const openers = 6
+	errs := make(chan error, openers)
+	start := make(chan struct{})
+	for range openers {
+		go func() {
+			<-start
+			errs <- Migrate(bg, databaseURL)
+		}()
+	}
+	close(start)
+	for range openers {
+		assert.NoError(t, <-errs)
+	}
+
+	ctx, err := NewContext(bg, Config{
+		DatabaseURL:    databaseURL,
+		AppName:        "test-app",
+		SkipMigrations: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, Shutdown(ctx, 30*time.Second))
+}
+
+// TestMigrationLock covers the lock that lets one process at a time migrate a database.
+func TestMigrationLock(t *testing.T) {
+	skipIfSqlite(t, "sqlite migrations take the write lock of the file")
+	skipIfCockroach(t, "CockroachDB grants every advisory lock")
+	bg := context.Background()
+	databaseURL := newTestDatabaseURL(t, "dbos_migration_lock")
+	require.NoError(t, Migrate(bg, databaseURL))
+
+	other, err := pgx.Connect(bg, databaseURL)
+	require.NoError(t, err)
+	defer other.Close(bg)
+	lock := func(t *testing.T) {
+		t.Helper()
+		_, err := other.Exec(bg, "SELECT pg_advisory_lock($1)", int64(sysdb.MigrationLockID))
+		require.NoError(t, err)
+	}
+	unlock := func(t *testing.T) {
+		t.Helper()
+		var released bool
+		require.NoError(t, other.QueryRow(bg, "SELECT pg_advisory_unlock($1)", int64(sysdb.MigrationLockID)).Scan(&released))
+		require.True(t, released)
+	}
+	watch, err := pgxpool.New(bg, databaseURL)
+	require.NoError(t, err)
+	defer watch.Close()
+	count := func(t *testing.T, query string, args ...any) int {
+		t.Helper()
+		var n int
+		require.NoError(t, watch.QueryRow(bg, query, args...).Scan(&n))
+		return n
+	}
+	lockHolders := func(t *testing.T) int {
+		t.Helper()
+		return count(t, `SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+			WHERE d.datname = current_database() AND l.locktype = 'advisory' AND l.granted AND l.classid = 0 AND l.objid = $1`, int64(sysdb.MigrationLockID))
+	}
+	awaitWaiter := func(t *testing.T) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return count(t, `SELECT count(*) FROM pg_stat_activity
+				WHERE datname = current_database() AND state = 'idle' AND query LIKE 'SELECT pg_try_advisory_lock%'`) == 1
+		}, 30*time.Second, 10*time.Millisecond)
+	}
+	schemas := func(t *testing.T, schema string) int {
+		t.Helper()
+		return count(t, `SELECT count(*) FROM pg_namespace WHERE nspname = $1`, schema)
+	}
+	shortenTimeout := func(t *testing.T) {
+		t.Helper()
+		timeout := sysdb.MigrationLockTimeout
+		sysdb.MigrationLockTimeout = 100 * time.Millisecond
+		t.Cleanup(func() { sysdb.MigrationLockTimeout = timeout })
+	}
+
+	t.Run("WaitsForTheHolder", func(t *testing.T) {
+		lock(t)
+		done := make(chan error, 1)
+		go func() { done <- Migrate(bg, databaseURL, WithMigrateSchema("lock_wait")) }()
+		awaitWaiter(t)
+		assert.Zero(t, schemas(t, "lock_wait"), "the waiter must not migrate")
+		unlock(t)
+		require.NoError(t, <-done)
+		assert.Equal(t, 1, schemas(t, "lock_wait"))
+		assert.Zero(t, lockHolders(t))
+		require.Eventually(t, func() bool {
+			return count(t, `SELECT count(*) FROM pg_stat_activity
+				WHERE datname = current_database() AND query LIKE 'SELECT pg_advisory_unlock%' AND pid <> $1`, int64(other.PgConn().PID())) == 0
+		}, 30*time.Second, 10*time.Millisecond, "the connection of the lock must be closed")
+	})
+
+	t.Run("MigratedDatabaseTakesNoLock", func(t *testing.T) {
+		shortenTimeout(t)
+		lock(t)
+		defer unlock(t)
+		require.NoError(t, Migrate(bg, databaseURL))
+	})
+
+	t.Run("MigrateFailsAtTheTimeout", func(t *testing.T) {
+		shortenTimeout(t)
+		lock(t)
+		defer unlock(t)
+		err := Migrate(bg, databaseURL, WithMigrateSchema("lock_timeout"))
+		require.ErrorContains(t, err, "could not take the migration lock within 100ms")
+		assert.Zero(t, schemas(t, "lock_timeout"))
+	})
+
+	t.Run("LaunchGoesOnAtTheTimeout", func(t *testing.T) {
+		shortenTimeout(t)
+		lock(t)
+		defer unlock(t)
+		ctx, err := NewContext(bg, Config{DatabaseURL: databaseURL, DatabaseSchema: "lock_launch", AppName: "test-app"})
+		require.NoError(t, err)
+		require.NoError(t, Shutdown(ctx, 30*time.Second))
+		assert.Equal(t, 1, schemas(t, "lock_launch"))
+	})
+
+	t.Run("CancelEndsTheWait", func(t *testing.T) {
+		lock(t)
+		defer unlock(t)
+		ctx, cancel := context.WithCancel(bg)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- Migrate(ctx, databaseURL, WithMigrateSchema("lock_cancel")) }()
+		awaitWaiter(t)
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		assert.Zero(t, schemas(t, "lock_cancel"))
+	})
+
+	t.Run("ReleasedAfterAnError", func(t *testing.T) {
+		_, err := watch.Exec(bg, `CREATE SCHEMA lock_error; CREATE TABLE lock_error.workflow_status (id INT)`)
+		require.NoError(t, err)
+		require.ErrorContains(t, Migrate(bg, databaseURL, WithMigrateSchema("lock_error")), "failed to execute migration 1")
+		assert.Zero(t, lockHolders(t))
+	})
+
+	t.Run("ReleasedAfterACancel", func(t *testing.T) {
+		// An uncommitted schema of the same name blocks the migration while it holds the lock.
+		tx, err := other.Begin(bg)
+		require.NoError(t, err)
+		defer tx.Rollback(bg)
+		_, err = tx.Exec(bg, `CREATE SCHEMA lock_cancel_held`)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(bg)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- Migrate(ctx, databaseURL, WithMigrateSchema("lock_cancel_held")) }()
+		require.Eventually(t, func() bool {
+			return lockHolders(t) == 1 && count(t, `SELECT count(*) FROM pg_stat_activity
+				WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'CREATE SCHEMA%'`) == 1
+		}, 30*time.Second, 10*time.Millisecond)
+		cancel()
+		require.ErrorContains(t, <-done, "context canceled")
+		assert.Zero(t, lockHolders(t))
+	})
+}
+
+// TestMigrateWithOneConnectionPool migrates through a custom pool that allows one connection.
+func TestMigrateWithOneConnectionPool(t *testing.T) {
+	skipIfSqlite(t, "pg pool; sqlite has no pgx pool")
+	bg := context.Background()
+	databaseURL := newTestDatabaseURL(t, "dbos_one_connection")
+	require.NoError(t, Migrate(bg, databaseURL))
+
+	config, err := pgxpool.ParseConfig(databaseURL)
+	require.NoError(t, err)
+	config.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(bg, config)
+	require.NoError(t, err)
+	defer pool.Close()
+	ctx, err := NewContext(bg, Config{
+		SystemDBPool:           pool,
+		DatabaseSchema:         "one_connection",
+		AppName:                "test-app",
+		SystemDBStartupTimeout: time.Minute,
+	})
+	require.NoError(t, err)
+	require.NoError(t, Shutdown(ctx, 30*time.Second))
+}
+
 // TestSharedMigrationsThrough142 checks the schema migrations 131 to 142 add, as every SDK has them, on a new
 // database and on one upgraded from version 130.
 func TestSharedMigrationsThrough142(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -277,6 +278,10 @@ func createDatabaseIfNotExists(ctx context.Context, pool *pgxpool.Pool, logger *
 	if !exists {
 		createSQL := fmt.Sprintf("CREATE DATABASE %s", pgx.Identifier{dbName}.Sanitize())
 		_, err = conn.Exec(ctx, createSQL)
+		if code := pgErrCode(err); code == pgerrcode.DuplicateDatabase || code == pgerrcode.UniqueViolation {
+			// Another process created it since the check.
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("failed to create database %s: %v", dbName, err)
 		}
@@ -616,7 +621,16 @@ const (
 	_DB_CONNECTION_RETRY_BASE_DELAY = 1 * time.Second
 	_DB_CONNECTION_RETRY_FACTOR     = 2
 	_DB_CONNECTION_MAX_DELAY        = 120 * time.Second
+
+	// Serializes concurrent system database migrations. The Python and Java SDKs take the same lock.
+	MigrationLockID = 1234567890
+	// How often a process waiting for the migration lock tries it again.
+	_MIGRATION_LOCK_RETRY_INTERVAL  = 1 * time.Second
+	_MIGRATION_LOCK_RELEASE_TIMEOUT = 5 * time.Second
 )
+
+// How long to wait for the migration lock. Tests shorten it.
+var MigrationLockTimeout = 30 * time.Second
 
 // Polling intervals. Tests shorten them.
 var (
@@ -945,6 +959,57 @@ func writeMigrationVersion(ctx context.Context, exec interface {
 	return nil
 }
 
+// lockMigrations takes the lock that lets one process at a time migrate the
+// database, and returns the function that releases it. If another session still
+// holds the lock after MigrationLockTimeout, it fails when failOnTimeout is set;
+// otherwise it warns and the caller migrates without the lock.
+func lockMigrations(ctx context.Context, pool *pgxpool.Pool, failOnTimeout bool, logger *slog.Logger) (func(), error) {
+	pooled, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to acquire a connection for the migration lock: %w", err)
+	}
+	// Taken out of the pool, so a pool of one connection can still open one for the
+	// migrations, and no connection returns to the pool with the lock on it.
+	conn := pooled.Hijack()
+	locked := false
+	release := func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), _MIGRATION_LOCK_RELEASE_TIMEOUT)
+		defer cancel()
+		if locked {
+			// Closing the connection is not enough behind a pooler, which keeps the server session.
+			if _, err := conn.Exec(releaseCtx, "SELECT pg_advisory_unlock($1)", int64(MigrationLockID)); err != nil {
+				logger.Warn("Failed to release the migration lock", "error", err)
+			}
+		}
+		_ = conn.Close(releaseCtx)
+	}
+
+	// Tried again rather than waited for: a statement that waits holds a snapshot,
+	// which CREATE INDEX CONCURRENTLY in the lock's holder would wait for in turn.
+	deadline := time.Now().Add(MigrationLockTimeout)
+	for {
+		if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", int64(MigrationLockID)).Scan(&locked); err != nil {
+			release()
+			return nil, fmt.Errorf("failed to try the migration lock: %w", err)
+		}
+		if locked {
+			return release, nil
+		}
+		if !time.Now().Before(deadline) {
+			if failOnTimeout {
+				release()
+				return nil, fmt.Errorf("could not take the migration lock within %s: another process may be migrating the system database; retry once it finishes", MigrationLockTimeout)
+			}
+			logger.Warn("Could not take the migration lock, running migrations without it", "timeout", MigrationLockTimeout)
+			return release, nil
+		}
+		if !WaitForRetry(ctx, _MIGRATION_LOCK_RETRY_INTERVAL) {
+			release()
+			return nil, fmt.Errorf("interrupted while waiting for the migration lock: %w", ctx.Err())
+		}
+	}
+}
+
 func RunMigrations(ctx context.Context, pool *pgxpool.Pool, schema string, isCockroach bool, logger *slog.Logger) error {
 	migrations := BuildMigrations(schema, isCockroach)
 	sanitizedSchema := pgx.Identifier{schema}.Sanitize()
@@ -1100,6 +1165,7 @@ type NewSystemDatabaseInput struct {
 	NotificationCoalesceInterval time.Duration
 	DisableListener              bool // hold no LISTEN connection; waiters are woken by polling
 	SkipMigrations               bool
+	FailOnMigrationLockTimeout   bool                   // Fail, rather than migrate without the lock, when another process keeps it
 	Sharding                     ShardingBackendFactory // When set, builds a sharded system database backend.
 	// EncodeScheduledInput serializes the input of a schedule-created workflow
 	// (backfill/trigger). Injected by the caller to keep serialization concerns
@@ -1391,6 +1457,11 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 		}
 		if needsMigration {
 			if err := Retry(ctx, func() error {
+				unlock, err := lockMigrations(ctx, pool, inputs.FailOnMigrationLockTimeout, logger)
+				if err != nil {
+					return err
+				}
+				defer unlock()
 				return RunMigrations(ctx, pool, databaseSchema, isCockroach, logger)
 			}, WithRetrierLogger(logger)); err != nil {
 				if customPool == nil {
