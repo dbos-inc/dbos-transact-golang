@@ -19,10 +19,6 @@ A client using Conductor cannot also specify a backend. Keep the pool open
 until every executor and client has shut down. The caller closes it, including
 after failed startup.
 
-A custom backend applies only to the DBOS system database. It does not extend
-`dbos.NewDataSource` or add support for new application databases in
-`dbos.RunAsTransaction`. Existing data sources are unchanged.
-
 ## Adapter responsibilities
 
 - **Pool() dbos.Pool** returns a concurrency-safe pool. Use `dbos.NewSQLPool`
@@ -57,6 +53,104 @@ checks, and atomic writes of results and associated state. Recovery changes
 eligible pending workflows back to enqueued and clears the previous owner.
 It must respect application, version and executor filters and retain completed
 steps for replay. A stale executor must be unable to overwrite a new outcome.
+
+## Application transactions
+
+Choose the system database and the application database independently.
+For example, a service can keep its workflows in PostgreSQL and write orders
+through a custom data source, or use a custom system database with a built-in
+data source. Passing a bare `*sql.DB` to `NewDataSource` selects SQLite.
+For other drivers, pass a `*dbos.DataSourceBackend` with a pool and dialect.
+
+In this example, the illustrative `persistence` package exposes the same pool
+through `SystemDatabaseBackend.Pool()` and its own `DataSourceBackend()` helper.
+The adapter accepts `?` parameters and the application owns the orders table.
+
+```go
+type orders struct{ ds *dbos.DataSource }
+
+func (o orders) Save(ctx dbos.Context, id string) (int64, error) {
+    return dbos.RunAsTransaction(ctx, o.ds, func(ctx context.Context, tx dbos.Tx) (int64, error) {
+        result, err := tx.Exec(ctx, "INSERT INTO orders (id) VALUES (?)", id)
+        if err != nil {
+            return 0, err
+        }
+        return result.RowsAffected()
+    })
+}
+
+func serve(ctx context.Context, dsn string) error {
+    db := persistence.NewBackend(dsn)
+    defer db.Close()
+    worker, err := dbos.NewContext(ctx, dbos.Config{
+        AppName:               "orders",
+        SystemDatabaseBackend: db,
+    })
+    if err != nil {
+        return err
+    }
+    defer dbos.Shutdown(worker, 5*time.Second)
+    ds, err := dbos.NewDataSource(worker, db.DataSourceBackend())
+    if err != nil {
+        return err
+    }
+    dbos.RegisterWorkflow(worker, orders{ds}.Save)
+    if err := dbos.Launch(worker); err != nil {
+        return err
+    }
+    <-ctx.Done()
+    return nil
+}
+```
+
+Register the data source before launch. DBOS leaves both pools open.
+A shared pool lets DBOS commit the order and its `operation_outputs` checkpoint
+in one transaction. DBOS compares the underlying `*pgxpool.Pool` or `*sql.DB`
+handle for built-in wrappers. For other pools, pass the same pointer.
+The system dialect governs this transaction, including savepoints. Neither
+data source migration hook runs in this case.
+
+### Separate pools
+
+To keep orders in a separate database, leave the worker configuration unchanged
+and open the application pool before creating the worker. Replace the original
+`NewDataSource` call with the one below.
+
+```go
+app := persistence.NewBackend(appDSN)
+defer app.Close()
+
+// After creating the worker and deferring its shutdown:
+ds, err := dbos.NewDataSource(worker, app.DataSourceBackend())
+```
+
+Two pools use two transactions even if they connect to the same database.
+The first commits application writes and a `transaction_completion` row.
+The second checkpoints the result in the system database. Recovery reads
+the committed result if the second transaction failed. There is no distributed
+commit. Rewinding a workflow removes the affected checkpoints and can repeat
+business operations. It does not undo previous writes.
+
+For separate pools, supply a `Migrate` function that creates or upgrades
+`transaction_completion` in the requested schema. Use a primary key on
+`(workflow_id, step_id)`, nullable text columns `output`, `error`, and
+`serialization`, and a default creation time in epoch milliseconds for
+`created_at`. For out-of-band migrations, run `dbos.MigrateDataSource(ctx, admin)`
+with a privileged descriptor, then pass `dbos.WithDataSourceSkipMigrations()`
+to `NewDataSource`. Supply `VerifyMigrations` to check compatibility without DDL.
+Manage grants in the adapter. Custom migrations do not support
+`WithMigrateApplicationRole` or sharding.
+
+Return errors to roll back. Never commit or roll back the callback transaction
+manually. DBOS can invoke the callback again, so keep external effects outside
+it. Only classify a commit error as a retryable transaction conflict when the
+driver guarantees the transaction aborted. For an ambiguous commit, DBOS
+checks the durable result and returns an error if it cannot determine the outcome.
+Transactional enqueue and send require a transaction that can execute the
+system database SQL against the system tables.
+
+The [data source test](../integration/datasource_test.go) uses only public APIs.
+Run `go test -race integration/datasource_test.go` from the repository root.
 
 ## SQL compatibility and testing
 

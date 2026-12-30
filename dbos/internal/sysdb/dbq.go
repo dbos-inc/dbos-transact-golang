@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"reflect"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -144,6 +145,7 @@ func NewPgxTx(tx pgx.Tx) Tx { return &pgxTxAdapter{tx: tx} }
 // PgxTx unwraps the underlying pgx.Tx. Returns nil if the Tx is not pgx-backed.
 // The pgx.Tx it returns refuses Commit and Rollback.
 func PgxTx(tx Tx) pgx.Tx {
+	tx = unwrapCallbackTx(tx)
 	if a, ok := tx.(*pgxTxAdapter); ok && a.tx != nil {
 		return ownedPgxTx{a.tx}
 	}
@@ -282,8 +284,8 @@ func SQLDB(p Pool) *sql.DB {
 	return nil
 }
 
-// SameEngine reports whether two portable pools wrap the same underlying engine
-// handle — the identical *pgxpool.Pool or *sql.DB.
+// SameEngine compares the underlying pgx or database/sql handle, or the
+// identity of a custom pool. Equal struct values need not share a connection pool.
 func SameEngine(a, b Pool) bool {
 	if pa := PgxPool(a); pa != nil {
 		return pa == PgxPool(b)
@@ -291,7 +293,22 @@ func SameEngine(a, b Pool) bool {
 	if sa := SQLDB(a); sa != nil {
 		return sa == SQLDB(b)
 	}
-	return false
+	return reflect.ValueOf(a).Kind() == reflect.Pointer && a == b
+}
+
+// CallbackTx lets a transaction callback issue queries while DBOS owns the commit.
+func CallbackTx(tx Tx) Tx { return callbackTx{tx} }
+
+type callbackTx struct{ Tx }
+
+func (callbackTx) Commit(context.Context) error   { return ErrTxOwned }
+func (callbackTx) Rollback(context.Context) error { return ErrTxOwned }
+
+func unwrapCallbackTx(tx Tx) Tx {
+	if t, ok := tx.(callbackTx); ok {
+		return t.Tx
+	}
+	return tx
 }
 
 // NewSQLTx wraps a database/sql transaction the caller owns so it satisfies Tx.
@@ -300,6 +317,7 @@ func NewSQLTx(tx *sql.Tx) Tx { return &sqlTxAdapter{tx: tx} }
 // SQLTx unwraps the underlying *sql.Tx, or returns nil if not sql-backed.
 // The OwnedSQLTx it returns refuses Commit and Rollback.
 func SQLTx(tx Tx) OwnedSQLTx {
+	tx = unwrapCallbackTx(tx)
 	if a, ok := tx.(*sqlTxAdapter); ok && a.tx != nil {
 		return ownedSQLTx{a.tx}
 	}

@@ -1101,7 +1101,8 @@ type SystemDatabaseBackend interface {
 	VerifyMigrations(ctx context.Context, schema string) error
 }
 
-func nilBackendValue(v any) bool {
+// NilBackendValue checks for a missing backend, pool, or dialect, including typed nil pointers.
+func NilBackendValue(v any) bool {
 	rv := reflect.ValueOf(v)
 	return v == nil || (rv.Kind() == reflect.Pointer && rv.IsNil())
 }
@@ -1231,11 +1232,11 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 		if customPool != nil || customSqliteDB != nil || databaseURL != "" || inputs.Sharding != nil {
 			return nil, errors.New("a custom system database backend requires an unsharded database and no other connection settings")
 		}
-		if nilBackendValue(backend) {
+		if NilBackendValue(backend) {
 			return nil, errors.New("system database backend cannot be nil")
 		}
 		pool, dialect := backend.Pool(), backend.Dialect()
-		if nilBackendValue(pool) || nilBackendValue(dialect) || dialect.Name() == "" || dialect.SupportsListenNotify() {
+		if NilBackendValue(pool) || NilBackendValue(dialect) || dialect.Name() == "" || dialect.SupportsListenNotify() {
 			return nil, errors.New("a custom system database backend requires a pool and a named dialect with LISTEN/NOTIFY disabled")
 		}
 		migrate, phase := backend.Migrate, "running system database migrations"

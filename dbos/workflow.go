@@ -3634,7 +3634,8 @@ func (c *dbosContext) runAsTxn(_ Context, fn TxnFunc, opts ...StepOption) (any, 
 		sysdb.WithRetrierLogger(c.logger),
 		sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction),
 	}
-	return sysdb.RetryWithResult(c, func() (any, error) {
+	var commitErr error
+	result, err := sysdb.RetryWithResult(c, func() (any, error) {
 		tx, err := pool.BeginTx(uncancellableCtx, txOpts)
 		if err != nil {
 			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("failed to begin transaction: %w", err))
@@ -3669,12 +3670,13 @@ func (c *dbosContext) runAsTxn(_ Context, fn TxnFunc, opts ...StepOption) (any, 
 					return nil, &txnRestartError{cause: err}
 				}
 				if _, rbErr := tx.Exec(uncancellableCtx, "ROLLBACK TO SAVEPOINT dbos_step"); rbErr != nil {
-					return nil, errors.Join(err, fmt.Errorf("failed to roll back to savepoint: %w", rbErr))
+					// The callback's writes may still be present. Abandon the entire transaction.
+					return nil, &txnRestartError{cause: errors.Join(err, fmt.Errorf("failed to roll back to savepoint: %w", rbErr))}
 				}
 				return output, err
 			}
 			if _, relErr := tx.Exec(uncancellableCtx, "RELEASE SAVEPOINT dbos_step"); relErr != nil {
-				return nil, fmt.Errorf("failed to release savepoint: %w", relErr)
+				return nil, &txnRestartError{cause: fmt.Errorf("failed to release savepoint: %w", relErr)}
 			}
 			return output, nil
 		})
@@ -3740,10 +3742,28 @@ func (c *dbosContext) runAsTxn(_ Context, fn TxnFunc, opts ...StepOption) (any, 
 			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, recErr)
 		}
 		if err := tx.Commit(uncancellableCtx); err != nil {
+			if c.config.SystemDatabaseBackend != nil && !c.systemDB.Dialect().IsRetryableTransaction(err, nil) {
+				// Leave the retry loop and release the transaction before looking up its outcome.
+				commitErr = err
+				return nil, nil
+			}
 			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("failed to commit transaction: %w", err))
 		}
 		return stepOutput, stepError
 	}, txnRetryOpts...)
+	if commitErr == nil {
+		return result, err
+	}
+	recorded, readErr := sysdb.RetryWithResult(c, func() (*sysdb.RecordedResult, error) {
+		return c.systemDB.CheckOperationExecution(uncancellableCtx, sysdb.CheckOperationExecutionDBInput{
+			WorkflowID: stepState.workflowID, StepID: stepState.stepID, StepName: stepOpts.stepName,
+		})
+	}, sysdb.WithRetrierLogger(c.logger))
+	if readErr != nil || recorded == nil {
+		return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName,
+			fmt.Errorf("transaction commit outcome unknown: %w", errors.Join(commitErr, readErr)))
+	}
+	return stepCheckpointedOutcome{value: recorded.Output, serialization: recorded.Serialization}, deserializeWorkflowError(recorded.ErrStr)
 }
 
 // Small helper to decide whether the step function should be run as a tranasction or a step.
