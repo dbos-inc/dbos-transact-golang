@@ -530,19 +530,29 @@ func dialectAnyClause(d Dialect, column string, placeholderIdx int) string {
 	return fmt.Sprintf("%s IN (SELECT value FROM json_each($%d))", column, placeholderIdx)
 }
 
-// dialectPrefixPattern binds literal prefixes on SQLite and escaped LIKE
-// patterns on PostgreSQL, where backslash is the default escape character.
+// SQLite's LIKE folds ASCII case. Keep literal prefix matching with instr
+// and supply a LIMIT before OFFSET. Adapters embedding SQLiteDialect inherit
+// these rules even when they override its diagnostic name.
+type literalPrefixDialect interface {
+	literalPrefixSQL(column, pattern string) string
+}
+
+func (SqliteDialect) literalPrefixSQL(column, pattern string) string {
+	return fmt.Sprintf("instr(%s, %s) = 1", column, pattern)
+}
+
+func (SqliteDialect) offsetWithoutLimitSQL() string { return " LIMIT -1" }
+
 func dialectPrefixPattern(d Dialect, prefix string) string {
-	if d.Name() == DialectSQLite {
+	if _, ok := d.(literalPrefixDialect); ok {
 		return prefix
 	}
-	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix) + "%"
+	return strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(prefix) + "%"
 }
 
 func dialectPrefixClause(d Dialect, column string, pattern string) string {
-	if d.Name() == DialectSQLite {
-		// SQLite's LIKE folds ASCII case; instr matches the literal prefix.
-		return fmt.Sprintf("instr(%s, %s) = 1", column, pattern)
+	if literal, ok := d.(literalPrefixDialect); ok {
+		return literal.literalPrefixSQL(column, pattern)
 	}
 	return fmt.Sprintf("%s LIKE %s", column, pattern)
 }
@@ -554,12 +564,9 @@ func dialectPrefixAnyClause(d Dialect, column string, placeholderIdx int) string
 	return fmt.Sprintf("EXISTS (SELECT 1 FROM json_each($%d) WHERE %s)", placeholderIdx, dialectPrefixClause(d, column, "value"))
 }
 
-// dialectNoLimitClause returns the LIMIT clause that must precede an OFFSET when
-// no row limit was requested. SQLite rejects a bare OFFSET and uses -1 as its
-// "no limit" sentinel; Postgres accepts a bare OFFSET and so needs nothing.
 func dialectNoLimitClause(d Dialect) string {
-	if d.Name() == DialectSQLite {
-		return " LIMIT -1"
+	if pagination, ok := d.(interface{ offsetWithoutLimitSQL() string }); ok {
+		return pagination.offsetWithoutLimitSQL()
 	}
 	return ""
 }

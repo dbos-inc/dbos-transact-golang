@@ -26,6 +26,12 @@ import (
 	"go.uber.org/goleak"
 )
 
+// Preserve both the positional ClientConfig layout and the NewClient function type.
+var (
+	_                                                     = ClientConfig{"", "", nil, nil, "", nil, nil, 0, 0, false, "", "", nil}
+	_ func(context.Context, ClientConfig) (Client, error) = NewClient
+)
+
 func TestApplicationNamePattern(t *testing.T) {
 	for _, name := range []string{"abc", "my-app_1", strings.Repeat("a", 256)} {
 		assert.True(t, applicationNamePattern.MatchString(name), name)

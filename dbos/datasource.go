@@ -344,6 +344,25 @@ func (ds *DataSource) recordCompletion(ctx context.Context, q Querier, workflowI
 	return nil
 }
 
+// updateCompletion fills in a successful outcome at a key reserved in the same
+// transaction. No placeholder row is ever committed.
+func (ds *DataSource) updateCompletion(ctx context.Context, tx Tx, workflowID string, stepID int, output *string) error {
+	query := ds.dialect.RewriteQuery(fmt.Sprintf(
+		`UPDATE %s SET output = $1 WHERE workflow_id = $2 AND step_id = $3`, ds.qualifiedCompletionTable()))
+	result, err := tx.Exec(ctx, query, output, workflowID, stepID)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return fmt.Errorf("updating transaction completion affected %d rows, want one", rows)
+	}
+	return nil
+}
+
 // RunAsTransaction runs fn in a DBOS-owned transaction. The callback may run
 // more than once. Its database writes commit together with the durable result.
 // Keep non-transactional side effects outside fn.
@@ -420,6 +439,9 @@ func (c *dbosContext) RunAsTransaction(dbosCtx Context, ds *DataSource, fn TxnFu
 	if sysdb.SameEngine(ds.pool, c.systemDB.Pool()) {
 		// runAsTxn manages a transaction for the user function.
 		// reuse our internal path used for all DBOS "special" steps (e.g., setEvent)
+		if ds.custom != nil {
+			opts = append(opts, func(o *stepOptions) { o.resolveCommit = true })
+		}
 		return c.runAsTxn(dbosCtx, callback, opts...)
 	}
 
@@ -454,9 +476,12 @@ func (c *dbosContext) RunAsTransaction(dbosCtx Context, ds *DataSource, fn TxnFu
 			Serialization: serialization,
 			OwnerXID:      stepState.ownerXID,
 		}
-		return sysdb.Retry(c, func() error {
-			return c.systemDB.RecordOperationResult(uncancellableCtx, dbInput)
-		}, sysdb.WithRetrierLogger(c.logger))
+		if ds.custom == nil && c.config.SystemDatabaseBackend == nil {
+			return sysdb.Retry(c, func() error {
+				return c.systemDB.RecordOperationResult(uncancellableCtx, dbInput)
+			}, sysdb.WithRetrierLogger(c.logger))
+		}
+		return c.recordTransactionCheckpoint(uncancellableCtx, stepState, dbInput)
 	}
 
 	// Layer 1: already checkpointed in the system database? Replay it.
@@ -515,24 +540,27 @@ func (c *dbosContext) RunAsTransaction(dbosCtx Context, ds *DataSource, fn TxnFu
 		return nil
 	}
 
-	var commitErr error
+	var commitErr, abortedCommit error
 	resolveRecordedCompletion := func() (any, error) {
 		if err := stillOwns(); err != nil {
+			if commitErr != nil && !errors.Is(err, ErrConflictingWorkflowID) && !isWorkflowCtxCancelled(stepState) {
+				return nil, unresolvedTransactionCommit(stepState, stepOpts.stepName, commitErr, err)
+			}
 			return nil, err
 		}
 		completion, err := sysdb.RetryWithResult(appCtx, func() (*completionRecord, error) {
 			return ds.checkCompletion(uncancellableCtx, ds.pool, checkpointWorkflowID(stepState), stepState.stepID)
 		}, sysdb.WithRetrierLogger(c.logger))
-		if err != nil {
-			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("checking transaction completion: %w", err))
+		if err == nil && completion != nil {
+			return replayCompletion(completion)
 		}
-		if completion == nil {
-			if commitErr != nil {
-				return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, commitErr)
-			}
-			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("%w, but no row was found", errCompletionRecorded))
+		if err == nil {
+			err = errors.New("transaction completion disappeared after the conflicting insert")
 		}
-		return replayCompletion(completion)
+		if commitErr != nil && !isWorkflowCtxCancelled(stepState) {
+			return nil, unresolvedTransactionCommit(stepState, stepOpts.stepName, commitErr, err)
+		}
+		return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("checking transaction completion: %w", err))
 	}
 
 	// Fresh execution.
@@ -545,12 +573,36 @@ func (c *dbosContext) RunAsTransaction(dbosCtx Context, ds *DataSource, fn TxnFu
 	// runTxnOnce is one fresh-transaction attempt against the user database: run
 	// fn, record the completion row, and commit — all atomic. A fresh tx is
 	// begun on every (retried) call so a closed/aborted tx never leaks.
+	completionID := checkpointWorkflowID(stepState)
 	runTxnOnce := func() (any, error) {
-		tx, err := ds.pool.BeginTx(uncancellableCtx, txOpts)
+		var txnCtx context.Context = uncancellableCtx
+		if commitErr != nil {
+			txnCtx = c // Allow cancellation while waiting for the previous commit.
+		}
+		tx, err := ds.pool.BeginTx(txnCtx, txOpts)
 		if err != nil {
 			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("failed to begin transaction: %w", err))
 		}
 		defer tx.Rollback(uncancellableCtx)
+
+		if ds.custom != nil {
+			// Uniqueness waits out an in-flight commit, even when its row is
+			// still invisible to readers. Reserve the key before user code.
+			if err := ds.recordCompletion(txnCtx, tx, completionID, stepState.stepID, nil, nil, ser.Name()); err != nil {
+				return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("reserving transaction completion: %w", err))
+			}
+			if commitErr != nil {
+				priorErr := commitErr
+				commitErr = nil // This insert proves the previous transaction aborted.
+				if !ds.dialect.IsRetryable(priorErr, nil) {
+					abortedCommit = fmt.Errorf("transaction aborted during commit: %w", priorErr)
+					return nil, &txnRestartError{cause: abortedCommit}
+				}
+				if err := stillOwns(); err != nil {
+					return nil, err
+				}
+			}
+		}
 
 		output, txErr := callback(stepCtx, tx)
 		if txErr != nil {
@@ -561,7 +613,13 @@ func (c *dbosContext) RunAsTransaction(dbosCtx Context, ds *DataSource, fn TxnFu
 		if serErr != nil {
 			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("failed to serialize transaction output: %w", serErr))
 		}
-		if recErr := ds.recordCompletion(uncancellableCtx, tx, checkpointWorkflowID(stepState), stepState.stepID, encoded, nil, ser.Name()); recErr != nil {
+		var recErr error
+		if ds.custom != nil {
+			recErr = ds.updateCompletion(uncancellableCtx, tx, completionID, stepState.stepID, encoded)
+		} else {
+			recErr = ds.recordCompletion(uncancellableCtx, tx, completionID, stepState.stepID, encoded, nil, ser.Name())
+		}
+		if recErr != nil {
 			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("recording transaction completion: %w", recErr))
 		}
 		if err := stillOwns(); err != nil {
@@ -574,8 +632,8 @@ func (c *dbosContext) RunAsTransaction(dbosCtx Context, ds *DataSource, fn TxnFu
 			// Only a confirmed abort permits another attempt. A lost acknowledgement
 			// must be resolved from transaction_completion before retrying user code.
 			if ds.custom != nil && !ds.dialect.IsRetryableTransaction(cmErr, nil) {
-				commitErr = fmt.Errorf("transaction commit outcome unknown: %w", cmErr)
-				return nil, errCompletionRecorded
+				commitErr = cmErr
+				return nil, errResolveTransactionCommit
 			}
 			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("failed to commit transaction: %w", cmErr))
 		}
@@ -588,7 +646,12 @@ func (c *dbosContext) RunAsTransaction(dbosCtx Context, ds *DataSource, fn TxnFu
 	// through to the user retry policy below — so connection retries never burn
 	// the user's maxRetries budget (no compounding).
 	runTxnResilient := func() (any, error) {
-		return sysdb.RetryWithResult(appCtx, runTxnOnce, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(ds.dialect.IsRetryableTransaction))
+		out, err := sysdb.RetryWithResult(appCtx, runTxnOnce, sysdb.WithRetrierLogger(c.logger),
+			sysdb.WithRetryCondition(ds.dialect.IsRetryableTransaction, retryCommitResolution))
+		if err != nil && commitErr != nil && !errors.Is(err, errCompletionRecorded) && !errors.Is(err, ErrConflictingWorkflowID) {
+			return nil, &txnRestartError{cause: err}
+		}
+		return out, err
 	}
 
 	// OUTER: the user-facing step retry policy (maxRetries + predicate).
@@ -606,6 +669,12 @@ func (c *dbosContext) RunAsTransaction(dbosCtx Context, ds *DataSource, fn TxnFu
 
 	if errors.Is(stepError, errCompletionRecorded) {
 		return resolveRecordedCompletion()
+	}
+	if commitErr != nil {
+		return nil, unresolvedTransactionCommit(stepState, stepOpts.stepName, commitErr, stepError)
+	}
+	if abortedCommit != nil {
+		return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, abortedCommit)
 	}
 
 	// txn2: checkpoint the outcome into the system database.
@@ -663,4 +732,32 @@ func (c *dbosContext) RunAsTransaction(dbosCtx Context, ds *DataSource, fn TxnFu
 	}
 
 	return stepOutput, stepError
+}
+
+// Once the application result is durable, retry the same fenced checkpoint
+// write. Its unique key waits out an in-flight commit and the recorder treats
+// an identical write as success, without committing an empty transaction.
+func (c *dbosContext) recordTransactionCheckpoint(uncancellableCtx context.Context, state *workflowState, input sysdb.RecordOperationResultDBInput) error {
+	dialect := c.systemDB.Dialect()
+	var commitErr error
+	err := sysdb.Retry(c, func() error {
+		ctx := uncancellableCtx
+		if commitErr != nil {
+			ctx = c
+		}
+		err := sysdb.RecordOperationResultTrackingCommit(ctx, c.systemDB, input)
+		var commit *sysdb.OperationCommitError
+		if !errors.As(err, &commit) || dialect.IsRetryableTransaction(commit, nil) {
+			return err
+		}
+		if commitErr != nil && !dialect.IsRetryable(commit, nil) {
+			return err
+		}
+		commitErr = commit
+		return errResolveTransactionCommit
+	}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(dialect.IsRetryableTransaction, retryCommitResolution))
+	if err != nil && commitErr != nil && !errors.Is(err, ErrConflictingWorkflowID) && !isWorkflowCtxCancelled(state) {
+		return unresolvedTransactionCommit(state, input.StepName, commitErr, err)
+	}
+	return err
 }

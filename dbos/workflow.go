@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
@@ -40,6 +41,7 @@ type workflowState struct {
 	authenticatedRoles  []string
 	workflowCtx         context.Context
 	deadline            time.Time
+	unresolvedCommit    atomic.Pointer[models.Error] // Stored on the root workflow state.
 }
 
 // nextStepID returns the next step ID and increments the counter
@@ -2207,6 +2209,14 @@ func (c *dbosContext) executeWorkflow(fn WorkflowFunc, input any, exec workflowE
 
 		result, err = c.recoverPanic(workflowID, func() (any, error) { return fn(workflowCtx, input) })
 
+		if commitErr := wfState.unresolvedCommit.Load(); commitErr != nil && workflowCtx.Err() == nil {
+			// Leave the execution recoverable even if workflow code handled the step error.
+			stopFunc()
+			outcomeChan <- workflowOutcome[any]{err: commitErr}
+			close(outcomeChan)
+			return
+		}
+
 		if errors.Is(err, ErrWorkflowSuspended) {
 			// The workflow is parked in the database and no longer owned by this execution.
 			stopFunc() // Possible to drop a manual context cancellation here but it's ok
@@ -3045,6 +3055,7 @@ type stepOptions struct {
 	outputIsChildID    bool             // Record the step's string output as its child workflow ID
 	childShardKey      string           // The shard key of the child workflow the step records (sharded only)
 	checkOwner         bool             // Check the workflow is still ours before running the step (see withOwnerCheck)
+	resolveCommit      bool             // An application transaction on the shared system pool.
 }
 
 // setDefaults applies default values to stepOptions
@@ -3270,6 +3281,10 @@ func prepareStepExecution(c *dbosContext, opts []StepOption) (*preparedStep, err
 		return nil, models.NewStepExecutionError("", stepOpts.stepName, fmt.Errorf("workflow state not found in context: are you running this step within a workflow?"))
 	}
 
+	if commitErr := wfState.unresolvedCommit.Load(); commitErr != nil {
+		return nil, commitErr
+	}
+
 	if wfState.isWithinStep {
 		return &preparedStep{WorkflowID: wfState.workflowID, StepOpts: stepOpts, StepState: nil, IsWithinStep: true}, nil
 	}
@@ -3310,6 +3325,23 @@ type txnRestartError struct{ cause error }
 
 func (e *txnRestartError) Error() string { return e.cause.Error() }
 func (e *txnRestartError) Unwrap() error { return e.cause }
+
+var errResolveTransactionCommit = errors.New("resolve the transaction commit before retrying")
+
+func retryCommitResolution(err error, _ *slog.Logger) bool {
+	return errors.Is(err, errResolveTransactionCommit)
+}
+
+func unresolvedTransactionCommit(state *workflowState, stepName string, commitErr, resolveErr error) error {
+	err := models.NewStepExecutionError(state.workflowID, stepName,
+		fmt.Errorf("transaction commit outcome unknown: %w", errors.Join(commitErr, resolveErr)))
+	if state.workflowCtx != nil {
+		if root, ok := state.workflowCtx.Value(workflowStateKey).(*workflowState); ok {
+			root.unresolvedCommit.CompareAndSwap(nil, err)
+		}
+	}
+	return err
+}
 
 // executeStepWithRetry runs runOnce (the step body) and retries with backoff on error when maxRetries > 0.
 func executeStepWithRetry(c *dbosContext, workflowID string, stepOpts *stepOptions, runOnce func() (any, error)) (stepOutput any, stepError error) {
@@ -3622,7 +3654,7 @@ func (c *dbosContext) runAsTxn(_ Context, fn TxnFunc, opts ...StepOption) (any, 
 	stepState := prep.StepState
 	stepState.isWithinTransaction = true
 	stepOpts := prep.StepOpts
-	pool := c.systemDB.Pool()
+	pool, dialect := c.systemDB.Pool(), c.systemDB.Dialect()
 	stepCtx := WithValue(c, workflowStateKey, stepState)
 	stepStartTime := time.Now()
 
@@ -3632,10 +3664,29 @@ func (c *dbosContext) runAsTxn(_ Context, fn TxnFunc, opts ...StepOption) (any, 
 	}
 	txnRetryOpts := []sysdb.RetryOption{
 		sysdb.WithRetrierLogger(c.logger),
-		sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction),
+		sysdb.WithRetryCondition(dialect.IsRetryableTransaction, retryCommitResolution),
 	}
 	var commitErr error
+	var commitInput sysdb.RecordOperationResultDBInput
+	var resolved *sysdb.RecordedResult
 	result, err := sysdb.RetryWithResult(c, func() (any, error) {
+		if commitErr != nil {
+			recorded, err := sysdb.ResolveOperationCommit(c, c.systemDB, commitInput)
+			if err != nil {
+				return nil, err
+			}
+			priorErr := commitErr
+			commitErr = nil
+			if recorded != nil {
+				resolved = recorded
+				return nil, nil
+			}
+			if !dialect.IsRetryable(priorErr, nil) {
+				return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName,
+					fmt.Errorf("transaction aborted during commit: %w", priorErr))
+			}
+		}
+
 		tx, err := pool.BeginTx(uncancellableCtx, txOpts)
 		if err != nil {
 			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("failed to begin transaction: %w", err))
@@ -3742,28 +3793,23 @@ func (c *dbosContext) runAsTxn(_ Context, fn TxnFunc, opts ...StepOption) (any, 
 			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, recErr)
 		}
 		if err := tx.Commit(uncancellableCtx); err != nil {
-			if c.config.SystemDatabaseBackend != nil && !c.systemDB.Dialect().IsRetryableTransaction(err, nil) {
-				// Leave the retry loop and release the transaction before looking up its outcome.
-				commitErr = err
-				return nil, nil
+			if (stepOpts.resolveCommit || c.config.SystemDatabaseBackend != nil) && !dialect.IsRetryableTransaction(err, nil) {
+				// Release this transaction before probing its checkpoint.
+				commitErr, commitInput = err, dbInput
+				commitInput.Tx = nil
+				return nil, errResolveTransactionCommit
 			}
 			return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName, fmt.Errorf("failed to commit transaction: %w", err))
 		}
 		return stepOutput, stepError
 	}, txnRetryOpts...)
-	if commitErr == nil {
-		return result, err
+	if resolved != nil {
+		return stepCheckpointedOutcome{value: resolved.Output, serialization: resolved.Serialization}, deserializeWorkflowError(resolved.ErrStr)
 	}
-	recorded, readErr := sysdb.RetryWithResult(c, func() (*sysdb.RecordedResult, error) {
-		return c.systemDB.CheckOperationExecution(uncancellableCtx, sysdb.CheckOperationExecutionDBInput{
-			WorkflowID: stepState.workflowID, StepID: stepState.stepID, StepName: stepOpts.stepName,
-		})
-	}, sysdb.WithRetrierLogger(c.logger))
-	if readErr != nil || recorded == nil {
-		return nil, models.NewStepExecutionError(stepState.workflowID, stepOpts.stepName,
-			fmt.Errorf("transaction commit outcome unknown: %w", errors.Join(commitErr, readErr)))
+	if commitErr != nil && !errors.Is(err, ErrConflictingWorkflowID) && !isWorkflowCtxCancelled(stepState) {
+		return nil, unresolvedTransactionCommit(stepState, stepOpts.stepName, commitErr, err)
 	}
-	return stepCheckpointedOutcome{value: recorded.Output, serialization: recorded.Serialization}, deserializeWorkflowError(recorded.ErrStr)
+	return result, err
 }
 
 // Small helper to decide whether the step function should be run as a tranasction or a step.

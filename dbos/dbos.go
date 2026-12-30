@@ -718,7 +718,9 @@ func (c *dbosContext) ListRegisteredWorkflows(_ Context) []WorkflowRegistryEntry
 //	    log.Fatal(err)
 //	}
 func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
-	dbosBaseCtx, cancelFunc := context.WithCancelCause(ctx)
+	// A caller may be a DBOS context for a different database. Start with
+	// the default classifier, including during built-in database startup.
+	dbosBaseCtx, cancelFunc := context.WithCancelCause(sysdb.WithRetryDialect(ctx, nil))
 	initExecutor := &dbosContext{
 		workflowsWg:             &sync.WaitGroup{},
 		ctx:                     dbosBaseCtx,
@@ -915,12 +917,13 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 	return initExecutor, nil
 }
 
-// ClientConfig holds configuration parameters for NewClient. Exactly one of
-// DatabaseURL, SystemDBPool, SQLiteSystemDB, SystemDatabaseBackend, or ConductorAPIKey must be set.
+// ClientConfig holds configuration parameters for a DBOS client. For NewClient,
+// provide DatabaseURL, SystemDBPool, SQLiteSystemDB, or ConductorAPIKey.
+// For a custom backend, use NewClientWithSystemDatabaseBackend.
 type ClientConfig struct {
 	// DatabaseURL is the system-database connection string: a Postgres URL or key=value
 	// DSN, or a sqlite URL (sqlite:/path/to.db, sqlite:relative.db, or sqlite::memory:).
-	// Exactly one of DatabaseURL, SystemDBPool, SQLiteSystemDB, or SystemDatabaseBackend must be set.
+	// Exactly one of DatabaseURL, SystemDBPool, or SQLiteSystemDB must be set when connecting directly with NewClient.
 	// SQLite URLs additionally require importing the driver package:
 	// import _ "github.com/dbos-inc/dbos-transact-golang/dbos/driver/sqlite"
 	DatabaseURL                    string
@@ -936,10 +939,6 @@ type ClientConfig struct {
 	ConductorAPIKey                string          // Reach the application AppName through DBOS Conductor instead of its system database; needs go.dbos.dev/dbos-enterprise-go
 	ConductorURL                   string          // The Conductor URL, for a self-hosted Conductor; requires ConductorAPIKey (defaults to DBOS Cloud's, after DBOS_DOMAIN)
 	ExternalStores                 []ExternalStore // The application's external stores, for StoreExternalObject and LoadExternalObject; needs go.dbos.dev/dbos-enterprise-go
-
-	// SystemDatabaseBackend supplies a caller-owned SQL system database.
-	// It cannot be combined with DatabaseURL, SystemDBPool, SQLiteSystemDB, or Sharding.
-	SystemDatabaseBackend SystemDatabaseBackend
 }
 
 // NewClient creates a new DBOS client with the provided configuration.
@@ -959,6 +958,23 @@ type ClientConfig struct {
 //	    log.Fatal(err)
 //	}
 func NewClient(ctx context.Context, config ClientConfig) (Client, error) {
+	return newClient(ctx, config, nil)
+}
+
+// NewClientWithSystemDatabaseBackend creates a client on a caller-owned SQL
+// backend. It verifies the schema and leaves the pool open after shutdown.
+// Leave the database, Conductor, and sharding settings in config unset.
+func NewClientWithSystemDatabaseBackend(ctx context.Context, config ClientConfig, backend SystemDatabaseBackend) (Client, error) {
+	if sysdb.NilBackendValue(backend) {
+		return nil, models.NewInitializationError("system database backend cannot be nil")
+	}
+	if config.ConductorAPIKey != "" || config.ConductorURL != "" {
+		return nil, models.NewInitializationError("a Client takes either a ConductorAPIKey or a system database, not both")
+	}
+	return newClient(ctx, config, backend)
+}
+
+func newClient(ctx context.Context, config ClientConfig, backend SystemDatabaseBackend) (Client, error) {
 	if ctx != nil {
 		// A client created with a workflow's Context or a bound copy is not part of that workflow
 		ctx = context.WithValue(ctx, workflowStateKey, nil)
@@ -975,7 +991,7 @@ func NewClient(ctx context.Context, config ClientConfig) (Client, error) {
 		DatabaseSchema:                 config.DatabaseSchema,
 		AppName:                        appName,
 		Logger:                         config.Logger,
-		SystemDatabaseBackend:          config.SystemDatabaseBackend,
+		SystemDatabaseBackend:          backend,
 		SystemDBPool:                   config.SystemDBPool,
 		SQLiteSystemDB:                 config.SQLiteSystemDB,
 		Serializer:                     config.Serializer,

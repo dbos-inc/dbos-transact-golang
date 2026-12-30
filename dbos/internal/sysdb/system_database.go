@@ -4436,7 +4436,48 @@ type RecordOperationResultDBInput struct {
 	CompletedAt     time.Time
 	Serialization   string
 	OwnerXID        string
+	probeInserted   *bool
+	trackCommit     bool
 }
+
+// ResolveOperationCommit waits for the original transaction at the operation
+// checkpoint's unique key. The probe rolls back. Inserting the key proves that
+// the previous transaction did not commit; a conflict identifies its result.
+func ResolveOperationCommit(ctx context.Context, s SystemDatabase, input RecordOperationResultDBInput) (*RecordedResult, error) {
+	tx, err := s.Pool().BeginTx(ctx, TxOptions{IsoLevel: IsoLevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+
+	var inserted bool
+	input.Tx, input.probeInserted = tx, &inserted
+	if err := s.RecordOperationResult(ctx, input); err != nil || inserted {
+		return nil, err
+	}
+	recorded, err := s.CheckOperationExecution(ctx, CheckOperationExecutionDBInput{
+		WorkflowID: input.WorkflowID, ShardKey: input.ShardKey, StepID: input.StepID, StepName: input.StepName, Tx: tx,
+	})
+	if err == nil && recorded == nil {
+		return nil, errors.New("operation checkpoint disappeared after the commit probe")
+	}
+	return recorded, err
+}
+
+// RecordOperationResultTrackingCommit distinguishes a failed COMMIT from an
+// error preparing the checkpoint.
+func RecordOperationResultTrackingCommit(ctx context.Context, s SystemDatabase, input RecordOperationResultDBInput) error {
+	input.trackCommit = true
+	return s.RecordOperationResult(ctx, input)
+}
+
+// OperationCommitError is returned when writing a checkpoint succeeded but the
+// transaction's Commit returned an error.
+// Its cause may establish an abort.
+type OperationCommitError struct{ cause error }
+
+func (e *OperationCommitError) Error() string { return e.cause.Error() }
+func (e *OperationCommitError) Unwrap() error { return e.cause }
 
 // RecordOperationResult checkpoints a step outcome, provided OwnerXID still owns
 // the workflow. A checkpoint already existing at (workflow_uuid, function_id) is
@@ -4519,9 +4560,17 @@ func (s *SysDB) RecordOperationResult(ctx context.Context, input RecordOperation
 	if err != nil {
 		return fmt.Errorf("failed to read rows affected after recording operation result: %w", err)
 	}
+	if input.probeInserted != nil {
+		*input.probeInserted = n > 0
+		return nil
+	}
 	if n > 0 {
 		if input.Tx == nil {
-			return querier.Commit(ctx)
+			err := querier.Commit(ctx)
+			if err != nil && input.trackCommit {
+				return &OperationCommitError{cause: err}
+			}
+			return err
 		}
 		return nil
 	}
@@ -4896,7 +4945,7 @@ func (s *SysDB) GetWorkflowSteps(ctx context.Context, input GetWorkflowStepsInpu
 		loadColumns = append(loadColumns, "output")
 	}
 	args := []any{input.WorkflowID}
-	query := s.RenderSQL(`SELECT `+strings.Join(loadColumns, ", ")+`
+	query := fmt.Sprintf(`SELECT `+strings.Join(loadColumns, ", ")+`
 			  FROM %soperation_outputs
 			  WHERE workflow_uuid = $1`+andKey(key, &args)+`
 			  ORDER BY function_id ASC`, s.dialect.SchemaPrefix(s.schema))
@@ -4912,7 +4961,7 @@ func (s *SysDB) GetWorkflowSteps(ctx context.Context, input GetWorkflowStepsInpu
 		query += fmt.Sprintf(" OFFSET $%d", len(args))
 	}
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.pool.Query(ctx, s.dialect.RewriteQuery(query), args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query workflow steps: %w", err)
 	}
@@ -7908,7 +7957,7 @@ func (s *SysDB) selectSchedulesSQL() string {
 	if s.sharded {
 		keyColumn = ", workflow_shard_key"
 	}
-	return s.RenderSQL(`
+	return fmt.Sprintf(`
 		SELECT schedule_id, schedule_name, workflow_name, workflow_class_name,
 		       schedule, status, context, last_fired_at, automatic_backfill,
 		       cron_timezone, queue_name, application_name, object_name, object_id, queue_partition_key`+keyColumn+`
@@ -7979,6 +8028,7 @@ func (s *SysDB) ListSchedules(ctx context.Context, input ListSchedulesDBInput) (
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
+	query = s.dialect.RewriteQuery(query)
 
 	var rows Rows
 	var err error
@@ -9016,7 +9066,8 @@ func WithRetryCondition(fns ...func(error, *slog.Logger) bool) RetryOption {
 
 type retryDialectKey struct{}
 
-// WithRetryDialect scopes transient error classification to one system database.
+// WithRetryDialect scopes transient error classification to one database.
+// A nil dialect restores the default classifiers.
 func WithRetryDialect(ctx context.Context, d Dialect) context.Context {
 	return context.WithValue(ctx, retryDialectKey{}, d)
 }

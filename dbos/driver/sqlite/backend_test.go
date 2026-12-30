@@ -4,14 +4,18 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/dbos-inc/dbos-transact-golang/dbos"
 	_ "github.com/dbos-inc/dbos-transact-golang/dbos/driver/sqlite"
+	"github.com/dbos-inc/dbos-transact-golang/dbos/internals"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,8 +112,8 @@ func TestSystemDatabaseBackend(t *testing.T) {
 	pool := &claimPool{Pool: dbos.NewSQLPool(db)}
 	b := &backend{pool: pool, dialect: d, url: "sqlite:" + path}
 	config := dbos.Config{AppName: "backend", DatabaseSchema: "custom", SystemDatabaseBackend: b, ExecutorID: "one"}
-	clientConfig := dbos.ClientConfig{AppName: config.AppName, DatabaseSchema: config.DatabaseSchema, SystemDatabaseBackend: b}
-	_, err = dbos.NewClient(ctx, clientConfig)
+	clientConfig := dbos.ClientConfig{AppName: config.AppName, DatabaseSchema: config.DatabaseSchema}
+	_, err = dbos.NewClientWithSystemDatabaseBackend(ctx, clientConfig, b)
 	require.ErrorContains(t, err, "verifying system database migrations")
 	require.Empty(t, b.migrated)
 	require.NoError(t, db.Ping())
@@ -140,7 +144,7 @@ func TestSystemDatabaseBackend(t *testing.T) {
 	second := worker(config)
 	require.Equal(t, "custom", b.verified)
 	b.verified = ""
-	client, err := dbos.NewClient(ctx, clientConfig)
+	client, err := dbos.NewClientWithSystemDatabaseBackend(ctx, clientConfig, b)
 	require.NoError(t, err)
 	defer dbos.Shutdown(client, 5*time.Second)
 	require.Equal(t, "custom", b.verified)
@@ -192,6 +196,173 @@ func TestInvalidBackend(t *testing.T) {
 	}
 	_, err = dbos.NewContext(t.Context(), dbos.Config{AppName: "test", SystemDatabaseBackend: b})
 	require.ErrorContains(t, err, "requires a pool")
-	_, err = dbos.NewClient(t.Context(), dbos.ClientConfig{ConductorAPIKey: "test", SystemDatabaseBackend: b})
+	_, err = dbos.NewClientWithSystemDatabaseBackend(t.Context(), dbos.ClientConfig{ConductorAPIKey: "test"}, b)
 	require.ErrorContains(t, err, "not both")
+}
+
+type strictBindPool struct{ dbos.Pool }
+
+func (p *strictBindPool) Query(ctx context.Context, query string, args ...any) (dbos.Rows, error) {
+	if strings.Contains(query, "$") {
+		return nil, errors.New("canonical bind passed to SQLite adapter")
+	}
+	return p.Pool.Query(ctx, query, args...)
+}
+
+func TestCustomBackendWaitAndList(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "system.db")
+	raw, err := sql.Open("sqlite", path+"?_txlock=immediate")
+	require.NoError(t, err)
+	defer raw.Close()
+	pool := &strictBindPool{dbos.NewSQLPool(raw)}
+	backend := &backend{pool: pool, dialect: new(dialect), url: "sqlite:" + path, migrated: "review"}
+	worker, err := dbos.NewContext(ctx, dbos.Config{AppName: "orders", SystemDatabaseBackend: backend})
+	require.NoError(t, err)
+	defer dbos.Shutdown(worker, 5*time.Second)
+	client, err := dbos.NewClientWithSystemDatabaseBackend(ctx, dbos.ClientConfig{AppName: "orders"}, backend)
+	require.NoError(t, err)
+	defer dbos.Shutdown(client, 5*time.Second)
+
+	wf := func(c dbos.Context, input int) (int, error) {
+		return dbos.RunAsStep(c, func(context.Context) (int, error) { return input, nil })
+	}
+	dbos.RegisterWorkflow(worker, wf)
+	require.NoError(t, dbos.Launch(worker))
+	first, err := dbos.RunWorkflow(worker, wf, 1, dbos.WithWorkflowID("AB_%one"))
+	require.NoError(t, err)
+	second, err := dbos.RunWorkflow(worker, wf, 2, dbos.WithWorkflowID("ab_%two"))
+	require.NoError(t, err)
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	waitClient, err := dbos.NewClientWithSystemDatabaseBackend(waitCtx, dbos.ClientConfig{AppName: "orders"}, backend)
+	require.NoError(t, err)
+	defer dbos.Shutdown(waitClient, 5*time.Second)
+	winner, err := dbos.WaitFirst(waitClient, []dbos.WorkflowHandle[int]{first})
+	require.NoError(t, err)
+	require.Same(t, first, winner)
+	require.NoError(t, dbos.WaitAll(waitClient, []dbos.WorkflowHandle[int]{first, second}))
+
+	otherSchema, err := dbos.NewClientWithSystemDatabaseBackend(ctx, dbos.ClientConfig{AppName: "orders", DatabaseSchema: "other"}, backend)
+	require.NoError(t, err)
+	defer dbos.Shutdown(otherSchema, 5*time.Second)
+	require.ErrorContains(t, dbos.WaitAll(otherSchema, []dbos.WorkflowHandle[int]{first}), "different system database")
+	otherBackend := *backend
+	otherBackend.pool = &strictBindPool{dbos.NewSQLPool(raw)}
+	otherPool, err := dbos.NewClientWithSystemDatabaseBackend(ctx, dbos.ClientConfig{AppName: "orders"}, &otherBackend)
+	require.NoError(t, err)
+	defer dbos.Shutdown(otherPool, 5*time.Second)
+	require.ErrorContains(t, dbos.WaitAll(otherPool, []dbos.WorkflowHandle[int]{first}), "different system database")
+
+	rows, err := dbos.ListWorkflows(client, dbos.WithFilterWorkflowIDPrefix("AB_%"))
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, first.GetWorkflowID(), rows[0].ID)
+	rows, err = dbos.ListWorkflows(client, dbos.WithFilterOffset(1))
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	for _, name := range []string{"AB_%one", "ab_%two"} {
+		require.NoError(t, dbos.CreateSchedule(client, dbos.ScheduleSpec{ScheduleName: name, WorkflowName: "wf", Schedule: "0 0 0 1 1 *"}))
+	}
+	schedules, err := dbos.ListSchedules(client, dbos.WithScheduleNamePrefixes("AB_%"))
+	require.NoError(t, err)
+	require.Len(t, schedules, 1)
+	require.Equal(t, "AB_%one", schedules[0].ScheduleName)
+
+	steps, err := dbos.GetWorkflowSteps(client, first.GetWorkflowID(), dbos.WithStepsLimit(1))
+	require.NoError(t, err)
+	require.Len(t, steps, 1)
+	steps, err = dbos.GetWorkflowSteps(client, first.GetWorkflowID(), dbos.WithStepsOffset(1))
+	require.NoError(t, err)
+	require.Empty(t, steps)
+}
+
+type noRetryDialect struct{ dbos.SQLiteDialect }
+
+func (noRetryDialect) IsRetryable(error, *slog.Logger) bool { return false }
+
+type startupRetryWriter struct {
+	once  sync.Once
+	retry chan struct{}
+}
+
+func (w *startupRetryWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "Retrying transient sqlite error") {
+		w.once.Do(func() { close(w.retry) })
+	}
+	return len(p), nil
+}
+
+type transientQueryPool struct {
+	dbos.Pool
+	calls atomic.Int32
+}
+
+func (p *transientQueryPool) Query(ctx context.Context, query string, args ...any) (dbos.Rows, error) {
+	if p.calls.Add(1) == 1 {
+		return nil, io.EOF
+	}
+	return p.Pool.Query(ctx, query, args...)
+}
+
+func TestBuiltInBackendDoesNotInheritRetryClassifier(t *testing.T) {
+	ctx := t.Context()
+	parentPath := filepath.Join(t.TempDir(), "parent.db")
+	parentDB, err := sql.Open("sqlite", parentPath)
+	require.NoError(t, err)
+	defer parentDB.Close()
+	parent, err := dbos.NewContext(ctx, dbos.Config{
+		AppName: "orders",
+		SystemDatabaseBackend: &backend{
+			pool: dbos.NewSQLPool(parentDB), dialect: noRetryDialect{}, url: "sqlite:" + parentPath, migrated: "review",
+		},
+	})
+	require.NoError(t, err)
+	defer dbos.Shutdown(parent, 5*time.Second)
+
+	childDB, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "child.db")+"?_txlock=immediate&_pragma=busy_timeout(0)")
+	require.NoError(t, err)
+	defer childDB.Close()
+	lock, err := childDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer lock.Rollback()
+	writer := &startupRetryWriter{retry: make(chan struct{})}
+	type childResult struct {
+		context dbos.Context
+		err     error
+	}
+	opened := make(chan childResult, 1)
+	go func() {
+		child, err := dbos.NewContext(parent, dbos.Config{
+			AppName: "orders", SQLiteSystemDB: childDB, Logger: slog.New(slog.NewTextHandler(writer, nil)),
+			SystemDBStartupTimeout: 5 * time.Second,
+		})
+		opened <- childResult{child, err}
+	}()
+	select {
+	case <-writer.retry:
+	case result := <-opened:
+		require.FailNowf(t, "startup did not retry", "%v", result.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup did not reach the locked database")
+	}
+	require.NoError(t, lock.Rollback())
+	var child dbos.Context
+	select {
+	case result := <-opened:
+		require.NoError(t, result.err)
+		child = result.context
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup did not resume")
+	}
+	defer dbos.Shutdown(child, 5*time.Second)
+
+	runtime, err := internals.RuntimeOf(child)
+	require.NoError(t, err)
+	pool := &transientQueryPool{Pool: runtime.SystemDB().Pool()}
+	runtime.SystemDB().(interface{ SetPool(dbos.Pool) }).SetPool(pool)
+	_, err = dbos.ListWorkflows(child)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, pool.calls.Load())
 }

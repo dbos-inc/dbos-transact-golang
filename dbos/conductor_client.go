@@ -36,7 +36,7 @@ func (e *ConductorRequestError) Error() string { return e.Message }
 // newConductorClient is NewClient for a Client that reaches its application through Conductor.
 func newConductorClient(ctx context.Context, config ClientConfig) (Client, error) {
 	switch {
-	case config.SystemDatabaseBackend != nil || config.DatabaseURL != "" || config.SystemDBPool != nil || config.SQLiteSystemDB != nil:
+	case config.DatabaseURL != "" || config.SystemDBPool != nil || config.SQLiteSystemDB != nil:
 		return nil, models.NewInitializationError("a Client takes either a ConductorAPIKey or a system database, not both")
 	case config.ConductorAPIKey == "":
 		return nil, models.NewInitializationError("a ConductorURL requires a ConductorAPIKey")

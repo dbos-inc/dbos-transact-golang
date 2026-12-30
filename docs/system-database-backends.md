@@ -13,11 +13,12 @@ func open(ctx context.Context, backend dbos.SystemDatabaseBackend) (dbos.Context
 }
 ```
 
-Set the same field on `dbos.ClientConfig` for `dbos.NewClient`. Leave
-`DatabaseURL`, `SystemDBPool`, `SQLiteSystemDB`, and `Sharding` unset.
-A client using Conductor cannot also specify a backend. Keep the pool open
-until every executor and client has shut down. The caller closes it, including
-after failed startup.
+Create a client for the same backend with
+`dbos.NewClientWithSystemDatabaseBackend(ctx, dbos.ClientConfig{AppName: "orders"}, backend)`.
+Leave the database, Conductor, and sharding settings unset. Using a separate
+constructor preserves the existing `NewClient` signature and `ClientConfig`
+layout. Keep the pool open until every executor and client has shut down.
+The caller closes it, including after failed startup.
 
 ## Adapter responsibilities
 
@@ -28,9 +29,10 @@ after failed startup.
   Honor cancellation and keep all statements in a transaction on one connection.
 - **Dialect() dbos.Dialect** supplies a stable name, quoted schema prefix,
   database clock in epoch milliseconds, locking clauses, isolation levels,
-  JSON operations, and driver error classification. Use a distinct name and
-  return false from `SupportsListenNotify` to use polling. Classify wrapped
-  errors. A transaction conflict that requires a fresh transaction belongs
+  JSON operations, and driver error classification. Give new engines a stable
+  name. When adapting CockroachDB, preserve `dbos.DialectCockroach` so DBOS
+  applies its CockroachDB-specific workflow behavior. Return false from
+  `SupportsListenNotify` to use polling. Classify wrapped errors. A transaction conflict that requires a fresh transaction belongs
   in `IsRetryableTransaction`. Reserve `IsRetryable` for safe retries and
   exclude cancellation and expired deadlines.
 - **Migrate(ctx, schema)** creates or upgrades the schema. Serialize concurrent
@@ -144,8 +146,15 @@ Manage grants in the adapter. Custom migrations do not support
 Return errors to roll back. Never commit or roll back the callback transaction
 manually. DBOS can invoke the callback again, so keep external effects outside
 it. Only classify a commit error as a retryable transaction conflict when the
-driver guarantees the transaction aborted. For an ambiguous commit, DBOS
-checks the durable result and returns an error if it cannot determine the outcome.
+driver guarantees the transaction aborted. Classify a transient connection
+failure in `IsRetryable`. After an ambiguous commit, DBOS synchronizes on the
+checkpoint's unique key before replaying the result or retrying the callback.
+A successful insert at that key in a new transaction proves the earlier
+transaction aborted. Use immediate uniqueness enforcement: an insert must wait
+for an in-flight write of the same checkpoint key before returning. A connection
+for a failed commit must either remain usable for rollback or be discarded by
+the adapter. If the live execution cannot resolve
+the outcome, the workflow remains eligible for recovery.
 Transactional enqueue and send require a transaction that can execute the
 system database SQL against the system tables.
 
@@ -156,7 +165,9 @@ Run `go test -race integration/datasource_test.go` from the repository root.
 
 The runtime generates SQL with numbered `$N` parameters. Its queries include
 `ON CONFLICT`, writes with `RETURNING`, and array or JSON membership tests.
-Make `RewriteQuery` idempotent because some statements are assembled in stages.
+Implement `RewriteQuery` for canonical SQL, including final pagination clauses.
+SQLite-compatible adapters that embed `dbos.SQLiteDialect` inherit its literal
+prefix matching and pagination even when they provide a different name.
 Drivers with anonymous placeholders can reorder arguments in the pool and
 transaction methods. Engines without writable statements returning rows
 need equivalent atomic operations in the adapter. SQL text and schema details
