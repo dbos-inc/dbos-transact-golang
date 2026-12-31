@@ -5884,25 +5884,30 @@ func (s *SysDB) Send(ctx context.Context, input WorkflowSendInput) error {
 		}
 	}
 
+	// Keep the original set for wakeReceivers, including idempotent retries.
+	messages, err := s.pendingNotifications(ctx, exec, input.Messages, key)
+	if err != nil {
+		return err
+	}
 	if key != "" {
 		// Each message is its own single-row statement, which a router can route.
 		query := s.RenderSQL(`INSERT INTO %snotifications (shard_key, destination_uuid, topic, message, serialization, message_uuid, created_at_epoch_ms)
 			VALUES ($1, $2, $3, $4, $5, $6, %s)
 			ON CONFLICT (shard_key, message_uuid) DO NOTHING`, s.dialect.SchemaPrefix(s.schema), s.dialect.NowMsSQL())
-		for _, m := range input.Messages {
-			topic, messageUUID := notificationKey(m)
+		for _, m := range messages {
+			topic, messageUUID := notificationTopic(m), NotificationID(m.IdempotencyKey, m.DestinationID)
 			if _, err := exec.Exec(ctx, query, key, m.DestinationID, topic, m.Message, m.Serialization, messageUUID); err != nil {
 				return s.notificationInsertError(err, []WorkflowSendRow{m})
 			}
 		}
-	} else if s.dialect.SupportsArrayParameters() {
-		if err := s.insertNotificationsArrays(ctx, exec, input.Messages); err != nil {
+	} else if len(messages) > 0 && s.dialect.SupportsArrayParameters() {
+		if err := s.insertNotificationsArrays(ctx, exec, messages); err != nil {
 			return err
 		}
 	} else {
-		for start := 0; start < len(input.Messages); start += _SEND_CHUNK_SIZE {
-			end := min(start+_SEND_CHUNK_SIZE, len(input.Messages))
-			if err := s.insertNotificationChunk(ctx, exec, input.Messages[start:end]); err != nil {
+		for start := 0; start < len(messages); start += _SEND_CHUNK_SIZE {
+			end := min(start+_SEND_CHUNK_SIZE, len(messages))
+			if err := s.insertNotificationChunk(ctx, exec, messages[start:end]); err != nil {
 				return err
 			}
 		}
@@ -5987,13 +5992,82 @@ func notificationTopic(m WorkflowSendRow) string {
 	return NullTopic
 }
 
-func notificationKey(m WorkflowSendRow) (topic, messageUUID string) {
-	topic = notificationTopic(m)
-	messageUUID = uuid.NewString()
-	if m.IdempotencyKey != "" {
-		messageUUID = fmt.Sprintf("%s::%s", m.IdempotencyKey, m.DestinationID)
+// NotificationID returns the persisted identity of a Send. Frame by byte
+// length so even overlapping delimiters and arbitrary Unicode are unambiguous.
+// The fixed-size ID contains no "::" and cannot be a legacy Go ID or a UUID.
+func NotificationID(key, destination string) string {
+	if key == "" {
+		return uuid.NewString()
 	}
-	return topic, messageUUID
+	h := sha256.New()
+	var size [8]byte
+	binary.BigEndian.PutUint64(size[:], uint64(len(key)))
+	h.Write(size[:])
+	h.Write([]byte(key))
+	h.Write([]byte(destination))
+	return fmt.Sprintf("dbos-v2:%x", h.Sum(nil))
+}
+
+// pendingNotifications recognizes legacy rows in place, including consumed
+// ones. Legacy writers must be fenced before upgrading (see docs/notification-upgrade.md).
+// All concurrent new sends contend on the same unique ID at INSERT.
+func (s *SysDB) pendingNotifications(ctx context.Context, tx Querier, msgs []WorkflowSendRow, shard string) ([]WorkflowSendRow, error) {
+	var ids []string
+	for _, m := range msgs {
+		if m.IdempotencyKey != "" {
+			ids = append(ids, m.IdempotencyKey+"::"+m.DestinationID, NotificationID(m.IdempotencyKey, m.DestinationID))
+		}
+	}
+	if len(ids) == 0 {
+		return msgs, nil
+	}
+	encoded, err := encodeArrayParam(s.dialect, ids)
+	if err != nil {
+		return nil, err
+	}
+	args := []any{encoded}
+	query := s.RenderSQL(`SELECT message_uuid, destination_uuid FROM %snotifications WHERE `+
+		dialectAnyClause(s.dialect, "message_uuid", 1)+andKey(shard, &args), s.dialect.SchemaPrefix(s.schema))
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("check notification identities: %w", err)
+	}
+	defer rows.Close()
+	stored := make(map[string]string)
+	for rows.Next() {
+		var id, dest string
+		if err := rows.Scan(&id, &dest); err != nil {
+			return nil, err
+		}
+		stored[id] = dest
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(stored) == 0 {
+		return msgs, nil
+	}
+
+	pending := make([]WorkflowSendRow, 0, len(msgs))
+	for _, m := range msgs {
+		if m.IdempotencyKey != "" {
+			// The stored destination disambiguates all possible splits of a legacy ID.
+			dest, found := stored[m.IdempotencyKey+"::"+m.DestinationID]
+			legacy := found && dest == m.DestinationID
+			id := NotificationID(m.IdempotencyKey, m.DestinationID)
+			if owner, ok := stored[id]; ok {
+				if owner != m.DestinationID || legacy {
+					return nil, fmt.Errorf("conflicting notification identities for %s", id)
+				}
+				continue
+			}
+			if legacy {
+				continue
+			}
+		}
+		pending = append(pending, m)
+	}
+	return pending, nil
 }
 
 func (s *SysDB) insertNotificationsArrays(ctx context.Context, exec Querier, msgs []WorkflowSendRow) error {
@@ -6005,7 +6079,7 @@ func (s *SysDB) insertNotificationsArrays(ctx context.Context, exec Querier, msg
 	uuids := make([]string, n)
 	for i, m := range msgs {
 		dests[i] = m.DestinationID
-		topics[i], uuids[i] = notificationKey(m)
+		topics[i], uuids[i] = notificationTopic(m), NotificationID(m.IdempotencyKey, m.DestinationID)
 		messages[i] = *m.Message.(*string)
 		serializations[i] = m.Serialization
 	}
@@ -6026,7 +6100,7 @@ func (s *SysDB) insertNotificationChunk(ctx context.Context, exec Querier, msgs 
 	valueRows := make([]string, 0, len(msgs))
 	args := make([]any, 0, len(msgs)*nCols)
 	for _, m := range msgs {
-		topic, messageUUID := notificationKey(m)
+		topic, messageUUID := notificationTopic(m), NotificationID(m.IdempotencyKey, m.DestinationID)
 		base := len(args)
 		placeholders := make([]string, nCols)
 		for j := range nCols {

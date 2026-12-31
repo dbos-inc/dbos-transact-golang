@@ -1036,8 +1036,8 @@ func TestClientSteps(t *testing.T) {
 		assert.Equal(t, []string{"aStep", "DBOSClient.send", "DBOSClient.send"}, stepNames(steps))
 		assert.Equal(t, []int{0, 1, 2}, stepIDs(steps))
 		assert.Equal(t, map[string]string{
-			"derived": fmt.Sprintf("test-app:%s::1::0::%s", workflowID, targets.WorkflowID),
-			"given":   "mine::" + targets.WorkflowID,
+			"derived": sysdb.NotificationID(fmt.Sprintf("test-app:%s::1::0", workflowID), targets.WorkflowID),
+			"given":   sysdb.NotificationID("mine", targets.WorkflowID),
 		}, messageUUIDs(t, targets.WorkflowID))
 	})
 
@@ -1073,9 +1073,9 @@ func TestClientSteps(t *testing.T) {
 		_, steps, workflowID := runCalling(t, targets)
 		assert.Equal(t, []string{"DBOSClient.sendBulk"}, stepNames(steps))
 		assert.Equal(t, map[string]string{
-			"first": fmt.Sprintf("test-app:%s::0::0::%s", workflowID, targets.WorkflowID),
-			"given": "mine::" + targets.WorkflowID,
-			"third": fmt.Sprintf("test-app:%s::0::2::%s", workflowID, targets.WorkflowID),
+			"first": sysdb.NotificationID(fmt.Sprintf("test-app:%s::0::0", workflowID), targets.WorkflowID),
+			"given": sysdb.NotificationID("mine", targets.WorkflowID),
+			"third": sysdb.NotificationID(fmt.Sprintf("test-app:%s::0::2", workflowID), targets.WorkflowID),
 		}, messageUUIDs(t, targets.WorkflowID))
 	})
 

@@ -242,6 +242,8 @@ _, err = handle.GetResult()
 
 ####
 
+**Upgrading an existing deployment?** Follow the [notification writer cutover](docs/notification-upgrade.md) before deploying new writers.
+
 Pause your workflow executions until a notification is received, or emit events from your workflow to send progress updates to external clients.
 All notifications are stored in Postgres, so they can be sent and received with exactly-once semantics.
 Set durable timeouts when waiting for events, so you can wait for as long as you like (even days or weeks) through interruptions or restarts, then resume once a notification arrives or the timeout is reached.

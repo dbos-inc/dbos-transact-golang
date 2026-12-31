@@ -4170,7 +4170,7 @@ const (
 
 // SendMessage is one entry in a SendBulk batch. Message must be serializable.
 // Topic "" is stored as the null topic, same as Send. If IdempotencyKey is set,
-// the message's primary key is key::DestinationID so a retry inserts at most once.
+// retries are deduplicated per destination while the notification is retained.
 type SendMessage struct {
 	DestinationID  string
 	Message        any

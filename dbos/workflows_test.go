@@ -6804,7 +6804,7 @@ func TestSendIdempotencyKey(t *testing.T) {
 	})
 
 	t.Run("SameKeyDistinctDestinationsDeliverEach", func(t *testing.T) {
-		// The idempotency key is scoped per destination (message_uuid is key::destinationID):
+		// The idempotency key is scoped per destination:
 		// the same key sent to two different workflows must deliver to both.
 		handleA, err := RunWorkflow(dbosCtx, receiveOneShortWorkflow, "idem-cross-dest-topic")
 		require.NoError(t, err, "failed to start first receive workflow")
@@ -7165,7 +7165,7 @@ func TestSendToForks(t *testing.T) {
 	}
 	assertOneMessageUUID := func(t *testing.T, key, id string) {
 		t.Helper()
-		n := rawQueryInt(t, dbosCtx, `SELECT COUNT(*) FROM %snotifications WHERE message_uuid = $1`, key+"::"+id)
+		n := rawQueryInt(t, dbosCtx, `SELECT COUNT(*) FROM %snotifications WHERE message_uuid = $1`, sysdb.NotificationID(key, id))
 		require.Equal(t, 1, n, "idempotency key should address %s once", id)
 	}
 
