@@ -40,6 +40,7 @@ TestLaunchFailureCleansUpStartedComponents
 TestListWorkflows
 TestLogger
 TestMigrateSqlite
+TestMigrationLock
 TestPgsqlClient
 TestPortableParentNonPortableChildInput
 TestPortableWorkflowError

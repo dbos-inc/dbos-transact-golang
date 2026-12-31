@@ -49,6 +49,7 @@ func WithMigrateSharding() MigrateOption {
 // Migrate creates or migrates the DBOS system database at databaseURL without
 // launching DBOS, typically with a privileged role. Pair it with
 // Config.SkipMigrations for application processes whose role cannot run DDL.
+// It fails if another process keeps the migration lock for 30 seconds.
 //
 // Example:
 //
@@ -84,11 +85,12 @@ func Migrate(ctx context.Context, databaseURL string, opts ...MigrateOption) err
 	// A system database handle creates the database and runs the migrations;
 	// it is never launched, so no listener or notifier starts.
 	systemDB, err := sysdb.NewSystemDatabase(ctx, sysdb.NewSystemDatabaseInput{
-		DatabaseURL:            databaseURL,
-		DatabaseSchema:         options.schema,
-		Logger:                 options.logger,
-		IdleTransactionTimeout: sysdb.DefaultIdleTransactionTimeout,
-		Sharding:               shardingFactory,
+		DatabaseURL:                databaseURL,
+		DatabaseSchema:             options.schema,
+		Logger:                     options.logger,
+		IdleTransactionTimeout:     sysdb.DefaultIdleTransactionTimeout,
+		Sharding:                   shardingFactory,
+		FailOnMigrationLockTimeout: true,
 	})
 	if err != nil {
 		return err
