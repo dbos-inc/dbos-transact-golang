@@ -2,7 +2,6 @@ package dbos
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,7 +11,6 @@ import (
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Records the data source schema version. Separate from the system database's
@@ -227,11 +225,23 @@ func DataSourcePermissionStatements(schemaName, roleName string) []string {
 	}
 }
 
+func (b *DataSourceBackend) setup(ctx context.Context, schema string, verify bool, logger *slog.Logger) error {
+	hook, name := b.Migrate, "Migrate"
+	if verify {
+		hook, name = b.VerifyMigrations, "VerifyMigrations"
+	}
+	if hook == nil {
+		return fmt.Errorf("DataSourceBackend.%s is required for a separate data source", name)
+	}
+	return sysdb.Retry(ctx, func() error { return hook(ctx, schema) }, sysdb.WithRetrierLogger(logger))
+}
+
 // MigrateDataSource creates or migrates the DBOS schema of a data source's
 // database, typically with a privileged role, without a DBOS context. Pair it
 // with WithDataSourceSkipMigrations for application processes whose role cannot
 // run DDL. It accepts the same engine types as NewDataSource and the schema,
-// application role and logger options of Migrate.
+// application role and logger options of Migrate. A custom backend provides
+// its own Migrate function and manages permissions outside DBOS.
 //
 // Example:
 //
@@ -248,28 +258,22 @@ func MigrateDataSource[E Engine](ctx context.Context, engine E, opts ...MigrateO
 		options.logger = slog.Default()
 	}
 
-	var (
-		pool    Pool
-		dialect Dialect
-	)
-	switch e := any(engine).(type) {
-	case *pgxpool.Pool:
-		if e == nil {
-			return errors.New("data source engine (*pgxpool.Pool) is nil")
-		}
-		pool = sysdb.NewPgxPool(e)
-		dialect = sysdb.PostgresDialect{}
-	case *sql.DB:
-		if e == nil {
-			return errors.New("data source engine (*sql.DB) is nil")
-		}
-		if options.applicationRole != "" {
-			return errors.New("an application role is not supported for SQLite")
-		}
-		pool = sysdb.NewSQLPool(e)
-		dialect = sysdb.SqliteDialect{}
+	ds, err := dataSourceEngine(engine)
+	if err != nil {
+		return err
 	}
-	dialect, err := resolvePoolDialect(ctx, pool, dialect, options.logger)
+	pool, dialect := ds.pool, ds.dialect
+	ctx = sysdb.WithRetryDialect(ctx, dialect)
+	if ds.custom != nil {
+		if options.applicationRole != "" || options.sharding {
+			return errors.New("custom data source migrations do not support application roles or sharding")
+		}
+		return ds.custom.setup(ctx, options.schema, false, options.logger)
+	}
+	if options.applicationRole != "" && dialect.Name() == DialectSQLite {
+		return errors.New("an application role is not supported for SQLite")
+	}
+	dialect, err = resolvePoolDialect(ctx, pool, dialect, options.logger)
 	if err != nil {
 		return err
 	}

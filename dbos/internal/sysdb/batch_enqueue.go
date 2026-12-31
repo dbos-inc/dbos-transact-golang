@@ -102,7 +102,7 @@ func (s *SysDB) insertWorkflowBatch(ctx context.Context, tx Tx, rows []batchRow,
 	}
 	// The text varies with the row count, so it is neither prepared nor cached.
 	var mode []any
-	if s.dialect.Name() != DialectSQLite && !s.sharded {
+	if PgxPool(s.pool) != nil && !s.sharded {
 		mode = []any{pgx.QueryExecModeExec}
 	}
 	prefix := s.dialect.SchemaPrefix(s.schema)
@@ -274,7 +274,7 @@ func (s *SysDB) readClockAndSeeds(ctx context.Context, unseen []batchCursorKey) 
 		query += " UNION ALL SELECT 1, NULL, NULL, NULL FROM " + prefix + "workflow_status WHERE shard_key = $1 AND FALSE"
 	}
 	// The text varies with the number of keys, so it is neither prepared nor cached.
-	if s.dialect.Name() != DialectSQLite {
+	if PgxPool(s.pool) != nil {
 		args = append([]any{pgx.QueryExecModeExec}, args...)
 	}
 	rows, err := s.pool.Query(ctx, s.dialect.RewriteQuery(query), args...)
@@ -337,7 +337,7 @@ func scanIDs(ctx context.Context, tx Tx, query string, args []any, ids map[strin
 
 // statementMsSQL is the database clock at the statement, as workflow_status.created_at defaults to.
 func statementMsSQL(d Dialect) string {
-	if d.Name() == DialectSQLite {
+	if d.Name() != DialectPostgres && d.Name() != DialectCockroach {
 		return d.NowMsSQL()
 	}
 	return "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint"

@@ -1087,7 +1087,28 @@ func applyCockroachMigration10(ctx context.Context, tx pgx.Tx, schema, sanitized
 	return nil
 }
 
+// SystemDatabaseBackend connects DBOS to a caller-owned SQL system database.
+// Pool and Dialect must be safe for concurrent use and refer to the same
+// database throughout the lifetime of the context. DBOS never closes the pool.
+// The dialect must support polling (SupportsListenNotify returns false).
+type SystemDatabaseBackend interface {
+	Pool() Pool
+	Dialect() Dialect
+	// Migrate brings schema up to date, including on concurrent launches.
+	Migrate(ctx context.Context, schema string) error
+	// VerifyMigrations checks schema without changing it. Clients and contexts
+	// with SkipMigrations set call this instead of Migrate.
+	VerifyMigrations(ctx context.Context, schema string) error
+}
+
+// NilBackendValue checks for a missing backend, pool, or dialect, including typed nil pointers.
+func NilBackendValue(v any) bool {
+	rv := reflect.ValueOf(v)
+	return v == nil || (rv.Kind() == reflect.Pointer && rv.IsNil())
+}
+
 type NewSystemDatabaseInput struct {
+	Backend                      SystemDatabaseBackend
 	DatabaseURL                  string
 	DatabaseSchema               string
 	CustomPool                   *pgxpool.Pool
@@ -1207,6 +1228,31 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 		return nil, fmt.Errorf("customPool and customSqliteDB are mutually exclusive")
 	}
 
+	if backend := inputs.Backend; backend != nil {
+		if customPool != nil || customSqliteDB != nil || databaseURL != "" || inputs.Sharding != nil {
+			return nil, errors.New("a custom system database backend requires an unsharded database and no other connection settings")
+		}
+		if NilBackendValue(backend) {
+			return nil, errors.New("system database backend cannot be nil")
+		}
+		pool, dialect := backend.Pool(), backend.Dialect()
+		if NilBackendValue(pool) || NilBackendValue(dialect) || dialect.Name() == "" || dialect.SupportsListenNotify() {
+			return nil, errors.New("a custom system database backend requires a pool and a named dialect with LISTEN/NOTIFY disabled")
+		}
+		migrate, phase := backend.Migrate, "running system database migrations"
+		if inputs.SkipMigrations {
+			migrate, phase = backend.VerifyMigrations, "verifying system database migrations"
+		}
+		ctx = WithRetryDialect(ctx, dialect)
+		if err := Retry(ctx, func() error { return migrate(ctx, databaseSchema) }, WithRetrierLogger(logger)); err != nil {
+			return nil, startupError(ctx, inputs.StartupTimeout, phase, nil, fmt.Errorf("%s: %w", phase, err))
+		}
+		if err := pool.Ping(ctx); err != nil {
+			return nil, startupError(ctx, inputs.StartupTimeout, "pinging the system database", nil, err)
+		}
+		return newPollingSystemDatabase(inputs, pool, dialect, true), nil
+	}
+
 	sharded := inputs.Sharding != nil
 	if sharded {
 		if customSqliteDB != nil {
@@ -1221,7 +1267,7 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 
 	// Dispatch sqlite first
 	if customSqliteDB != nil {
-		systemDB, err := newSqliteSystemDatabase(inputs.EncodeScheduledInput, ctx, databaseURL, databaseSchema, customSqliteDB, logger, inputs.AppName, inputs.SkipMigrations)
+		systemDB, err := newSqliteSystemDatabase(ctx, inputs)
 		if err != nil {
 			return nil, startupError(ctx, inputs.StartupTimeout, "initializing the SQLite system database", nil, err)
 		}
@@ -1233,7 +1279,7 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 			return nil, err
 		}
 		if dialectName == DialectSQLite {
-			systemDB, err := newSqliteSystemDatabase(inputs.EncodeScheduledInput, ctx, databaseURL, databaseSchema, nil, logger, inputs.AppName, inputs.SkipMigrations)
+			systemDB, err := newSqliteSystemDatabase(ctx, inputs)
 			if err != nil {
 				return nil, startupError(ctx, inputs.StartupTimeout, "initializing the SQLite system database", nil, err)
 			}
@@ -1441,6 +1487,23 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 		sharding:                     sharding,
 		customPool:                   customPool != nil,
 	}, nil
+}
+
+func newPollingSystemDatabase(inputs NewSystemDatabaseInput, pool Pool, dialect Dialect, custom bool) *SysDB {
+	return &SysDB{
+		pool:                 pool,
+		dialect:              dialect,
+		isCockroachDB:        dialect.Name() == DialectCockroach,
+		appName:              inputs.AppName,
+		RecvNotifier:         newNotifyRegistry(_DBOS_NOTIFICATIONS_CHANNEL, false),
+		EventNotifier:        newNotifyRegistry(_DBOS_WORKFLOW_EVENTS_CHANNEL, false),
+		streamNotifier:       newNotifyRegistry(_DBOS_STREAMS_CHANNEL, false),
+		notificationLoopDone: make(chan struct{}),
+		logger:               inputs.Logger.With("service", "system_database"),
+		schema:               inputs.DatabaseSchema,
+		encodeScheduledInput: inputs.EncodeScheduledInput,
+		customPool:           custom,
+	}
 }
 
 func (s *SysDB) ListenNotifyPool() *pgxpool.Pool {
@@ -4373,7 +4436,48 @@ type RecordOperationResultDBInput struct {
 	CompletedAt     time.Time
 	Serialization   string
 	OwnerXID        string
+	probeInserted   *bool
+	trackCommit     bool
 }
+
+// ResolveOperationCommit waits for the original transaction at the operation
+// checkpoint's unique key. The probe rolls back. Inserting the key proves that
+// the previous transaction did not commit; a conflict identifies its result.
+func ResolveOperationCommit(ctx context.Context, s SystemDatabase, input RecordOperationResultDBInput) (*RecordedResult, error) {
+	tx, err := s.Pool().BeginTx(ctx, TxOptions{IsoLevel: IsoLevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+
+	var inserted bool
+	input.Tx, input.probeInserted = tx, &inserted
+	if err := s.RecordOperationResult(ctx, input); err != nil || inserted {
+		return nil, err
+	}
+	recorded, err := s.CheckOperationExecution(ctx, CheckOperationExecutionDBInput{
+		WorkflowID: input.WorkflowID, ShardKey: input.ShardKey, StepID: input.StepID, StepName: input.StepName, Tx: tx,
+	})
+	if err == nil && recorded == nil {
+		return nil, errors.New("operation checkpoint disappeared after the commit probe")
+	}
+	return recorded, err
+}
+
+// RecordOperationResultTrackingCommit distinguishes a failed COMMIT from an
+// error preparing the checkpoint.
+func RecordOperationResultTrackingCommit(ctx context.Context, s SystemDatabase, input RecordOperationResultDBInput) error {
+	input.trackCommit = true
+	return s.RecordOperationResult(ctx, input)
+}
+
+// OperationCommitError is returned when writing a checkpoint succeeded but the
+// transaction's Commit returned an error.
+// Its cause may establish an abort.
+type OperationCommitError struct{ cause error }
+
+func (e *OperationCommitError) Error() string { return e.cause.Error() }
+func (e *OperationCommitError) Unwrap() error { return e.cause }
 
 // RecordOperationResult checkpoints a step outcome, provided OwnerXID still owns
 // the workflow. A checkpoint already existing at (workflow_uuid, function_id) is
@@ -4456,9 +4560,17 @@ func (s *SysDB) RecordOperationResult(ctx context.Context, input RecordOperation
 	if err != nil {
 		return fmt.Errorf("failed to read rows affected after recording operation result: %w", err)
 	}
+	if input.probeInserted != nil {
+		*input.probeInserted = n > 0
+		return nil
+	}
 	if n > 0 {
 		if input.Tx == nil {
-			return querier.Commit(ctx)
+			err := querier.Commit(ctx)
+			if err != nil && input.trackCommit {
+				return &OperationCommitError{cause: err}
+			}
+			return err
 		}
 		return nil
 	}
@@ -4833,7 +4945,7 @@ func (s *SysDB) GetWorkflowSteps(ctx context.Context, input GetWorkflowStepsInpu
 		loadColumns = append(loadColumns, "output")
 	}
 	args := []any{input.WorkflowID}
-	query := s.RenderSQL(`SELECT `+strings.Join(loadColumns, ", ")+`
+	query := fmt.Sprintf(`SELECT `+strings.Join(loadColumns, ", ")+`
 			  FROM %soperation_outputs
 			  WHERE workflow_uuid = $1`+andKey(key, &args)+`
 			  ORDER BY function_id ASC`, s.dialect.SchemaPrefix(s.schema))
@@ -4849,7 +4961,7 @@ func (s *SysDB) GetWorkflowSteps(ctx context.Context, input GetWorkflowStepsInpu
 		query += fmt.Sprintf(" OFFSET $%d", len(args))
 	}
 
-	rows, err := s.pool.Query(ctx, query, args...)
+	rows, err := s.pool.Query(ctx, s.dialect.RewriteQuery(query), args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query workflow steps: %w", err)
 	}
@@ -5772,25 +5884,30 @@ func (s *SysDB) Send(ctx context.Context, input WorkflowSendInput) error {
 		}
 	}
 
+	// Keep the original set for wakeReceivers, including idempotent retries.
+	messages, err := s.pendingNotifications(ctx, exec, input.Messages, key)
+	if err != nil {
+		return err
+	}
 	if key != "" {
 		// Each message is its own single-row statement, which a router can route.
 		query := s.RenderSQL(`INSERT INTO %snotifications (shard_key, destination_uuid, topic, message, serialization, message_uuid, created_at_epoch_ms)
 			VALUES ($1, $2, $3, $4, $5, $6, %s)
 			ON CONFLICT (shard_key, message_uuid) DO NOTHING`, s.dialect.SchemaPrefix(s.schema), s.dialect.NowMsSQL())
-		for _, m := range input.Messages {
-			topic, messageUUID := notificationKey(m)
+		for _, m := range messages {
+			topic, messageUUID := notificationTopic(m), NotificationID(m.IdempotencyKey, m.DestinationID)
 			if _, err := exec.Exec(ctx, query, key, m.DestinationID, topic, m.Message, m.Serialization, messageUUID); err != nil {
 				return s.notificationInsertError(err, []WorkflowSendRow{m})
 			}
 		}
-	} else if s.dialect.SupportsArrayParameters() {
-		if err := s.insertNotificationsArrays(ctx, exec, input.Messages); err != nil {
+	} else if len(messages) > 0 && s.dialect.SupportsArrayParameters() {
+		if err := s.insertNotificationsArrays(ctx, exec, messages); err != nil {
 			return err
 		}
 	} else {
-		for start := 0; start < len(input.Messages); start += _SEND_CHUNK_SIZE {
-			end := min(start+_SEND_CHUNK_SIZE, len(input.Messages))
-			if err := s.insertNotificationChunk(ctx, exec, input.Messages[start:end]); err != nil {
+		for start := 0; start < len(messages); start += _SEND_CHUNK_SIZE {
+			end := min(start+_SEND_CHUNK_SIZE, len(messages))
+			if err := s.insertNotificationChunk(ctx, exec, messages[start:end]); err != nil {
 				return err
 			}
 		}
@@ -5875,13 +5992,82 @@ func notificationTopic(m WorkflowSendRow) string {
 	return NullTopic
 }
 
-func notificationKey(m WorkflowSendRow) (topic, messageUUID string) {
-	topic = notificationTopic(m)
-	messageUUID = uuid.NewString()
-	if m.IdempotencyKey != "" {
-		messageUUID = fmt.Sprintf("%s::%s", m.IdempotencyKey, m.DestinationID)
+// NotificationID returns the persisted identity of a Send. Frame by byte
+// length so even overlapping delimiters and arbitrary Unicode are unambiguous.
+// The fixed-size ID contains no "::" and cannot be a legacy Go ID or a UUID.
+func NotificationID(key, destination string) string {
+	if key == "" {
+		return uuid.NewString()
 	}
-	return topic, messageUUID
+	h := sha256.New()
+	var size [8]byte
+	binary.BigEndian.PutUint64(size[:], uint64(len(key)))
+	h.Write(size[:])
+	h.Write([]byte(key))
+	h.Write([]byte(destination))
+	return fmt.Sprintf("dbos-v2:%x", h.Sum(nil))
+}
+
+// pendingNotifications recognizes legacy rows in place, including consumed
+// ones. Legacy writers must be fenced before upgrading (see docs/notification-upgrade.md).
+// All concurrent new sends contend on the same unique ID at INSERT.
+func (s *SysDB) pendingNotifications(ctx context.Context, tx Querier, msgs []WorkflowSendRow, shard string) ([]WorkflowSendRow, error) {
+	var ids []string
+	for _, m := range msgs {
+		if m.IdempotencyKey != "" {
+			ids = append(ids, m.IdempotencyKey+"::"+m.DestinationID, NotificationID(m.IdempotencyKey, m.DestinationID))
+		}
+	}
+	if len(ids) == 0 {
+		return msgs, nil
+	}
+	encoded, err := encodeArrayParam(s.dialect, ids)
+	if err != nil {
+		return nil, err
+	}
+	args := []any{encoded}
+	query := s.RenderSQL(`SELECT message_uuid, destination_uuid FROM %snotifications WHERE `+
+		dialectAnyClause(s.dialect, "message_uuid", 1)+andKey(shard, &args), s.dialect.SchemaPrefix(s.schema))
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("check notification identities: %w", err)
+	}
+	defer rows.Close()
+	stored := make(map[string]string)
+	for rows.Next() {
+		var id, dest string
+		if err := rows.Scan(&id, &dest); err != nil {
+			return nil, err
+		}
+		stored[id] = dest
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(stored) == 0 {
+		return msgs, nil
+	}
+
+	pending := make([]WorkflowSendRow, 0, len(msgs))
+	for _, m := range msgs {
+		if m.IdempotencyKey != "" {
+			// The stored destination disambiguates all possible splits of a legacy ID.
+			dest, found := stored[m.IdempotencyKey+"::"+m.DestinationID]
+			legacy := found && dest == m.DestinationID
+			id := NotificationID(m.IdempotencyKey, m.DestinationID)
+			if owner, ok := stored[id]; ok {
+				if owner != m.DestinationID || legacy {
+					return nil, fmt.Errorf("conflicting notification identities for %s", id)
+				}
+				continue
+			}
+			if legacy {
+				continue
+			}
+		}
+		pending = append(pending, m)
+	}
+	return pending, nil
 }
 
 func (s *SysDB) insertNotificationsArrays(ctx context.Context, exec Querier, msgs []WorkflowSendRow) error {
@@ -5893,7 +6079,7 @@ func (s *SysDB) insertNotificationsArrays(ctx context.Context, exec Querier, msg
 	uuids := make([]string, n)
 	for i, m := range msgs {
 		dests[i] = m.DestinationID
-		topics[i], uuids[i] = notificationKey(m)
+		topics[i], uuids[i] = notificationTopic(m), NotificationID(m.IdempotencyKey, m.DestinationID)
 		messages[i] = *m.Message.(*string)
 		serializations[i] = m.Serialization
 	}
@@ -5914,7 +6100,7 @@ func (s *SysDB) insertNotificationChunk(ctx context.Context, exec Querier, msgs 
 	valueRows := make([]string, 0, len(msgs))
 	args := make([]any, 0, len(msgs)*nCols)
 	for _, m := range msgs {
-		topic, messageUUID := notificationKey(m)
+		topic, messageUUID := notificationTopic(m), NotificationID(m.IdempotencyKey, m.DestinationID)
 		base := len(args)
 		placeholders := make([]string, nCols)
 		for j := range nCols {
@@ -6751,7 +6937,7 @@ func (s *SysDB) dequeueWorkflows(ctx context.Context, input DequeueWorkflowsInpu
 	schemaPrefix := s.dialect.SchemaPrefix(s.schema)
 
 	rateLimitRemaining := func(limiter *models.RateLimiter, partitionScoped bool) (int, error) {
-		query := s.RenderSQL(`
+		query := fmt.Sprintf(`
 		SELECT COUNT(*)
 		FROM %sworkflow_status
 		WHERE queue_name = $1
@@ -6778,7 +6964,7 @@ func (s *SysDB) dequeueWorkflows(ctx context.Context, input DequeueWorkflowsInpu
 	}
 
 	pendingCount := func(partitionScoped bool) (int, error) {
-		query := s.RenderSQL(`
+		query := fmt.Sprintf(`
 			SELECT COUNT(*)
 			FROM %sworkflow_status
 			WHERE queue_name = $1 AND status = $2`, schemaPrefix)
@@ -6888,7 +7074,7 @@ func (s *SysDB) dequeueWorkflows(ctx context.Context, input DequeueWorkflowsInpu
 	}
 
 	queryArgs := []any{input.Queue.Name, models.WorkflowStatusEnqueued, input.ApplicationVersion}
-	query := s.RenderSQL(`
+	query := fmt.Sprintf(`
 			SELECT workflow_uuid
 			FROM %sworkflow_status
 			WHERE queue_name = $1
@@ -7004,7 +7190,7 @@ func (s *SysDB) dequeueWorkflows(ctx context.Context, input DequeueWorkflowsInpu
 		WHERE `+dialectAnyClause(s.dialect, "workflow_uuid", 5)+` AND status = $6`+claimClause+`
 		RETURNING workflow_uuid`, schemaPrefix)
 
-	claimedRows, err := tx.Query(ctx, s.dialect.RewriteQuery(updateQuery), claimArgs...)
+	claimedRows, err := tx.Query(ctx, updateQuery, claimArgs...)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to update workflows during dequeue: %w", err)
 	}
@@ -7845,7 +8031,7 @@ func (s *SysDB) selectSchedulesSQL() string {
 	if s.sharded {
 		keyColumn = ", workflow_shard_key"
 	}
-	return s.RenderSQL(`
+	return fmt.Sprintf(`
 		SELECT schedule_id, schedule_name, workflow_name, workflow_class_name,
 		       schedule, status, context, last_fired_at, automatic_backfill,
 		       cron_timezone, queue_name, application_name, object_name, object_id, queue_partition_key`+keyColumn+`
@@ -7916,6 +8102,7 @@ func (s *SysDB) ListSchedules(ctx context.Context, input ListSchedulesDBInput) (
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
+	query = s.dialect.RewriteQuery(query)
 
 	var rows Rows
 	var err error
@@ -8951,7 +9138,15 @@ func WithRetryCondition(fns ...func(error, *slog.Logger) bool) RetryOption {
 	}
 }
 
-// Retry executes a function with Retry logic using functional optionsr
+type retryDialectKey struct{}
+
+// WithRetryDialect scopes transient error classification to one database.
+// A nil dialect restores the default classifiers.
+func WithRetryDialect(ctx context.Context, d Dialect) context.Context {
+	return context.WithValue(ctx, retryDialectKey{}, d)
+}
+
+// Retry retries transient errors and any conditions supplied by the caller.
 func Retry(ctx context.Context, fn func() error, options ...RetryOption) error {
 	config := &retryConfig{
 		maxRetries:    -1,
@@ -8964,6 +9159,10 @@ func Retry(ctx context.Context, fn func() error, options ...RetryOption) error {
 			PostgresDialect{}.IsRetryable,
 			SqliteDialect{}.IsRetryable,
 		},
+	}
+
+	if d, ok := ctx.Value(retryDialectKey{}).(Dialect); ok {
+		config.retryConditionChain = []func(error, *slog.Logger) bool{d.IsRetryable}
 	}
 
 	// Apply options

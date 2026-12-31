@@ -241,6 +241,8 @@ func (c *dbosContext) sameWaitTarget(other *dbosContext) bool {
 		return false
 	}
 	switch {
+	case c.config.SystemDatabaseBackend != nil || other.config.SystemDatabaseBackend != nil:
+		return sysdb.SameEngine(c.systemDB.Pool(), other.systemDB.Pool())
 	case c.config.SystemDBPool != nil || other.config.SystemDBPool != nil:
 		return c.config.SystemDBPool == other.config.SystemDBPool
 	case c.config.SQLiteSystemDB != nil || other.config.SQLiteSystemDB != nil:

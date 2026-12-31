@@ -38,13 +38,13 @@ const (
 
 // Config holds configuration parameters for initializing a DBOS context.
 // AppName is required, along with exactly one of DatabaseURL, SystemDBPool,
-// or SQLiteSystemDB.
+// SQLiteSystemDB, or SystemDatabaseBackend.
 type Config struct {
 	AppName string // Application name for identification (required)
 	// DatabaseURL is the system-database connection string. Accepts Postgres URLs or
 	// key=value DSNs (e.g. postgres://user:pass@host:5432/dbname; CockroachDB uses the
 	// same form) and sqlite URLs (sqlite:/path/to.db, sqlite:relative.db, or
-	// sqlite::memory:). Exactly one of DatabaseURL, SystemDBPool, or SQLiteSystemDB must be set.
+	// sqlite::memory:). Exactly one of DatabaseURL, SystemDBPool, SQLiteSystemDB, or SystemDatabaseBackend must be set.
 	// SQLite URLs additionally require importing the driver package:
 	// import _ "github.com/dbos-inc/dbos-transact-golang/dbos/driver/sqlite"
 	DatabaseURL                    string
@@ -74,13 +74,21 @@ type Config struct {
 	ExternalStores                 []ExternalStore // The stores StoreExternalObject uploads to, each with its own ID, a Transact Enterprise feature
 	namelessOwner                  bool            // Act for no specific application: write unclaimed rows, matches all. Used by clients without an AppName.
 	isClient                       bool            // Client handle: runs no workflows, so enqueues leave the version unset by default.
+
+	// SystemDatabaseBackend supplies a caller-owned SQL system database.
+	// It cannot be combined with DatabaseURL, SystemDBPool, SQLiteSystemDB, or Sharding.
+	SystemDatabaseBackend SystemDatabaseBackend
 }
 
 var applicationNamePattern = regexp.MustCompile(`^[a-z0-9-_]{3,256}$`)
 
 func processConfig(inputConfig *Config) (*Config, error) {
 	// First check required fields
-	if len(inputConfig.DatabaseURL) == 0 && inputConfig.SystemDBPool == nil && inputConfig.SQLiteSystemDB == nil {
+	if inputConfig.SystemDatabaseBackend != nil {
+		if inputConfig.DatabaseURL != "" || inputConfig.SystemDBPool != nil || inputConfig.SQLiteSystemDB != nil || inputConfig.Sharding {
+			return nil, fmt.Errorf("systemDatabaseBackend cannot be combined with databaseURL, systemDBPool, sqliteSystemDB, or sharding")
+		}
+	} else if len(inputConfig.DatabaseURL) == 0 && inputConfig.SystemDBPool == nil && inputConfig.SQLiteSystemDB == nil {
 		return nil, fmt.Errorf("one of databaseURL, systemDBPool, or sqliteSystemDB must be provided")
 	}
 	if inputConfig.SystemDBPool != nil && inputConfig.SQLiteSystemDB != nil {
@@ -89,7 +97,7 @@ func processConfig(inputConfig *Config) (*Config, error) {
 	if len(inputConfig.AppName) == 0 {
 		return nil, fmt.Errorf("missing required config field: appName")
 	}
-	if inputConfig.SystemDBPool == nil && inputConfig.SQLiteSystemDB == nil {
+	if inputConfig.SystemDatabaseBackend == nil && inputConfig.SystemDBPool == nil && inputConfig.SQLiteSystemDB == nil {
 		if _, err := sysdb.DetectDialect(inputConfig.DatabaseURL); err != nil {
 			return nil, err
 		}
@@ -129,6 +137,7 @@ func processConfig(inputConfig *Config) (*Config, error) {
 		AutoUpgradeGracePeriod:         inputConfig.AutoUpgradeGracePeriod,
 		ApplicationVersion:             inputConfig.ApplicationVersion,
 		ExecutorID:                     inputConfig.ExecutorID,
+		SystemDatabaseBackend:          inputConfig.SystemDatabaseBackend,
 		SystemDBPool:                   inputConfig.SystemDBPool,
 		SQLiteSystemDB:                 inputConfig.SQLiteSystemDB,
 		EnablePatching:                 inputConfig.EnablePatching,
@@ -709,7 +718,9 @@ func (c *dbosContext) ListRegisteredWorkflows(_ Context) []WorkflowRegistryEntry
 //	    log.Fatal(err)
 //	}
 func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
-	dbosBaseCtx, cancelFunc := context.WithCancelCause(ctx)
+	// A caller may be a DBOS context for a different database. Start with
+	// the default classifier, including during built-in database startup.
+	dbosBaseCtx, cancelFunc := context.WithCancelCause(sysdb.WithRetryDialect(ctx, nil))
 	initExecutor := &dbosContext{
 		workflowsWg:             &sync.WaitGroup{},
 		ctx:                     dbosBaseCtx,
@@ -823,6 +834,7 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		DatabaseURL:                  config.DatabaseURL,
 		DatabaseSchema:               config.DatabaseSchema,
 		SkipMigrations:               config.SkipMigrations,
+		Backend:                      config.SystemDatabaseBackend,
 		CustomPool:                   config.SystemDBPool,
 		CustomSqliteDB:               config.SQLiteSystemDB,
 		Logger:                       initExecutor.logger,
@@ -852,6 +864,10 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		return nil, models.NewInitializationError(err.Error())
 	}
 	initExecutor.systemDB = systemDB
+	if config.SystemDatabaseBackend != nil {
+		initExecutor.ctx = sysdb.WithRetryDialect(initExecutor.ctx, systemDB.Dialect())
+		initExecutor.rootCtx = initExecutor.ctx
+	}
 	initExecutor.logger.Debug("System database initialized")
 
 	// Initialize the queue runner (which owns the DBOS internal queue)
@@ -901,12 +917,13 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 	return initExecutor, nil
 }
 
-// ClientConfig holds configuration parameters for NewClient. Exactly one of
-// DatabaseURL, SystemDBPool, SQLiteSystemDB, or ConductorAPIKey must be set.
+// ClientConfig holds configuration parameters for a DBOS client. For NewClient,
+// provide DatabaseURL, SystemDBPool, SQLiteSystemDB, or ConductorAPIKey.
+// For a custom backend, use NewClientWithSystemDatabaseBackend.
 type ClientConfig struct {
 	// DatabaseURL is the system-database connection string: a Postgres URL or key=value
 	// DSN, or a sqlite URL (sqlite:/path/to.db, sqlite:relative.db, or sqlite::memory:).
-	// Exactly one of DatabaseURL, SystemDBPool, or SQLiteSystemDB must be set.
+	// Exactly one of DatabaseURL, SystemDBPool, or SQLiteSystemDB must be set when connecting directly with NewClient.
 	// SQLite URLs additionally require importing the driver package:
 	// import _ "github.com/dbos-inc/dbos-transact-golang/dbos/driver/sqlite"
 	DatabaseURL                    string
@@ -941,6 +958,23 @@ type ClientConfig struct {
 //	    log.Fatal(err)
 //	}
 func NewClient(ctx context.Context, config ClientConfig) (Client, error) {
+	return newClient(ctx, config, nil)
+}
+
+// NewClientWithSystemDatabaseBackend creates a client on a caller-owned SQL
+// backend. It verifies the schema and leaves the pool open after shutdown.
+// Leave the database, Conductor, and sharding settings in config unset.
+func NewClientWithSystemDatabaseBackend(ctx context.Context, config ClientConfig, backend SystemDatabaseBackend) (Client, error) {
+	if sysdb.NilBackendValue(backend) {
+		return nil, models.NewInitializationError("system database backend cannot be nil")
+	}
+	if config.ConductorAPIKey != "" || config.ConductorURL != "" {
+		return nil, models.NewInitializationError("a Client takes either a ConductorAPIKey or a system database, not both")
+	}
+	return newClient(ctx, config, backend)
+}
+
+func newClient(ctx context.Context, config ClientConfig, backend SystemDatabaseBackend) (Client, error) {
 	if ctx != nil {
 		// A client created with a workflow's Context or a bound copy is not part of that workflow
 		ctx = context.WithValue(ctx, workflowStateKey, nil)
@@ -957,6 +991,7 @@ func NewClient(ctx context.Context, config ClientConfig) (Client, error) {
 		DatabaseSchema:                 config.DatabaseSchema,
 		AppName:                        appName,
 		Logger:                         config.Logger,
+		SystemDatabaseBackend:          backend,
 		SystemDBPool:                   config.SystemDBPool,
 		SQLiteSystemDB:                 config.SQLiteSystemDB,
 		Serializer:                     config.Serializer,

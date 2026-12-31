@@ -56,6 +56,7 @@ TestSQLiteFoundation
 TestScheduleSpecApplicationName
 TestScheduleWithOptions
 TestScheduledRunsAreStampedFromTheDatabaseClock
+TestNotificationIdentity
 TestSendBulk
 TestSendIdempotencyKey
 TestSendRecv
