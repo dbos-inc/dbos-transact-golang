@@ -842,7 +842,7 @@ func currentMigrationVersion(ctx context.Context, pool *pgxpool.Pool, schema str
 		`SELECT EXISTS(SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)`,
 		schema).Scan(&schemaExists)
 	if err != nil {
-		return 0, fmt.Errorf("failed to check if schema %s exists: %v", schema, err)
+		return 0, fmt.Errorf("failed to check if schema %s exists: %w", schema, err)
 	}
 	if !schemaExists {
 		return 0, nil
@@ -853,7 +853,7 @@ func currentMigrationVersion(ctx context.Context, pool *pgxpool.Pool, schema str
 		`SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)`,
 		schema, MigrationTable).Scan(&tableExists)
 	if err != nil {
-		return 0, fmt.Errorf("failed to check if migration table exists: %v", err)
+		return 0, fmt.Errorf("failed to check if migration table exists: %w", err)
 	}
 	if !tableExists {
 		return 0, nil
@@ -863,7 +863,7 @@ func currentMigrationVersion(ctx context.Context, pool *pgxpool.Pool, schema str
 	q := fmt.Sprintf("SELECT version FROM %s.%s LIMIT 1", pgx.Identifier{schema}.Sanitize(), MigrationTable)
 	err = pool.QueryRow(ctx, q).Scan(&currentVersion)
 	if err != nil && err != pgx.ErrNoRows {
-		return 0, fmt.Errorf("failed to get current migration version: %v", err)
+		return 0, fmt.Errorf("failed to get current migration version: %w", err)
 	}
 	return currentVersion, nil
 }

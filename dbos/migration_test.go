@@ -779,7 +779,7 @@ func TestMigrationLock(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return count(t, `SELECT count(*) FROM pg_stat_activity
 				WHERE datname = current_database() AND query LIKE 'SELECT pg_advisory_unlock%' AND pid <> $1`, int64(other.PgConn().PID())) == 0
-		}, 30*time.Second, 10*time.Millisecond, "the connection of the lock must be closed")
+		}, 5*time.Second, 10*time.Millisecond, "the connection of the lock must be closed")
 	})
 
 	t.Run("WaiterStopsAtTheNewestVersion", func(t *testing.T) {
