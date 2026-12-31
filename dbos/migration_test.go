@@ -782,6 +782,30 @@ func TestMigrationLock(t *testing.T) {
 		}, 30*time.Second, 10*time.Millisecond, "the connection of the lock must be closed")
 	})
 
+	t.Run("WaiterStopsAtTheNewestVersion", func(t *testing.T) {
+		require.NoError(t, Migrate(bg, databaseURL, WithMigrateSchema("lock_done")))
+		_, err := watch.Exec(bg, `UPDATE lock_done.dbos_migrations SET version = version - 1`)
+		require.NoError(t, err)
+		lock(t)
+		defer unlock(t)
+		done := make(chan error, 1)
+		go func() { done <- Migrate(bg, databaseURL, WithMigrateSchema("lock_done")) }()
+		// A second try shows that the waiter read the older version after the first one and did not go on.
+		tries := map[time.Time]bool{}
+		require.Eventually(t, func() bool {
+			var try time.Time
+			if watch.QueryRow(bg, `SELECT query_start FROM pg_stat_activity
+				WHERE datname = current_database() AND query LIKE 'SELECT pg_try_advisory_lock%'`).Scan(&try) == nil {
+				tries[try] = true
+			}
+			return len(tries) >= 2
+		}, 30*time.Second, 10*time.Millisecond, "the waiter must not go on before the newest version")
+		assert.Empty(t, done)
+		_, err = watch.Exec(bg, `UPDATE lock_done.dbos_migrations SET version = version + 1`)
+		require.NoError(t, err)
+		require.NoError(t, <-done)
+	})
+
 	t.Run("MigratedDatabaseTakesNoLock", func(t *testing.T) {
 		shortenTimeout(t)
 		lock(t)
@@ -868,10 +892,9 @@ func TestMigrateWithOneConnectionPool(t *testing.T) {
 	require.NoError(t, err)
 	defer pool.Close()
 	ctx, err := NewContext(bg, Config{
-		SystemDBPool:           pool,
-		DatabaseSchema:         "one_connection",
-		AppName:                "test-app",
-		SystemDBStartupTimeout: time.Minute,
+		SystemDBPool:   pool,
+		DatabaseSchema: "one_connection",
+		AppName:        "test-app",
 	})
 	require.NoError(t, err)
 	require.NoError(t, Shutdown(ctx, 30*time.Second))

@@ -960,10 +960,11 @@ func writeMigrationVersion(ctx context.Context, exec interface {
 }
 
 // lockMigrations takes the lock that lets one process at a time migrate the
-// database, and returns the function that releases it. If another session still
-// holds the lock after MigrationLockTimeout, it fails when failOnTimeout is set;
-// otherwise it warns and the caller migrates without the lock.
-func lockMigrations(ctx context.Context, pool *pgxpool.Pool, failOnTimeout bool, logger *slog.Logger) (func(), error) {
+// database, and returns the function that releases it. It stops waiting, without
+// the lock, once another process has finished the migrations. If another session
+// still holds the lock after MigrationLockTimeout, it fails when failOnTimeout is
+// set; otherwise it warns and the caller migrates without the lock.
+func lockMigrations(ctx context.Context, pool *pgxpool.Pool, schema string, isCockroach, failOnTimeout bool, logger *slog.Logger) (func(), error) {
 	pooled, err := pool.Acquire(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire a connection for the migration lock: %w", err)
@@ -977,8 +978,11 @@ func lockMigrations(ctx context.Context, pool *pgxpool.Pool, failOnTimeout bool,
 		defer cancel()
 		if locked {
 			// Closing the connection is not enough behind a pooler, which keeps the server session.
-			if _, err := conn.Exec(releaseCtx, "SELECT pg_advisory_unlock($1)", int64(MigrationLockID)); err != nil {
+			var released bool
+			if err := conn.QueryRow(releaseCtx, "SELECT pg_advisory_unlock($1)", int64(MigrationLockID)).Scan(&released); err != nil {
 				logger.Warn("Failed to release the migration lock", "error", err)
+			} else if !released {
+				logger.Warn("The migration lock was not held when it was released; a pooler in transaction mode can keep it on another server connection")
 			}
 		}
 		_ = conn.Close(releaseCtx)
@@ -993,6 +997,14 @@ func lockMigrations(ctx context.Context, pool *pgxpool.Pool, failOnTimeout bool,
 			return nil, fmt.Errorf("failed to try the migration lock: %w", err)
 		}
 		if locked {
+			return release, nil
+		}
+		needsMigration, err := ShouldMigrate(ctx, pool, schema, isCockroach)
+		if err != nil {
+			release()
+			return nil, fmt.Errorf("failed to determine migration status: %w", err)
+		}
+		if !needsMigration {
 			return release, nil
 		}
 		if !time.Now().Before(deadline) {
@@ -1457,7 +1469,7 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 		}
 		if needsMigration {
 			if err := Retry(ctx, func() error {
-				unlock, err := lockMigrations(ctx, pool, inputs.FailOnMigrationLockTimeout, logger)
+				unlock, err := lockMigrations(ctx, pool, databaseSchema, isCockroach, inputs.FailOnMigrationLockTimeout, logger)
 				if err != nil {
 					return err
 				}
