@@ -776,10 +776,6 @@ func TestMigrationLock(t *testing.T) {
 		require.NoError(t, <-done)
 		assert.Equal(t, 1, schemas(t, "lock_wait"))
 		assert.Zero(t, lockHolders(t))
-		require.Eventually(t, func() bool {
-			return count(t, `SELECT count(*) FROM pg_stat_activity
-				WHERE datname = current_database() AND query LIKE 'SELECT pg_advisory_unlock%' AND pid <> $1`, int64(other.PgConn().PID())) == 0
-		}, 5*time.Second, 10*time.Millisecond, "the connection of the lock must be closed")
 	})
 
 	t.Run("WaiterStopsAtTheNewestVersion", func(t *testing.T) {
@@ -804,13 +800,6 @@ func TestMigrationLock(t *testing.T) {
 		_, err = watch.Exec(bg, `UPDATE lock_done.dbos_migrations SET version = version + 1`)
 		require.NoError(t, err)
 		require.NoError(t, <-done)
-	})
-
-	t.Run("MigratedDatabaseTakesNoLock", func(t *testing.T) {
-		shortenTimeout(t)
-		lock(t)
-		defer unlock(t)
-		require.NoError(t, Migrate(bg, databaseURL))
 	})
 
 	t.Run("MigrateFailsAtTheTimeout", func(t *testing.T) {
@@ -878,7 +867,20 @@ func TestMigrationLock(t *testing.T) {
 	})
 }
 
+// migrationLockTracer records the connection of each try to take the migration lock.
+type migrationLockTracer struct{ conns []*pgx.Conn }
+
+func (tr *migrationLockTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "pg_try_advisory_lock") {
+		tr.conns = append(tr.conns, conn)
+	}
+	return ctx
+}
+
+func (tr *migrationLockTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
 // TestMigrateWithOneConnectionPool migrates through a custom pool that allows one connection.
+// The connection of the lock must be closed, and a migrated database must take no lock.
 func TestMigrateWithOneConnectionPool(t *testing.T) {
 	skipIfSqlite(t, "pg pool; sqlite has no pgx pool")
 	bg := context.Background()
@@ -888,16 +890,25 @@ func TestMigrateWithOneConnectionPool(t *testing.T) {
 	config, err := pgxpool.ParseConfig(databaseURL)
 	require.NoError(t, err)
 	config.MaxConns = 1
+	tracer := &migrationLockTracer{}
+	config.ConnConfig.Tracer = tracer
 	pool, err := pgxpool.NewWithConfig(bg, config)
 	require.NoError(t, err)
 	defer pool.Close()
-	ctx, err := NewContext(bg, Config{
-		SystemDBPool:   pool,
-		DatabaseSchema: "one_connection",
-		AppName:        "test-app",
-	})
-	require.NoError(t, err)
-	require.NoError(t, Shutdown(ctx, 30*time.Second))
+	open := func() {
+		ctx, err := NewContext(bg, Config{
+			SystemDBPool:   pool,
+			DatabaseSchema: "one_connection",
+			AppName:        "test-app",
+		})
+		require.NoError(t, err)
+		require.NoError(t, Shutdown(ctx, 30*time.Second))
+	}
+	open()
+	require.Len(t, tracer.conns, 1)
+	assert.True(t, tracer.conns[0].IsClosed(), "the connection of the lock must be closed")
+	open()
+	assert.Len(t, tracer.conns, 1, "a migrated database must take no lock")
 }
 
 // TestSharedMigrationsThrough142 checks the schema migrations 131 to 142 add, as every SDK has them, on a new
